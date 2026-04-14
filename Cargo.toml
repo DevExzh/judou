@@ -1,0 +1,7 @@
+# Cargo.toml (workspace root)
+
+[workspace]
+members = [
+    "crates/judou-core",
+]
+resolver = "3"
