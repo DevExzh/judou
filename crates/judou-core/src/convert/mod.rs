@@ -63,6 +63,8 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
     let mut pos: usize = 0;
     let mut all_resolved = true;
 
+    output.reserve(input.len());
+
     while pos < len {
         // --- ASCII fast lane ---
         let skip = crate::simd::ascii_skip(&bytes[pos..]);
@@ -81,7 +83,7 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
         let cp = ch as u32;
 
         // --- CJK flat-table lookup ---
-        if cp >= CJK_BASE && cp < CJK_LIMIT {
+        if (CJK_BASE..CJK_LIMIT).contains(&cp) {
             let idx = (cp - CJK_BASE) as usize;
             let mapped = table[idx];
 
@@ -91,9 +93,10 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
                 output.push(ch);
                 all_resolved = false;
             } else {
-                let replacement =
-                    char::from_u32(mapped).expect("flat table contains invalid codepoint");
-                output.push(replacement);
+                match char::from_u32(mapped) {
+                    Some(replacement) => output.push(replacement),
+                    None => output.push(ch),
+                }
             }
         } else {
             output.push(ch);
@@ -210,7 +213,7 @@ mod tests {
         let conv = Converter::new(dd, ConvertDirection::ToSimplified);
         let mut out = String::new();
         // 國 (U+570B) should map to 国 (U+56FD) in the T→S table
-        let _ = conv.convert_fast_path("國", &mut out);
+        conv.convert_fast_path("國", &mut out);
         // We can't assert the exact output without knowing the dictionary,
         // but we can assert it doesn't panic and produces valid UTF-8.
         assert!(!out.is_empty());
