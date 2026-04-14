@@ -269,7 +269,7 @@ fn scan_cjk_run(bytes: &[u8]) -> usize {
     let len = bytes.len();
     while offset + 2 < len {
         let lead = bytes[offset];
-        if lead >= 0xE4 && lead <= 0xE9 {
+        if (0xE4..=0xE9).contains(&lead) {
             offset += 3;
         } else {
             break;
