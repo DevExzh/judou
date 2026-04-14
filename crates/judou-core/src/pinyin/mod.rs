@@ -378,9 +378,9 @@ pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
         PinyinStyle::Initial => extract_initial(syllable).to_owned(),
 
         PinyinStyle::FirstLetter => syllable
-            .as_bytes()
-            .first()
-            .map(|&b| String::from(b as char))
+            .chars()
+            .next()
+            .map(|c| strip_tone(c).to_string())
             .unwrap_or_default(),
     }
 }
@@ -747,6 +747,16 @@ mod tests {
         assert_eq!(format_syllable("zhōng", PinyinStyle::FirstLetter), "z");
         assert_eq!(format_syllable("guó", PinyinStyle::FirstLetter), "g");
         assert_eq!(format_syllable("rén", PinyinStyle::FirstLetter), "r");
+    }
+
+    #[test]
+    fn format_first_letter_vowel_tone_marked() {
+        // Regression: vowel-initial syllables with tone marks must strip
+        // the diacritic, not return a raw UTF-8 lead byte.
+        assert_eq!(format_syllable("ān", PinyinStyle::FirstLetter), "a");
+        assert_eq!(format_syllable("ér", PinyinStyle::FirstLetter), "e");
+        assert_eq!(format_syllable("ǐ", PinyinStyle::FirstLetter), "i");
+        assert_eq!(format_syllable("ōu", PinyinStyle::FirstLetter), "o");
     }
 
     #[test]
