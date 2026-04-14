@@ -133,6 +133,7 @@ pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16
 
         let base_v = _mm256_set1_epi32(scalar::CJK_BASE as i32);
         let range_limit = _mm256_set1_epi32((scalar::CJK_LAST - scalar::CJK_BASE) as i32);
+        let zero_128 = _mm_setzero_si128();
 
         while offset + 8 <= len {
             // Load 8 codepoints
@@ -150,9 +151,7 @@ pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16
 
             if mask == 0 {
                 // Fast-zero path: all 8 codepoints are out-of-range
-                // Zero-fill 8 u16 slots (16 bytes) in one shot
-                let zero_v = _mm_setzero_si128();
-                _mm_storeu_si128(output.as_mut_ptr().add(offset) as *mut __m128i, zero_v);
+                _mm_storeu_si128(output.as_mut_ptr().add(offset) as *mut __m128i, zero_128);
             } else {
                 // Extract indices and scalar-load from u16 table
                 let mut indices = [0i32; 8];
@@ -184,7 +183,7 @@ pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16
 #[cfg(target_arch = "x86_64")]
 mod tests {
     use super::*;
-    use crate::simd::scalar::{CJK_BASE, CJK_LAST, CJK_TABLE_LEN};
+    use crate::simd::scalar::{CJK_BASE, CJK_TABLE_LEN};
 
     macro_rules! require_avx2 {
         () => {
@@ -261,9 +260,13 @@ mod tests {
     fn avx2_pinyin_gather_matches_scalar() {
         require_avx2!();
         let table: Vec<u16> = (0..CJK_TABLE_LEN as u16).collect();
-        let cps = [CJK_BASE, CJK_BASE + 100, 0x41, CJK_LAST];
-        let mut out_scalar = [0u16; 4];
-        let mut out_avx2 = [0u16; 4];
+        // Use 20 elements to exercise: 2 SIMD iterations (16) + scalar tail (4),
+        // with mixed in-range / out-of-range lanes.
+        let cps: Vec<u32> = (0..20)
+            .map(|i| if i % 2 == 0 { CJK_BASE + i } else { 0x41 + i })
+            .collect();
+        let mut out_scalar = vec![0u16; cps.len()];
+        let mut out_avx2 = vec![0u16; cps.len()];
         scalar::pinyin_gather(&cps, &table, &mut out_scalar);
         unsafe { pinyin_gather(&cps, &table, &mut out_avx2) };
         assert_eq!(out_scalar, out_avx2);
