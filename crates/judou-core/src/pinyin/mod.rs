@@ -284,18 +284,104 @@ impl<'a> PinyinConverter<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// Format helper
+// Format helpers
 // ---------------------------------------------------------------------------
+
+/// Map a tone-marked vowel to its tone number (1-4).
+/// Returns `None` for vowels without tone marks (neutral tone / tone 5).
+fn tone_number(c: char) -> Option<u8> {
+    match c {
+        'ā' => Some(1),
+        'á' => Some(2),
+        'ǎ' => Some(3),
+        'à' => Some(4),
+        'ē' => Some(1),
+        'é' => Some(2),
+        'ě' => Some(3),
+        'è' => Some(4),
+        'ī' => Some(1),
+        'í' => Some(2),
+        'ǐ' => Some(3),
+        'ì' => Some(4),
+        'ō' => Some(1),
+        'ó' => Some(2),
+        'ǒ' => Some(3),
+        'ò' => Some(4),
+        'ū' => Some(1),
+        'ú' => Some(2),
+        'ǔ' => Some(3),
+        'ù' => Some(4),
+        'ǖ' => Some(1),
+        'ǘ' => Some(2),
+        'ǚ' => Some(3),
+        'ǜ' => Some(4),
+        'ê' => None,
+        _ => None,
+    }
+}
+
+/// Strip the tone diacritic from a vowel, returning the base letter.
+fn strip_tone(c: char) -> char {
+    match c {
+        'ā' | 'á' | 'ǎ' | 'à' => 'a',
+        'ē' | 'é' | 'ě' | 'è' => 'e',
+        'ī' | 'í' | 'ǐ' | 'ì' => 'i',
+        'ō' | 'ó' | 'ǒ' | 'ò' => 'o',
+        'ū' | 'ú' | 'ǔ' | 'ù' => 'u',
+        'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => 'ü',
+        'ê' => 'ê',
+        _ => c,
+    }
+}
+
+/// Known initial consonants, ordered longest-first so "zh", "ch", "sh"
+/// are matched before "z", "c", "s".
+const INITIALS: &[&str] = &[
+    "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r",
+    "z", "c", "s", "y", "w",
+];
+
+/// Extract the initial consonant(s) from a ToneMark syllable.
+fn extract_initial(syllable: &str) -> &str {
+    for initial in INITIALS {
+        if syllable.starts_with(initial) {
+            return initial;
+        }
+    }
+    ""
+}
 
 /// Format a syllable string according to the given `PinyinStyle`.
 ///
-/// Currently only `ToneMark` is implemented (returns the syllable as-is,
-/// assuming the syllable table already contains tone-marked forms).
-/// All other styles return `todo!()` -- they will be implemented in Task 16.
+/// The input `syllable` is expected to be in tone-mark form (e.g., "zhōng").
 pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
     match style {
         PinyinStyle::ToneMark => syllable.to_owned(),
-        _ => todo!("Task 16: format conversion for {:?}", style),
+
+        PinyinStyle::ToneNumber => {
+            let mut result = String::with_capacity(syllable.len());
+            let mut detected_tone: u8 = 5;
+            for c in syllable.chars() {
+                if let Some(t) = tone_number(c) {
+                    detected_tone = t;
+                    result.push(strip_tone(c));
+                } else {
+                    result.push(c);
+                }
+            }
+            result.push(char::from(b'0' + detected_tone));
+            result
+        }
+
+        PinyinStyle::Plain => syllable.chars().map(strip_tone).collect(),
+
+        PinyinStyle::Initial => extract_initial(syllable).to_owned(),
+
+        PinyinStyle::FirstLetter => syllable
+            .as_bytes()
+            .first()
+            .map(|&b| String::from(b as char))
+            .unwrap_or_default(),
     }
 }
 
@@ -564,5 +650,140 @@ mod tests {
         };
         let result = conv.disambiguate("\u{4E2D}", 0, '\u{4E2D}');
         assert_eq!(result, "?");
+    }
+
+    // ── tone_number tests ────────────────────────────────────────
+
+    #[test]
+    fn tone_number_a_variants() {
+        assert_eq!(tone_number('ā'), Some(1));
+        assert_eq!(tone_number('á'), Some(2));
+        assert_eq!(tone_number('ǎ'), Some(3));
+        assert_eq!(tone_number('à'), Some(4));
+        assert_eq!(tone_number('a'), None);
+    }
+
+    #[test]
+    fn tone_number_u_umlaut_variants() {
+        assert_eq!(tone_number('ǖ'), Some(1));
+        assert_eq!(tone_number('ǘ'), Some(2));
+        assert_eq!(tone_number('ǚ'), Some(3));
+        assert_eq!(tone_number('ǜ'), Some(4));
+    }
+
+    #[test]
+    fn tone_number_non_toned_returns_none() {
+        assert_eq!(tone_number('z'), None);
+        assert_eq!(tone_number('n'), None);
+        assert_eq!(tone_number('ê'), None);
+    }
+
+    // ── strip_tone tests ─────────────────────────────────────────
+
+    #[test]
+    fn strip_tone_a() {
+        assert_eq!(strip_tone('ā'), 'a');
+        assert_eq!(strip_tone('á'), 'a');
+        assert_eq!(strip_tone('ǎ'), 'a');
+        assert_eq!(strip_tone('à'), 'a');
+        assert_eq!(strip_tone('a'), 'a');
+    }
+
+    #[test]
+    fn strip_tone_u_umlaut() {
+        assert_eq!(strip_tone('ǖ'), 'ü');
+        assert_eq!(strip_tone('ǘ'), 'ü');
+        assert_eq!(strip_tone('ǚ'), 'ü');
+        assert_eq!(strip_tone('ǜ'), 'ü');
+        assert_eq!(strip_tone('ü'), 'ü');
+    }
+
+    #[test]
+    fn strip_tone_ascii_unchanged() {
+        assert_eq!(strip_tone('z'), 'z');
+        assert_eq!(strip_tone('h'), 'h');
+    }
+
+    // ── format_syllable tests ────────────────────────────────────
+
+    #[test]
+    fn format_tone_number() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::ToneNumber), "zhong1");
+        assert_eq!(format_syllable("guó", PinyinStyle::ToneNumber), "guo2");
+        assert_eq!(format_syllable("hǎo", PinyinStyle::ToneNumber), "hao3");
+        assert_eq!(format_syllable("mà", PinyinStyle::ToneNumber), "ma4");
+    }
+
+    #[test]
+    fn format_tone_number_neutral() {
+        assert_eq!(format_syllable("ma", PinyinStyle::ToneNumber), "ma5");
+        assert_eq!(format_syllable("de", PinyinStyle::ToneNumber), "de5");
+    }
+
+    #[test]
+    fn format_plain() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::Plain), "zhong");
+        assert_eq!(format_syllable("guó", PinyinStyle::Plain), "guo");
+        assert_eq!(format_syllable("lǜ", PinyinStyle::Plain), "lü");
+    }
+
+    #[test]
+    fn format_initial() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::Initial), "zh");
+        assert_eq!(format_syllable("shì", PinyinStyle::Initial), "sh");
+        assert_eq!(format_syllable("chī", PinyinStyle::Initial), "ch");
+        assert_eq!(format_syllable("bā", PinyinStyle::Initial), "b");
+        assert_eq!(format_syllable("rén", PinyinStyle::Initial), "r");
+    }
+
+    #[test]
+    fn format_initial_vowel_syllable() {
+        assert_eq!(format_syllable("ān", PinyinStyle::Initial), "");
+        assert_eq!(format_syllable("ér", PinyinStyle::Initial), "");
+    }
+
+    #[test]
+    fn format_first_letter() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::FirstLetter), "z");
+        assert_eq!(format_syllable("guó", PinyinStyle::FirstLetter), "g");
+        assert_eq!(format_syllable("rén", PinyinStyle::FirstLetter), "r");
+    }
+
+    #[test]
+    fn format_u_umlaut_tone_number() {
+        assert_eq!(format_syllable("lǜ", PinyinStyle::ToneNumber), "lü4");
+    }
+
+    #[test]
+    fn format_empty_syllable() {
+        assert_eq!(format_syllable("", PinyinStyle::ToneMark), "");
+        assert_eq!(format_syllable("", PinyinStyle::ToneNumber), "5");
+        assert_eq!(format_syllable("", PinyinStyle::Plain), "");
+        assert_eq!(format_syllable("", PinyinStyle::Initial), "");
+        assert_eq!(format_syllable("", PinyinStyle::FirstLetter), "");
+    }
+
+    // ── extract_initial tests ────────────────────────────────────
+
+    #[test]
+    fn extract_initial_two_letter() {
+        assert_eq!(extract_initial("zhōng"), "zh");
+        assert_eq!(extract_initial("chī"), "ch");
+        assert_eq!(extract_initial("shì"), "sh");
+    }
+
+    #[test]
+    fn extract_initial_single_letter() {
+        assert_eq!(extract_initial("bā"), "b");
+        assert_eq!(extract_initial("guó"), "g");
+        assert_eq!(extract_initial("rén"), "r");
+        assert_eq!(extract_initial("yī"), "y");
+        assert_eq!(extract_initial("wǒ"), "w");
+    }
+
+    #[test]
+    fn extract_initial_no_initial() {
+        assert_eq!(extract_initial("ān"), "");
+        assert_eq!(extract_initial("ér"), "");
     }
 }
