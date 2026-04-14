@@ -282,16 +282,16 @@ fn main() -> io::Result<()> {
                     let mut parts: Vec<String> = Vec::new();
 
                     if let Some(segs) = result.segment_strs() {
-                        parts.push(segs.join(" "));
+                        parts.push(format!("segments: {}", segs.join(" ")));
                     }
                     if let Some(conv) = result.converted() {
-                        parts.push(conv.to_string());
+                        parts.push(format!("converted: {conv}"));
                     }
                     if let Some(py) = result.pinyin() {
-                        parts.push(py.join(" "));
+                        parts.push(format!("pinyin: {}", py.join(" ")));
                     }
 
-                    parts.join("\t")
+                    parts.join("\n")
                 }
             })?;
         }

@@ -130,8 +130,8 @@ fn pipeline_text_output() {
         .write_stdin("中国人\n")
         .assert()
         .success()
-        // Text output uses tab separators between segment and pinyin parts
-        .stdout(predicate::str::contains("\t"));
+        .stdout(predicate::str::contains("segments:"))
+        .stdout(predicate::str::contains("pinyin:"));
 }
 
 // ---------------------------------------------------------------------------
