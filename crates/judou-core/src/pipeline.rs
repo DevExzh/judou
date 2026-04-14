@@ -48,8 +48,8 @@ pub(crate) fn pre_scan(input: &str) -> InputScan {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos: usize = 0;
-    let mut chunks = Vec::new();
-    let mut codepoints = Vec::new();
+    let mut chunks = Vec::with_capacity(input.len() / 16 + 1);
+    let mut codepoints = Vec::with_capacity(input.len() / 3);
 
     while pos < len {
         // --- ASCII fast lane ---

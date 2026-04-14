@@ -268,6 +268,8 @@ impl<'a> PinyinConverter<'a> {
                         if syllable_idx == POLYPHONIC {
                             // Slow path: phrase-level disambiguation.
                             let char_pos = *start + i * 3;
+                            // SAFETY: cps[i] was decoded from valid UTF-8 in pre_scan,
+                            // so it is a valid Unicode scalar value.
                             let ch = unsafe { char::from_u32_unchecked(cps[i]) };
                             let (syllables, consumed) =
                                 self.disambiguate_phrase(input, char_pos, ch);
@@ -279,7 +281,12 @@ impl<'a> PinyinConverter<'a> {
                                 }
                             }
                             debug_assert_eq!(consumed % 3, 0);
-                            i += consumed / 3;
+                            let advance = consumed / 3;
+                            if i + advance >= *count {
+                                // Phrase consumed past the end of this CJK chunk.
+                                break;
+                            }
+                            i += advance;
                             continue;
                         } else {
                             // Fast path: direct syllable lookup.

@@ -119,6 +119,8 @@ impl<'a> Converter<'a> {
                             }
                         } else if mapped == PHRASE_DEPENDENT {
                             let char_pos = *start + i * 3;
+                            // SAFETY: cp was decoded from valid UTF-8 in pre_scan,
+                            // so it is a valid Unicode scalar value.
                             let ch = unsafe { char::from_u32_unchecked(cp) };
                             let consumed = self.resolve_phrase(input, char_pos, ch, output);
                             let new_pos = char_pos + consumed;
