@@ -5,9 +5,7 @@
 //!
 //! All benchmarks use 1 MB+ inputs to amortize dictionary initialisation.
 
-use criterion::{
-    BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
-};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 use judou_core::simd::{self, scalar};
 use judou_core::{Judou, PinyinStyle, SegmentMode};
@@ -79,13 +77,9 @@ fn bench_convert(c: &mut Criterion) {
     let mut group = c.benchmark_group("convert");
 
     group.throughput(Throughput::Bytes(cjk.len() as u64));
-    group.bench_with_input(
-        BenchmarkId::new("simplified", "cjk"),
-        &cjk,
-        |b, input| {
-            b.iter(|| ju.to_simplified(input));
-        },
-    );
+    group.bench_with_input(BenchmarkId::new("simplified", "cjk"), &cjk, |b, input| {
+        b.iter(|| ju.to_simplified(input));
+    });
 
     group.throughput(Throughput::Bytes(mixed.len() as u64));
     group.bench_with_input(
@@ -121,31 +115,19 @@ fn bench_pinyin(c: &mut Criterion) {
     let mut group = c.benchmark_group("pinyin");
 
     group.throughput(Throughput::Bytes(cjk.len() as u64));
-    group.bench_with_input(
-        BenchmarkId::new("tonemark", "cjk"),
-        &cjk,
-        |b, input| {
-            b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
-        },
-    );
+    group.bench_with_input(BenchmarkId::new("tonemark", "cjk"), &cjk, |b, input| {
+        b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
+    });
 
     group.throughput(Throughput::Bytes(mixed.len() as u64));
-    group.bench_with_input(
-        BenchmarkId::new("tonemark", "mixed"),
-        &mixed,
-        |b, input| {
-            b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
-        },
-    );
+    group.bench_with_input(BenchmarkId::new("tonemark", "mixed"), &mixed, |b, input| {
+        b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
+    });
 
     group.throughput(Throughput::Bytes(ascii.len() as u64));
-    group.bench_with_input(
-        BenchmarkId::new("tonemark", "ascii"),
-        &ascii,
-        |b, input| {
-            b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
-        },
-    );
+    group.bench_with_input(BenchmarkId::new("tonemark", "ascii"), &ascii, |b, input| {
+        b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
+    });
 
     group.finish();
 }
