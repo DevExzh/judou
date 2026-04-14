@@ -129,9 +129,14 @@ impl<'a> PinyinConverter<'a> {
                 let syllable_idx = self.flat_table[idx];
 
                 if syllable_idx == POLYPHONIC {
-                    // Slow path: phrase-level disambiguation.
-                    let resolved = self.disambiguate(input, pos, ch);
-                    result.push(format_syllable(&resolved, style));
+                    // Slow path: phrase-level disambiguation. May resolve
+                    // multiple characters at once when a phrase matches.
+                    let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
+                    for syl in &syllables {
+                        result.push(format_syllable(syl, style));
+                    }
+                    pos += consumed;
+                    continue;
                 } else {
                     // Fast path: direct syllable lookup.
                     let syllable = self.syllable_str(syllable_idx);
@@ -185,8 +190,9 @@ impl<'a> PinyinConverter<'a> {
 
                 if syllable_idx == POLYPHONIC {
                     // Try to get all readings from the char trie.
-                    if let Some(readings) =
-                        self.char_trie.all_readings_for_char(ch, &self.syllable_refs)
+                    if let Some(readings) = self
+                        .char_trie
+                        .all_readings_for_char(ch, &self.syllable_refs)
                     {
                         result.push(readings);
                     } else {
@@ -211,6 +217,36 @@ impl<'a> PinyinConverter<'a> {
 
     // -- Internal helpers -----------------------------------------------------
 
+    /// Disambiguate polyphonic characters starting at `byte_pos` using
+    /// phrase-level trie matching.
+    ///
+    /// If a multi-character phrase matches, returns per-character syllable
+    /// readings and the total bytes consumed. Otherwise falls back to
+    /// single-character disambiguation.
+    fn disambiguate_phrase(&self, input: &str, byte_pos: usize, ch: char) -> (Vec<String>, usize) {
+        let tail = &input.as_bytes()[byte_pos..];
+
+        if let Some((matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail)
+            && matched_len > 0
+        {
+            let char_count = input[byte_pos..byte_pos + matched_len].chars().count();
+            let indices = self
+                .phrase_trie
+                .get_phrase_pinyin_indices(value_bytes, char_count);
+            if !indices.is_empty() {
+                let syllables: Vec<String> = indices
+                    .iter()
+                    .map(|&idx| self.syllable_str(idx).to_owned())
+                    .collect();
+                return (syllables, matched_len);
+            }
+        }
+
+        // No phrase match — single-character fallback.
+        let reading = self.disambiguate(input, byte_pos, ch);
+        (vec![reading], ch.len_utf8())
+    }
+
     /// Disambiguate a polyphonic character using the phrase trie.
     ///
     /// Falls back to the char trie's `default_reading`, then to the
@@ -219,10 +255,10 @@ impl<'a> PinyinConverter<'a> {
         let tail = &input.as_bytes()[byte_pos..];
 
         // Try phrase-level match first.
-        if let Some((_matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail) {
-            if let Some(idx) = self.phrase_trie.get_first_pinyin_index(value_bytes) {
-                return self.syllable_str(idx).to_owned();
-            }
+        if let Some((_matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail)
+            && let Some(idx) = self.phrase_trie.get_first_pinyin_index(value_bytes)
+        {
+            return self.syllable_str(idx).to_owned();
         }
 
         // Fall back to single-character default from the char trie.
@@ -347,20 +383,14 @@ mod tests {
     #[test]
     fn char_byte_offsets_ascii() {
         let s = "Hello";
-        let offsets: Vec<usize> = s
-            .char_indices()
-            .map(|(i, _)| i)
-            .collect();
+        let offsets: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
         assert_eq!(offsets, vec![0, 1, 2, 3, 4]);
     }
 
     #[test]
     fn char_byte_offsets_cjk() {
         let s = "\u{4E2D}\u{56FD}"; // 中国
-        let offsets: Vec<usize> = s
-            .char_indices()
-            .map(|(i, _)| i)
-            .collect();
+        let offsets: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
         // Each CJK char is 3 bytes in UTF-8.
         assert_eq!(offsets, vec![0, 3]);
     }
@@ -368,10 +398,7 @@ mod tests {
     #[test]
     fn char_byte_offsets_mixed() {
         let s = "A\u{4E2D}B"; // "A中B"
-        let offsets: Vec<usize> = s
-            .char_indices()
-            .map(|(i, _)| i)
-            .collect();
+        let offsets: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
         // 'A' at 0 (1 byte), '中' at 1 (3 bytes), 'B' at 4 (1 byte).
         assert_eq!(offsets, vec![0, 1, 4]);
     }

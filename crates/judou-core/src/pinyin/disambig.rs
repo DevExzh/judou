@@ -14,25 +14,16 @@ use crate::trie::DATrie;
 /// Performs `longest_prefix_match` on the trie. If a phrase matches
 /// and we can extract the first syllable index, that index is
 /// returned. Otherwise `default_index` is returned.
-///
-/// # Arguments
-///
-/// * `input_bytes` - UTF-8 bytes starting at the polyphonic character.
-/// * `phrase_trie` - The pinyin phrase trie.
-/// * `default_index` - Fallback syllable index when no phrase matches.
-///
-/// # Returns
-///
-/// A `u16` syllable index into the syllable table.
-pub fn disambiguate_char(
+#[allow(dead_code)]
+pub(super) fn disambiguate_char(
     input_bytes: &[u8],
     phrase_trie: &DATrie<'_>,
     default_index: u16,
 ) -> u16 {
-    if let Some((_matched_len, value_bytes)) = phrase_trie.longest_prefix_match(input_bytes) {
-        if let Some(idx) = phrase_trie.get_first_pinyin_index(value_bytes) {
-            return idx;
-        }
+    if let Some((_matched_len, value_bytes)) = phrase_trie.longest_prefix_match(input_bytes)
+        && let Some(idx) = phrase_trie.get_first_pinyin_index(value_bytes)
+    {
+        return idx;
     }
     default_index
 }
@@ -40,17 +31,8 @@ pub fn disambiguate_char(
 /// Decode the per-character syllable indices from a phrase trie value.
 ///
 /// Delegates to `phrase_trie.get_phrase_pinyin_indices(value_bytes, char_count)`.
-///
-/// # Arguments
-///
-/// * `phrase_trie` - The pinyin phrase trie.
-/// * `value_bytes` - Raw value bytes from a trie match.
-/// * `char_count` - Expected number of characters in the phrase.
-///
-/// # Returns
-///
-/// A `Vec<u16>` of syllable indices, one per character in the phrase.
-pub fn decode_phrase_pinyin(
+#[allow(dead_code)]
+pub(super) fn decode_phrase_pinyin(
     phrase_trie: &DATrie<'_>,
     value_bytes: &[u8],
     char_count: usize,
