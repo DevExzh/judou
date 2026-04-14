@@ -108,8 +108,9 @@ impl<'a> PinyinConverter<'a> {
             let skip = crate::simd::ascii_skip(&bytes[pos..]);
             if skip > 0 {
                 // Each ASCII byte is its own character; push individually.
-                for b in &bytes[pos..pos + skip] {
-                    result.push(String::from(*b as char));
+                // Slice from the input &str to avoid char→String overhead.
+                for i in 0..skip {
+                    result.push(input[pos + i..pos + i + 1].to_owned());
                 }
                 pos += skip;
                 continue;
@@ -133,14 +134,22 @@ impl<'a> PinyinConverter<'a> {
                     // multiple characters at once when a phrase matches.
                     let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
                     for syl in &syllables {
-                        result.push(format_syllable(syl, style));
+                        if style == PinyinStyle::ToneMark {
+                            result.push(syl.clone());
+                        } else {
+                            result.push(format_syllable(syl, style));
+                        }
                     }
                     pos += consumed;
                     continue;
                 } else {
                     // Fast path: direct syllable lookup.
                     let syllable = self.syllable_str(syllable_idx);
-                    result.push(format_syllable(syllable, style));
+                    if style == PinyinStyle::ToneMark {
+                        result.push(syllable.to_owned());
+                    } else {
+                        result.push(format_syllable(syllable, style));
+                    }
                 }
             } else {
                 // Non-CJK: pass through unchanged.
@@ -169,8 +178,9 @@ impl<'a> PinyinConverter<'a> {
             // --- ASCII fast lane ---
             let skip = crate::simd::ascii_skip(&bytes[pos..]);
             if skip > 0 {
-                for b in &bytes[pos..pos + skip] {
-                    result.push(vec![String::from(*b as char)]);
+                // Slice from the input &str to avoid char→String overhead.
+                for i in 0..skip {
+                    result.push(vec![input[pos + i..pos + i + 1].to_owned()]);
                 }
                 pos += skip;
                 continue;
@@ -373,7 +383,13 @@ pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
             result
         }
 
-        PinyinStyle::Plain => syllable.chars().map(strip_tone).collect(),
+        PinyinStyle::Plain => {
+            let mut s = String::with_capacity(syllable.len());
+            for c in syllable.chars() {
+                s.push(strip_tone(c));
+            }
+            s
+        }
 
         PinyinStyle::Initial => extract_initial(syllable).to_owned(),
 
