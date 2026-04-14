@@ -80,6 +80,10 @@ impl<'a> Converter<'a> {
 
         output.reserve(input.len());
 
+        // Scratch buffers for batch CJK processing.
+        let mut cp_buf: Vec<u32> = Vec::new();
+        let mut map_buf: Vec<u32> = Vec::new();
+
         while pos < len {
             // --- ASCII fast lane ---
             let skip = crate::simd::ascii_skip(&bytes[pos..]);
@@ -89,7 +93,83 @@ impl<'a> Converter<'a> {
                 continue;
             }
 
-            // --- Decode one UTF-8 character ---
+            // --- Batch CJK fast lane ---
+            // Scan for a contiguous run of 3-byte CJK chars (lead 0xE4..=0xE9).
+            let run_count = scan_cjk_run(&bytes[pos..]);
+            if run_count > 0 {
+                let run_bytes = run_count * 3;
+
+                // Batch-decode codepoints from the 3-byte UTF-8 chars.
+                cp_buf.clear();
+                cp_buf.reserve(run_count);
+                for i in 0..run_count {
+                    let off = pos + i * 3;
+                    let b0 = bytes[off] as u32;
+                    let b1 = bytes[off + 1] as u32;
+                    let b2 = bytes[off + 2] as u32;
+                    let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                    cp_buf.push(cp);
+                }
+
+                // Bulk-map all codepoints through the flat table.
+                map_buf.clear();
+                map_buf.resize(run_count, 0);
+                crate::simd::bulk_map(&cp_buf, &self.flat_table[..], &mut map_buf);
+
+                // Process the mapped batch.
+                let mut i = 0;
+                while i < run_count {
+                    let mapped = map_buf[i];
+                    let cp = cp_buf[i];
+
+                    if mapped == IDENTITY {
+                        // Safety: cp came from valid UTF-8, push original char.
+                        if let Some(ch) = char::from_u32(cp) {
+                            output.push(ch);
+                        }
+                    } else if mapped == PHRASE_DEPENDENT {
+                        // Fall to trie slow path for this character.
+                        let char_pos = pos + i * 3;
+                        // Safety: cp came from valid UTF-8.
+                        let ch = unsafe { char::from_u32_unchecked(cp) };
+                        let consumed = self.resolve_phrase(input, char_pos, ch, output);
+                        // Advance past the consumed bytes.
+                        // resolve_phrase may consume more than one character.
+                        let new_pos = char_pos + consumed;
+                        let batch_end = pos + run_bytes;
+                        if new_pos >= batch_end {
+                            // Phrase consumed past the end of this CJK run.
+                            pos = new_pos;
+                            // Skip the rest of the batch; outer loop continues.
+                            i = run_count; // break
+                            continue;
+                        }
+                        // Phrase consumed within the run; skip the consumed chars.
+                        debug_assert_eq!(consumed % 3, 0);
+                        i += consumed / 3;
+                        continue;
+                    } else {
+                        match char::from_u32(mapped) {
+                            Some(replacement) => output.push(replacement),
+                            None => {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    output.push(ch);
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+
+                // If we didn't jump out due to a phrase match past the run end,
+                // advance pos by the full run.
+                if i == run_count {
+                    pos += run_bytes;
+                }
+                continue;
+            }
+
+            // --- Single non-CJK UTF-8 character fallback ---
             let ch = match input[pos..].chars().next() {
                 Some(c) => c,
                 None => break,
@@ -97,15 +177,15 @@ impl<'a> Converter<'a> {
             let ch_len = ch.len_utf8();
             let cp = ch as u32;
 
-            // --- CJK flat-table lookup ---
             if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                // Lone CJK char that wasn't caught by the run scanner
+                // (shouldn't happen, but handle defensively).
                 let idx = (cp - CJK_BASE) as usize;
                 let mapped = self.flat_table[idx];
 
                 if mapped == IDENTITY {
                     output.push(ch);
                 } else if mapped == PHRASE_DEPENDENT {
-                    // Slow path: try trie-based phrase match
                     let consumed = self.resolve_phrase(input, pos, ch, output);
                     pos += consumed;
                     continue;
@@ -181,6 +261,23 @@ impl<'a> Converter<'a> {
     }
 }
 
+/// Scan for a contiguous run of 3-byte CJK chars (lead bytes 0xE4..=0xE9)
+/// starting at the beginning of `bytes`. Returns the number of CJK chars found.
+#[inline]
+fn scan_cjk_run(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    let len = bytes.len();
+    while offset + 2 < len {
+        let lead = bytes[offset];
+        if lead >= 0xE4 && lead <= 0xE9 {
+            offset += 3;
+        } else {
+            break;
+        }
+    }
+    offset / 3
+}
+
 /// Core fast-path conversion loop.
 ///
 /// Returns `true` if no `PHRASE_DEPENDENT` entries were encountered.
@@ -192,6 +289,10 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
 
     output.reserve(input.len());
 
+    // Scratch buffers for batch CJK processing.
+    let mut cp_buf: Vec<u32> = Vec::new();
+    let mut map_buf: Vec<u32> = Vec::new();
+
     while pos < len {
         // --- ASCII fast lane ---
         let skip = crate::simd::ascii_skip(&bytes[pos..]);
@@ -201,7 +302,59 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
             continue;
         }
 
-        // --- Decode one UTF-8 character ---
+        // --- Batch CJK fast lane ---
+        let run_count = scan_cjk_run(&bytes[pos..]);
+        if run_count > 0 {
+            let run_bytes = run_count * 3;
+
+            // Batch-decode codepoints.
+            cp_buf.clear();
+            cp_buf.reserve(run_count);
+            for i in 0..run_count {
+                let off = pos + i * 3;
+                let b0 = bytes[off] as u32;
+                let b1 = bytes[off + 1] as u32;
+                let b2 = bytes[off + 2] as u32;
+                let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                cp_buf.push(cp);
+            }
+
+            // Bulk-map all codepoints.
+            map_buf.clear();
+            map_buf.resize(run_count, 0);
+            crate::simd::bulk_map(&cp_buf, &table[..], &mut map_buf);
+
+            // Process the mapped batch.
+            for i in 0..run_count {
+                let mapped = map_buf[i];
+                let cp = cp_buf[i];
+
+                if mapped == IDENTITY {
+                    if let Some(ch) = char::from_u32(cp) {
+                        output.push(ch);
+                    }
+                } else if mapped == PHRASE_DEPENDENT {
+                    if let Some(ch) = char::from_u32(cp) {
+                        output.push(ch);
+                    }
+                    all_resolved = false;
+                } else {
+                    match char::from_u32(mapped) {
+                        Some(replacement) => output.push(replacement),
+                        None => {
+                            if let Some(ch) = char::from_u32(cp) {
+                                output.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+
+            pos += run_bytes;
+            continue;
+        }
+
+        // --- Single non-CJK UTF-8 character fallback ---
         let ch = match input[pos..].chars().next() {
             Some(c) => c,
             None => break,
@@ -209,7 +362,6 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
         let ch_len = ch.len_utf8();
         let cp = ch as u32;
 
-        // --- CJK flat-table lookup ---
         if (CJK_BASE..CJK_LIMIT).contains(&cp) {
             let idx = (cp - CJK_BASE) as usize;
             let mapped = table[idx];
