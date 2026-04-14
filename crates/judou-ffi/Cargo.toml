@@ -1,0 +1,14 @@
+[package]
+name = "judou-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "C FFI bindings for judou Chinese text processing"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+judou-core = { path = "../judou-core" }
+
+[build-dependencies]
+cbindgen = "0.28"
