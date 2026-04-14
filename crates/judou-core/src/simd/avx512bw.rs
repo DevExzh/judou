@@ -101,9 +101,65 @@ pub unsafe fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
     }
 }
 
-#[target_feature(enable = "avx512bw")]
+#[target_feature(enable = "avx512bw,avx512f")]
 pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16]) {
-    scalar::pinyin_gather(codepoints, table, output);
+    unsafe {
+        debug_assert!(
+            table.len() >= scalar::CJK_TABLE_LEN,
+            "table must have at least {} entries",
+            scalar::CJK_TABLE_LEN
+        );
+        debug_assert!(
+            output.len() >= codepoints.len(),
+            "output buffer too small: need {}, got {}",
+            codepoints.len(),
+            output.len()
+        );
+
+        let len = codepoints.len();
+        let mut offset = 0;
+
+        let base_v = _mm512_set1_epi32(scalar::CJK_BASE as i32);
+        let range_v = _mm512_set1_epi32((scalar::CJK_LAST - scalar::CJK_BASE) as i32);
+        let zero_256 = _mm256_setzero_si256();
+
+        while offset + 16 <= len {
+            // Load 16 codepoints as __m512i
+            let cp_v = _mm512_loadu_si512(codepoints.as_ptr().add(offset) as *const __m512i);
+
+            // index = codepoint - CJK_BASE (wraps for out-of-range)
+            let idx_v = _mm512_sub_epi32(cp_v, base_v);
+
+            // Range check: native AVX-512 mask compare, returns __mmask16
+            let in_range: __mmask16 = _mm512_cmple_epu32_mask(idx_v, range_v);
+
+            if in_range == 0 {
+                // Fast-zero: all 16 codepoints are out-of-range
+                // 16 u16 = 32 bytes = 256 bits
+                _mm256_storeu_si256(output.as_mut_ptr().add(offset) as *mut __m256i, zero_256);
+            } else {
+                // Extract indices to a stack array, then scalar-load each u16 from table
+                let mut indices = [0i32; 16];
+                _mm512_storeu_si512(indices.as_mut_ptr() as *mut __m512i, idx_v);
+
+                for lane in 0..16 {
+                    if in_range & (1 << lane) != 0 {
+                        *output.get_unchecked_mut(offset + lane) =
+                            *table.get_unchecked(indices[lane] as usize);
+                    } else {
+                        *output.get_unchecked_mut(offset + lane) = 0;
+                    }
+                }
+            }
+
+            offset += 16;
+        }
+
+        // Tail (< 16 remaining): delegate to scalar
+        if offset < len {
+            scalar::pinyin_gather(&codepoints[offset..], table, &mut output[offset..]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -144,5 +200,20 @@ mod tests {
         ] {
             assert_eq!(scalar::cjk_classify(input), unsafe { cjk_classify(input) });
         }
+    }
+
+    #[test]
+    fn avx512bw_pinyin_gather_matches_scalar() {
+        require_avx512bw!();
+        let table: Vec<u16> = (0..scalar::CJK_TABLE_LEN as u16).collect();
+        // 20 elements: 1 full SIMD iteration (16) + scalar tail (4)
+        let cps: Vec<u32> = (0..20)
+            .map(|i| if i % 2 == 0 { scalar::CJK_BASE + i } else { 0x41 + i })
+            .collect();
+        let mut out_scalar = vec![0u16; cps.len()];
+        let mut out_avx512 = vec![0u16; cps.len()];
+        scalar::pinyin_gather(&cps, &table, &mut out_scalar);
+        unsafe { pinyin_gather(&cps, &table, &mut out_avx512) };
+        assert_eq!(out_scalar, out_avx512);
     }
 }
