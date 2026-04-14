@@ -115,7 +115,69 @@ pub unsafe fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
 
 #[target_feature(enable = "avx2")]
 pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16]) {
-    scalar::pinyin_gather(codepoints, table, output);
+    unsafe {
+        debug_assert!(
+            table.len() >= scalar::CJK_TABLE_LEN,
+            "table must have at least {} entries",
+            scalar::CJK_TABLE_LEN
+        );
+        debug_assert!(
+            output.len() >= codepoints.len(),
+            "output buffer too small: need {}, got {}",
+            codepoints.len(),
+            output.len()
+        );
+
+        let len = codepoints.len();
+        let mut offset = 0;
+
+        let base_v = _mm256_set1_epi32(scalar::CJK_BASE as i32);
+        let range_limit = _mm256_set1_epi32((scalar::CJK_LAST - scalar::CJK_BASE) as i32);
+
+        while offset + 8 <= len {
+            // Load 8 codepoints
+            let cp_v = _mm256_loadu_si256(codepoints.as_ptr().add(offset) as *const __m256i);
+
+            // index = codepoint - CJK_BASE (wraps for out-of-range)
+            let index_v = _mm256_sub_epi32(cp_v, base_v);
+
+            // Range check: index <= (CJK_LAST - CJK_BASE) via min_epu32 + cmpeq
+            let clamped = _mm256_min_epu32(index_v, range_limit);
+            let in_range = _mm256_cmpeq_epi32(clamped, index_v);
+
+            // Extract per-lane mask (1 bit per 32-bit lane)
+            let mask = _mm256_movemask_ps(_mm256_castsi256_ps(in_range)) as u32;
+
+            if mask == 0 {
+                // Fast-zero path: all 8 codepoints are out-of-range
+                // Zero-fill 8 u16 slots (16 bytes) in one shot
+                let zero_v = _mm_setzero_si128();
+                _mm_storeu_si128(output.as_mut_ptr().add(offset) as *mut __m128i, zero_v);
+            } else {
+                // Extract indices and scalar-load from u16 table
+                let mut indices = [0i32; 8];
+                _mm256_storeu_si256(indices.as_mut_ptr() as *mut __m256i, index_v);
+
+                for (lane, &idx) in indices.iter().enumerate() {
+                    if mask & (1 << lane) != 0 {
+                        // In-range: load from table
+                        *output.get_unchecked_mut(offset + lane) =
+                            *table.get_unchecked(idx as usize);
+                    } else {
+                        // Out-of-range: write 0
+                        *output.get_unchecked_mut(offset + lane) = 0;
+                    }
+                }
+            }
+
+            offset += 8;
+        }
+
+        // Handle tail (< 8 remaining)
+        if offset < len {
+            scalar::pinyin_gather(&codepoints[offset..], table, &mut output[offset..]);
+        }
+    }
 }
 
 #[cfg(test)]
