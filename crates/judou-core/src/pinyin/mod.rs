@@ -1,0 +1,541 @@
+// crates/judou-core/src/pinyin/mod.rs
+
+//! Pinyin conversion module.
+//!
+//! Converts CJK characters to their pinyin (romanized) readings. Two
+//! code paths are used:
+//!
+//! 1. **Flat table fast path** (~85% of chars): a `[u16; 0x5200]` table
+//!    maps `(codepoint - CJK_BASE)` to a syllable index. Non-polyphonic
+//!    characters are resolved in O(1).
+//!
+//! 2. **Phrase trie slow path** (~15%): polyphonic characters (flat table
+//!    value `0xFFFF`) are disambiguated by context using a longest-prefix
+//!    match on the pinyin phrase trie.
+
+pub mod disambig;
+
+use crate::dict::DictData;
+use crate::trie::DATrie;
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// First codepoint in the CJK Unified Ideographs block (U+4E00).
+const CJK_BASE: u32 = 0x4E00;
+
+/// One past the last codepoint covered by the flat table.
+const CJK_LIMIT: u32 = CJK_BASE + 0x5200;
+
+/// Sentinel value in the flat table indicating a polyphonic character.
+const POLYPHONIC: u16 = 0xFFFF;
+
+// ---------------------------------------------------------------------------
+// PinyinStyle
+// ---------------------------------------------------------------------------
+
+/// The output style for pinyin syllables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinyinStyle {
+    /// Unicode tone marks on vowels (e.g., "zhong1" -> "zhōng").
+    ToneMark,
+    /// Tone number suffix (e.g., "zhong1").
+    ToneNumber,
+    /// No tone information (e.g., "zhong").
+    Plain,
+    /// Only the initial consonant (e.g., "zh").
+    Initial,
+    /// Only the first letter (e.g., "z").
+    FirstLetter,
+}
+
+// ---------------------------------------------------------------------------
+// PinyinConverter
+// ---------------------------------------------------------------------------
+
+/// Converts Chinese text to pinyin readings.
+///
+/// Holds references to the flat lookup table (fast path) and the phrase
+/// trie (slow path). The struct is cheap to construct -- it borrows
+/// static data and allocates only a small `Vec<&str>` for syllable
+/// references.
+pub struct PinyinConverter<'a> {
+    flat_table: &'a [u16; 0x5200],
+    phrase_trie: &'a DATrie<'static>,
+    char_trie: &'a DATrie<'static>,
+    syllables: &'a [String],
+    syllable_refs: Vec<&'a str>,
+}
+
+impl<'a> PinyinConverter<'a> {
+    /// Create a pinyin converter from dictionary data.
+    pub fn new(dict: &'a DictData) -> Self {
+        let syllables = dict.syllables();
+        let syllable_refs: Vec<&'a str> = syllables.iter().map(|s| s.as_str()).collect();
+        Self {
+            flat_table: dict.pinyin_char_table(),
+            phrase_trie: dict.pinyin_phrase_trie(),
+            char_trie: dict.pinyin_char_trie(),
+            syllables,
+            syllable_refs,
+        }
+    }
+
+    /// Convert input text to pinyin, returning one syllable string per
+    /// CJK character and passing through non-CJK characters unchanged.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - UTF-8 input text.
+    /// * `style` - The desired pinyin output style.
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<String>` with one entry per character in the input. CJK
+    /// characters are mapped to their pinyin reading; non-CJK characters
+    /// are passed through as-is.
+    pub fn convert(&self, input: &str, style: PinyinStyle) -> Vec<String> {
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut pos: usize = 0;
+
+        // Rough estimate: one result entry per character.
+        let mut result: Vec<String> = Vec::with_capacity(input.len() / 2);
+
+        while pos < len {
+            // --- ASCII fast lane ---
+            let skip = crate::simd::ascii_skip(&bytes[pos..]);
+            if skip > 0 {
+                // Each ASCII byte is its own character; push individually.
+                for b in &bytes[pos..pos + skip] {
+                    result.push(String::from(*b as char));
+                }
+                pos += skip;
+                continue;
+            }
+
+            // --- Decode one UTF-8 character ---
+            let ch = match input[pos..].chars().next() {
+                Some(c) => c,
+                None => break,
+            };
+            let ch_len = ch.len_utf8();
+            let cp = ch as u32;
+
+            // --- CJK flat-table lookup ---
+            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                let idx = (cp - CJK_BASE) as usize;
+                let syllable_idx = self.flat_table[idx];
+
+                if syllable_idx == POLYPHONIC {
+                    // Slow path: phrase-level disambiguation.
+                    let resolved = self.disambiguate(input, pos, ch);
+                    result.push(format_syllable(&resolved, style));
+                } else {
+                    // Fast path: direct syllable lookup.
+                    let syllable = self.syllable_str(syllable_idx);
+                    result.push(format_syllable(syllable, style));
+                }
+            } else {
+                // Non-CJK: pass through unchanged.
+                result.push(ch.to_string());
+            }
+
+            pos += ch_len;
+        }
+
+        result
+    }
+
+    /// Convert input text to pinyin, returning all possible readings for
+    /// each polyphonic character (heteronym mode).
+    ///
+    /// Each element of the outer `Vec` corresponds to one character in
+    /// the input. For non-polyphonic CJK characters and non-CJK
+    /// characters, the inner `Vec` has exactly one element.
+    pub fn convert_heteronym(&self, input: &str) -> Vec<Vec<String>> {
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut pos: usize = 0;
+        let mut result: Vec<Vec<String>> = Vec::with_capacity(input.len() / 2);
+
+        while pos < len {
+            // --- ASCII fast lane ---
+            let skip = crate::simd::ascii_skip(&bytes[pos..]);
+            if skip > 0 {
+                for b in &bytes[pos..pos + skip] {
+                    result.push(vec![String::from(*b as char)]);
+                }
+                pos += skip;
+                continue;
+            }
+
+            // --- Decode one UTF-8 character ---
+            let ch = match input[pos..].chars().next() {
+                Some(c) => c,
+                None => break,
+            };
+            let ch_len = ch.len_utf8();
+            let cp = ch as u32;
+
+            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                let idx = (cp - CJK_BASE) as usize;
+                let syllable_idx = self.flat_table[idx];
+
+                if syllable_idx == POLYPHONIC {
+                    // Try to get all readings from the char trie.
+                    if let Some(readings) =
+                        self.char_trie.all_readings_for_char(ch, &self.syllable_refs)
+                    {
+                        result.push(readings);
+                    } else {
+                        // Fallback: use phrase trie disambiguation for a
+                        // single best reading.
+                        let resolved = self.disambiguate(input, pos, ch);
+                        result.push(vec![resolved]);
+                    }
+                } else {
+                    let syllable = self.syllable_str(syllable_idx);
+                    result.push(vec![syllable.to_owned()]);
+                }
+            } else {
+                result.push(vec![ch.to_string()]);
+            }
+
+            pos += ch_len;
+        }
+
+        result
+    }
+
+    // -- Internal helpers -----------------------------------------------------
+
+    /// Disambiguate a polyphonic character using the phrase trie.
+    ///
+    /// Falls back to the char trie's `default_reading`, then to the
+    /// syllable at index 0 (or "?" if the syllable table is empty).
+    fn disambiguate(&self, input: &str, byte_pos: usize, ch: char) -> String {
+        let tail = &input.as_bytes()[byte_pos..];
+
+        // Try phrase-level match first.
+        if let Some((_matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail) {
+            if let Some(idx) = self.phrase_trie.get_first_pinyin_index(value_bytes) {
+                return self.syllable_str(idx).to_owned();
+            }
+        }
+
+        // Fall back to single-character default from the char trie.
+        if let Some(idx) = self.char_trie.default_reading(ch) {
+            return self.syllable_str(idx).to_owned();
+        }
+
+        // Last resort: return "?" as a placeholder.
+        "?".to_owned()
+    }
+
+    /// Look up a syllable string by index, returning "?" if out of
+    /// bounds.
+    #[inline]
+    fn syllable_str(&self, idx: u16) -> &str {
+        let i = idx as usize;
+        if i < self.syllables.len() {
+            &self.syllables[i]
+        } else {
+            "?"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format helper
+// ---------------------------------------------------------------------------
+
+/// Format a syllable string according to the given `PinyinStyle`.
+///
+/// Currently only `ToneMark` is implemented (returns the syllable as-is,
+/// assuming the syllable table already contains tone-marked forms).
+/// All other styles return `todo!()` -- they will be implemented in Task 16.
+pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
+    match style {
+        PinyinStyle::ToneMark => syllable.to_owned(),
+        _ => todo!("Task 16: format conversion for {:?}", style),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Convenience functions
+// ---------------------------------------------------------------------------
+
+/// Convert Chinese text to pinyin with tone marks.
+///
+/// This is a convenience wrapper around `PinyinConverter`.
+pub fn to_pinyin(dict: &DictData, input: &str) -> Vec<String> {
+    PinyinConverter::new(dict).convert(input, PinyinStyle::ToneMark)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- PinyinStyle tests ----------------------------------------------------
+
+    #[test]
+    fn pinyin_style_enum_construction() {
+        let styles = [
+            PinyinStyle::ToneMark,
+            PinyinStyle::ToneNumber,
+            PinyinStyle::Plain,
+            PinyinStyle::Initial,
+            PinyinStyle::FirstLetter,
+        ];
+        assert_eq!(styles.len(), 5);
+    }
+
+    #[test]
+    fn pinyin_style_debug() {
+        let s = format!("{:?}", PinyinStyle::ToneMark);
+        assert!(s.contains("ToneMark"));
+    }
+
+    #[test]
+    fn pinyin_style_eq() {
+        assert_eq!(PinyinStyle::ToneMark, PinyinStyle::ToneMark);
+        assert_ne!(PinyinStyle::ToneMark, PinyinStyle::Plain);
+    }
+
+    #[test]
+    fn pinyin_style_clone() {
+        let a = PinyinStyle::ToneMark;
+        let b = a;
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn pinyin_style_hash() {
+        use std::collections::HashSet;
+        let mut set = HashSet::new();
+        set.insert(PinyinStyle::ToneMark);
+        set.insert(PinyinStyle::Plain);
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&PinyinStyle::ToneMark));
+    }
+
+    // -- Constants tests ------------------------------------------------------
+
+    #[test]
+    fn cjk_constants_are_correct() {
+        assert_eq!(CJK_BASE, 0x4E00);
+        assert_eq!(CJK_LIMIT, 0x4E00 + 0x5200);
+        assert_eq!(POLYPHONIC, 0xFFFF);
+    }
+
+    // -- format_syllable tests ------------------------------------------------
+
+    #[test]
+    fn format_syllable_tone_mark_passthrough() {
+        assert_eq!(format_syllable("zhong1", PinyinStyle::ToneMark), "zhong1");
+        assert_eq!(format_syllable("", PinyinStyle::ToneMark), "");
+    }
+
+    // -- Char byte offset tests -----------------------------------------------
+
+    #[test]
+    fn char_byte_offsets_ascii() {
+        let s = "Hello";
+        let offsets: Vec<usize> = s
+            .char_indices()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(offsets, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn char_byte_offsets_cjk() {
+        let s = "\u{4E2D}\u{56FD}"; // 中国
+        let offsets: Vec<usize> = s
+            .char_indices()
+            .map(|(i, _)| i)
+            .collect();
+        // Each CJK char is 3 bytes in UTF-8.
+        assert_eq!(offsets, vec![0, 3]);
+    }
+
+    #[test]
+    fn char_byte_offsets_mixed() {
+        let s = "A\u{4E2D}B"; // "A中B"
+        let offsets: Vec<usize> = s
+            .char_indices()
+            .map(|(i, _)| i)
+            .collect();
+        // 'A' at 0 (1 byte), '中' at 1 (3 bytes), 'B' at 4 (1 byte).
+        assert_eq!(offsets, vec![0, 1, 4]);
+    }
+
+    // -- Non-CJK passthrough tests -------------------------------------------
+
+    #[test]
+    fn non_cjk_passthrough_ascii() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        let result = conv.convert("Hello", PinyinStyle::ToneMark);
+        assert_eq!(result, vec!["H", "e", "l", "l", "o"]);
+    }
+
+    #[test]
+    fn non_cjk_passthrough_empty() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        let result = conv.convert("", PinyinStyle::ToneMark);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn non_cjk_passthrough_punctuation() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        let result = conv.convert("!", PinyinStyle::ToneMark);
+        assert_eq!(result, vec!["!"]);
+    }
+
+    #[test]
+    fn non_cjk_passthrough_japanese() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        // Hiragana is outside CJK range, should pass through.
+        let result = conv.convert("\u{3053}\u{3093}", PinyinStyle::ToneMark);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0], "\u{3053}");
+        assert_eq!(result[1], "\u{3093}");
+    }
+
+    // -- Converter creation tests ---------------------------------------------
+
+    #[test]
+    fn converter_new_does_not_panic() {
+        let dd = DictData::global();
+        let _conv = PinyinConverter::new(dd);
+    }
+
+    #[test]
+    fn converter_syllable_refs_match_syllables() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        assert_eq!(conv.syllable_refs.len(), conv.syllables.len());
+        for (owned, borrowed) in conv.syllables.iter().zip(conv.syllable_refs.iter()) {
+            assert_eq!(owned.as_str(), *borrowed);
+        }
+    }
+
+    // -- Basic pinyin lookup tests (with global dict) -------------------------
+
+    #[test]
+    fn basic_pinyin_lookup_known_char() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        // '中' (U+4E2D) should produce a non-empty pinyin reading.
+        let result = conv.convert("\u{4E2D}", PinyinStyle::ToneMark);
+        assert_eq!(result.len(), 1, "expected 1 result for single CJK char");
+        assert!(
+            !result[0].is_empty() && result[0] != "?",
+            "pinyin for '中' should not be empty or '?', got: {:?}",
+            result[0]
+        );
+    }
+
+    #[test]
+    fn basic_pinyin_lookup_multiple_chars() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        // "中国" should produce 2 pinyin readings.
+        let result = conv.convert("\u{4E2D}\u{56FD}", PinyinStyle::ToneMark);
+        assert_eq!(result.len(), 2);
+        for (i, r) in result.iter().enumerate() {
+            assert!(
+                !r.is_empty() && r != "?",
+                "pinyin for char {} should not be empty or '?', got: {:?}",
+                i,
+                r
+            );
+        }
+    }
+
+    #[test]
+    fn pinyin_mixed_cjk_and_ascii() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        let result = conv.convert("A\u{4E2D}B", PinyinStyle::ToneMark);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0], "A");
+        assert_eq!(result[2], "B");
+        // Middle element should be the pinyin for '中'.
+        assert!(!result[1].is_empty() && result[1] != "?");
+    }
+
+    // -- convert_heteronym tests ----------------------------------------------
+
+    #[test]
+    fn convert_heteronym_non_cjk() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        let result = conv.convert_heteronym("AB");
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0], vec!["A"]);
+        assert_eq!(result[1], vec!["B"]);
+    }
+
+    #[test]
+    fn convert_heteronym_known_char() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        let result = conv.convert_heteronym("\u{4E2D}");
+        assert_eq!(result.len(), 1);
+        assert!(!result[0].is_empty());
+        // Each inner vec should have at least one reading.
+        for reading in &result[0] {
+            assert!(!reading.is_empty());
+        }
+    }
+
+    #[test]
+    fn convert_heteronym_empty() {
+        let dd = DictData::global();
+        let conv = PinyinConverter::new(dd);
+        let result = conv.convert_heteronym("");
+        assert!(result.is_empty());
+    }
+
+    // -- to_pinyin convenience function tests ---------------------------------
+
+    #[test]
+    fn to_pinyin_convenience_function() {
+        let dd = DictData::global();
+        let result = to_pinyin(dd, "\u{4E2D}");
+        assert_eq!(result.len(), 1);
+        assert!(!result[0].is_empty() && result[0] != "?");
+    }
+
+    // -- disambiguate helper tests (unit-level) -------------------------------
+
+    #[test]
+    fn disambiguate_falls_back_gracefully() {
+        // With empty tries, disambiguate should return "?" for any char.
+        let empty_phrase = DATrie::empty();
+        let empty_char = DATrie::empty();
+        let syllables: Vec<String> = vec!["zhong1".to_string()];
+        let syllable_refs: Vec<&str> = syllables.iter().map(|s| s.as_str()).collect();
+        let conv = PinyinConverter {
+            flat_table: &[0u16; 0x5200],
+            phrase_trie: &empty_phrase,
+            char_trie: &empty_char,
+            syllables: &syllables,
+            syllable_refs,
+        };
+        let result = conv.disambiguate("\u{4E2D}", 0, '\u{4E2D}');
+        assert_eq!(result, "?");
+    }
+}
