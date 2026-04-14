@@ -104,6 +104,9 @@ pub struct Dag {
     pub entries: Vec<u64>,
     /// Per-character start index into `entries`. Length = num_chars + 1.
     pub index: Vec<u32>,
+    /// Byte-offset to character-index map. Length = input_byte_len + 1.
+    /// Computed once in `build_dag` and reused by `dp_route` and callers.
+    pub byte_to_char: Vec<u32>,
 }
 
 impl Dag {
@@ -112,6 +115,7 @@ impl Dag {
         Self {
             entries: Vec::new(),
             index: vec![0],
+            byte_to_char: Vec::new(),
         }
     }
 
@@ -120,6 +124,7 @@ impl Dag {
         self.entries.clear();
         self.index.clear();
         self.index.push(0);
+        self.byte_to_char.clear();
     }
 
     /// Number of character positions in this DAG.
@@ -207,6 +212,9 @@ pub fn build_dag(input: &[u8], trie: &DATrie<'_>, dag: &mut Dag) {
     dag.index.push(dag.entries.len() as u32);
 
     debug_assert_eq!(char_count, num_chars);
+
+    // Store the byte-to-char map so callers don't have to recompute it.
+    dag.byte_to_char = byte_to_char;
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +232,7 @@ pub fn build_dag(input: &[u8], trie: &DATrie<'_>, dag: &mut Dag) {
 /// then convert that to a character index and repeat.
 ///
 /// `total_freq` should be the sum of all dictionary frequencies (as `f64`).
-pub fn dp_route(dag: &Dag, input: &[u8], total_freq: f64, route: &mut Vec<(u32, f64)>) {
+pub fn dp_route(dag: &Dag, total_freq: f64, route: &mut Vec<(u32, f64)>) {
     route.clear();
 
     let num_chars = dag.num_chars();
@@ -232,13 +240,16 @@ pub fn dp_route(dag: &Dag, input: &[u8], total_freq: f64, route: &mut Vec<(u32, 
         return;
     }
 
-    let byte_to_char = build_byte_offsets(input);
+    let byte_to_char = &dag.byte_to_char;
+    // input byte length is byte_to_char.len() - 1 (the sentinel at the end
+    // holds the total character count).
+    let input_len = byte_to_char.len() - 1;
     let ln_total = total_freq.ln();
 
     // route[i] = (best_end_byte_offset, best_cumulative_log_prob) for char i.
     // route[num_chars] = sentinel (end of string, prob 0.0).
     route.resize(num_chars + 1, (0, 0.0));
-    route[num_chars] = (input.len() as u32, 0.0);
+    route[num_chars] = (input_len as u32, 0.0);
 
     // Right-to-left sweep.
     for ci in (0..num_chars).rev() {
@@ -519,7 +530,7 @@ mod tests {
     fn dp_route_empty_input() {
         let dag = Dag::new();
         let mut route = Vec::new();
-        dp_route(&dag, b"", 1.0, &mut route);
+        dp_route(&dag, 1.0, &mut route);
         assert!(route.is_empty());
     }
 
@@ -531,7 +542,7 @@ mod tests {
         build_dag(input, &trie, &mut dag);
 
         let mut route = Vec::new();
-        dp_route(&dag, input, 60000.0, &mut route);
+        dp_route(&dag, 60000.0, &mut route);
 
         // 1 char + 1 sentinel = 2 entries.
         assert_eq!(route.len(), 2);
@@ -552,7 +563,7 @@ mod tests {
 
         let total_freq = 1000.0;
         let mut route = Vec::new();
-        dp_route(&dag, input, total_freq, &mut route);
+        dp_route(&dag, total_freq, &mut route);
 
         // route should have 3 entries: char 0, char 1, sentinel.
         assert_eq!(route.len(), 3);
@@ -580,7 +591,7 @@ mod tests {
 
         let total_freq = 10000.0;
         let mut route = Vec::new();
-        dp_route(&dag, input, total_freq, &mut route);
+        dp_route(&dag, total_freq, &mut route);
 
         // 4 chars + 1 sentinel = 5 entries.
         assert_eq!(route.len(), 5);
@@ -614,7 +625,7 @@ mod tests {
 
         let total_freq = 10000.0;
         let mut route = Vec::new();
-        dp_route(&dag, input, total_freq, &mut route);
+        dp_route(&dag, total_freq, &mut route);
 
         assert_eq!(route.len(), 5);
 
@@ -643,12 +654,12 @@ mod tests {
 
         let input1 = "AB".as_bytes();
         build_dag(input1, &trie, &mut dag);
-        dp_route(&dag, input1, 100.0, &mut route);
+        dp_route(&dag, 100.0, &mut route);
         assert_eq!(route.len(), 3);
 
         let input2 = "ABCD".as_bytes();
         build_dag(input2, &trie, &mut dag);
-        dp_route(&dag, input2, 100.0, &mut route);
+        dp_route(&dag, 100.0, &mut route);
         assert_eq!(route.len(), 5);
     }
 
@@ -671,7 +682,7 @@ mod tests {
 
         // Run DP.
         let mut route = Vec::new();
-        dp_route(&dag, input, total_freq, &mut route);
+        dp_route(&dag, total_freq, &mut route);
         assert_eq!(route.len(), 6); // 5 chars + sentinel
 
         // Walk the route and verify we get valid UTF-8 segments.

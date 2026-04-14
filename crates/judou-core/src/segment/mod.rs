@@ -14,7 +14,7 @@ pub mod mmseg;
 use core::ops::Range;
 
 use crate::dict::DictData;
-use dag::{Dag, build_byte_offsets, build_dag, dp_route};
+use dag::{Dag, build_dag, dp_route};
 use hmm::{HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES, viterbi};
 use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
 
@@ -131,9 +131,9 @@ impl<'a> Segmenter<'a> {
         let total_freq = self.dict.total_freq() as f64;
 
         build_dag(bytes, trie, &mut self.dag);
-        dp_route(&self.dag, bytes, total_freq, &mut self.route);
+        dp_route(&self.dag, total_freq, &mut self.route);
 
-        let byte_to_char = build_byte_offsets(bytes);
+        let byte_to_char = &self.dag.byte_to_char;
         let num_chars = self.dag.num_chars();
 
         // Walk route to collect raw word ranges.
