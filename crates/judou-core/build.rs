@@ -1,0 +1,996 @@
+// crates/judou-core/build.rs
+
+//! Build script for judou-core.
+//!
+//! Compiles dictionary text files into compact binary formats and generates
+//! `dict_data.rs` in `$OUT_DIR` which is `include!`-ed by `src/dict/mod.rs`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+// ============================================================================
+// Self-contained trie builder (copied from src/trie/build.rs)
+//
+// We cannot `include!("src/trie/build.rs")` because it uses `use super::*`
+// paths that don't resolve in a build-script context. The binary format
+// constants MUST match those in `src/trie/lookup.rs`.
+// ============================================================================
+
+const MAGIC: u32 = 0x4A44_4F55;
+const VERSION: u16 = 1;
+const HEADER_SIZE: usize = 16;
+const FREE: u32 = u32::MAX;
+
+struct TrieData {
+    base: Vec<i32>,
+    check: Vec<u32>,
+    values: Vec<u8>,
+    num_values: u32,
+}
+
+fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
+    if entries.is_empty() {
+        return TrieData {
+            base: Vec::new(),
+            check: Vec::new(),
+            values: Vec::new(),
+            num_values: 0,
+        };
+    }
+
+    let mut trie = TrieData {
+        base: vec![0i32; 1],
+        check: vec![FREE; 1],
+        values: Vec::new(),
+        num_values: 0,
+    };
+
+    trie.check[0] = 0;
+    insert_range(&mut trie, entries, 0, 0);
+
+    let last_used = find_last_used(&trie);
+    let trim_len = last_used + 1;
+    trie.base.truncate(trim_len);
+    trie.check.truncate(trim_len);
+
+    trie
+}
+
+fn serialize_trie(trie: &TrieData) -> Vec<u8> {
+    let num_states = trie.base.len() as u32;
+    let header_and_arrays = HEADER_SIZE + (num_states as usize) * 4 * 2;
+    let total = header_and_arrays + trie.values.len();
+    let mut buf = Vec::with_capacity(total);
+
+    buf.extend_from_slice(&MAGIC.to_le_bytes());
+    buf.extend_from_slice(&VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&num_states.to_le_bytes());
+    buf.extend_from_slice(&trie.num_values.to_le_bytes());
+
+    for &b in &trie.base {
+        buf.extend_from_slice(&b.to_le_bytes());
+    }
+    for &c in &trie.check {
+        buf.extend_from_slice(&c.to_le_bytes());
+    }
+    buf.extend_from_slice(&trie.values);
+
+    buf
+}
+
+fn alloc_value(trie: &mut TrieData, value: &[u8]) -> u32 {
+    let idx = trie.num_values;
+    trie.num_values += 1;
+    let mut buf = [0u8; 4];
+    let copy_len = value.len().min(4);
+    buf[..copy_len].copy_from_slice(&value[..copy_len]);
+    trie.values.extend_from_slice(&buf);
+    idx
+}
+
+fn ensure_size(trie: &mut TrieData, min_len: usize) {
+    if trie.base.len() < min_len {
+        trie.base.resize(min_len, 0);
+        trie.check.resize(min_len, FREE);
+    }
+}
+
+fn find_base(trie: &TrieData, children: &[u8]) -> i32 {
+    debug_assert!(!children.is_empty());
+    let mut b: usize = 1;
+    'outer: loop {
+        let within_bounds = trie.check.len();
+        for &c in children {
+            let slot = b + c as usize;
+            if slot < within_bounds && trie.check[slot] != FREE {
+                b += 1;
+                continue 'outer;
+            }
+        }
+        return b as i32;
+    }
+}
+
+fn insert_range(
+    trie: &mut TrieData,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    state: usize,
+    depth: usize,
+) {
+    let terminal_value: Option<&[u8]> = entries
+        .iter()
+        .find(|(k, _)| k.len() == depth)
+        .map(|(_, v)| v.as_slice());
+
+    let mut child_groups: Vec<(u8, Vec<usize>)> = Vec::new();
+    for (i, (k, _)) in entries.iter().enumerate() {
+        if k.len() <= depth {
+            continue;
+        }
+        let byte = k[depth];
+        if let Some(last) = child_groups.last_mut()
+            && last.0 == byte
+        {
+            last.1.push(i);
+            continue;
+        }
+        child_groups.push((byte, vec![i]));
+    }
+
+    let has_children = !child_groups.is_empty();
+
+    if let Some(tv) = terminal_value
+        && !has_children
+    {
+        let vi = alloc_value(trie, tv);
+        trie.base[state] = -(vi as i32 + 1);
+        return;
+    }
+
+    if !has_children {
+        return;
+    }
+
+    let mut children_bytes: Vec<u8> = Vec::with_capacity(child_groups.len() + 1);
+    let is_internal_terminal = terminal_value.is_some();
+    if is_internal_terminal {
+        children_bytes.push(0);
+    }
+    for &(byte, _) in &child_groups {
+        children_bytes.push(byte);
+    }
+
+    let b = find_base(trie, &children_bytes);
+    trie.base[state] = b;
+
+    let max_slot = b as usize + *children_bytes.iter().max().unwrap() as usize + 1;
+    ensure_size(trie, max_slot);
+
+    if is_internal_terminal {
+        let null_slot = b as usize;
+        let vi = alloc_value(trie, terminal_value.unwrap());
+        trie.check[null_slot] = state as u32;
+        trie.base[null_slot] = -(vi as i32 + 1);
+    }
+
+    for &(byte, _) in &child_groups {
+        let child_state = b as usize + byte as usize;
+        trie.check[child_state] = state as u32;
+    }
+
+    for (byte, indices) in &child_groups {
+        let child_state = b as usize + *byte as usize;
+        let sub_entries: Vec<(Vec<u8>, Vec<u8>)> = indices
+            .iter()
+            .map(|&i| entries[i].clone())
+            .collect();
+        insert_range(trie, &sub_entries, child_state, depth + 1);
+    }
+}
+
+fn find_last_used(trie: &TrieData) -> usize {
+    for i in (0..trie.check.len()).rev() {
+        if trie.check[i] != FREE {
+            return i;
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Constants matching dict/mod.rs
+// ============================================================================
+
+const CJK_BASE: u32 = 0x4E00;
+const CJK_TABLE_LEN: usize = 0x5200;
+
+// ============================================================================
+// Data builders
+// ============================================================================
+
+/// Locate the project data directory (relative to the crate root).
+fn data_dir() -> PathBuf {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    Path::new(&manifest_dir).join("../../data")
+}
+
+// -- Segmentation trie -------------------------------------------------------
+
+struct SegResult {
+    trie_bytes: Vec<u8>,
+    total_freq: u64,
+}
+
+fn build_seg_trie(data_path: &Path) -> SegResult {
+    let dict_path = data_path.join("segment/dict.txt");
+    let content = fs::read_to_string(&dict_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", dict_path.display(), e));
+
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut total_freq: u64 = 0;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, [' ', '\t']);
+        let word = parts.next().unwrap();
+        let freq_str = parts.next().unwrap_or("1").trim();
+        let freq: u32 = freq_str.parse().unwrap_or(1);
+        total_freq += freq as u64;
+        entries.push((word.as_bytes().to_vec(), freq.to_le_bytes().to_vec()));
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let trie = build_datrie(&entries);
+    let trie_bytes = serialize_trie(&trie);
+
+    SegResult { trie_bytes, total_freq }
+}
+
+// -- Conversion tables (S->T and T->S) ---------------------------------------
+
+struct ConvertResult {
+    char_table: Vec<u8>,       // CJK_TABLE_LEN * 4 bytes (u32 LE per entry)
+    phrase_trie_bytes: Vec<u8>,
+    string_table: Vec<u8>,
+}
+
+fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
+    let chars_path = data_path.join(format!("convert/{}_chars.txt", prefix));
+    let phrases_path = data_path.join(format!("convert/{}_phrases.txt", prefix));
+
+    // -- Character flat table -------------------------------------------------
+    let mut char_table = vec![0u32; CJK_TABLE_LEN];
+
+    let chars_content = fs::read_to_string(&chars_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", chars_path.display(), e));
+    for line in chars_content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, [' ', '\t']);
+        let from_str = parts.next().unwrap();
+        let to_str = parts.next().unwrap_or("").trim();
+        if from_str.is_empty() || to_str.is_empty() {
+            continue;
+        }
+        let from_char = from_str.chars().next().unwrap();
+        let to_char = to_str.chars().next().unwrap();
+        let from_cp = from_char as u32;
+        if from_cp >= CJK_BASE && ((from_cp - CJK_BASE) as usize) < CJK_TABLE_LEN {
+            char_table[(from_cp - CJK_BASE) as usize] = to_char as u32;
+        }
+    }
+
+    // Serialize flat table as LE bytes.
+    let mut char_table_bytes = Vec::with_capacity(CJK_TABLE_LEN * 4);
+    for &cp in &char_table {
+        char_table_bytes.extend_from_slice(&cp.to_le_bytes());
+    }
+
+    // -- Phrase trie + string table -------------------------------------------
+    let mut string_table: Vec<u8> = Vec::new();
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+    let phrases_content = fs::read_to_string(&phrases_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", phrases_path.display(), e));
+    for line in phrases_content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, [' ', '\t']);
+        let from_str = parts.next().unwrap();
+        let to_str = parts.next().unwrap_or("").trim();
+        if from_str.is_empty() || to_str.is_empty() {
+            continue;
+        }
+
+        // String table entry: [len: u16][utf8_bytes]
+        let offset = string_table.len() as u32;
+        let to_bytes = to_str.as_bytes();
+        string_table.extend_from_slice(&(to_bytes.len() as u16).to_le_bytes());
+        string_table.extend_from_slice(to_bytes);
+
+        // Trie value: offset into the string table (u32 LE).
+        entries.push((from_str.as_bytes().to_vec(), offset.to_le_bytes().to_vec()));
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let trie = build_datrie(&entries);
+    let phrase_trie_bytes = serialize_trie(&trie);
+
+    ConvertResult {
+        char_table: char_table_bytes,
+        phrase_trie_bytes,
+        string_table,
+    }
+}
+
+// -- Pinyin characters -------------------------------------------------------
+
+struct PinyinCharsResult {
+    char_table: Vec<u8>,       // CJK_TABLE_LEN * 2 bytes (u16 LE per entry)
+    char_trie_bytes: Vec<u8>,  // single-char trie for heteronym lookup
+}
+
+fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> PinyinCharsResult {
+    let chars_path = data_path.join("pinyin/chars.txt");
+    let content = fs::read_to_string(&chars_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", chars_path.display(), e));
+
+    let mut char_table = vec![0xFFFFu16; CJK_TABLE_LEN];
+    let mut trie_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // We'll also store phrase-style data for chars with multiple readings.
+    let mut phrase_data: Vec<u8> = Vec::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, [' ', '\t']);
+        let char_str = parts.next().unwrap();
+        let pinyin_str = parts.next().unwrap_or("").trim();
+        if char_str.is_empty() || pinyin_str.is_empty() {
+            continue;
+        }
+        let ch = char_str.chars().next().unwrap();
+        let cp = ch as u32;
+
+        // Parse all readings.
+        let readings: Vec<&str> = pinyin_str.split_whitespace().collect();
+        if readings.is_empty() {
+            continue;
+        }
+
+        // Default reading (first one) -> flat table.
+        if let Some(&default_idx) = syllable_map.get(readings[0])
+            && cp >= CJK_BASE
+            && ((cp - CJK_BASE) as usize) < CJK_TABLE_LEN
+        {
+            char_table[(cp - CJK_BASE) as usize] = default_idx;
+        }
+
+        // Trie entry: char -> phrase-data offset.
+        // Phrase data: [char_count: u8][idx0: u16][idx1: u16]...
+        let offset = phrase_data.len() as u32;
+        phrase_data.push(readings.len() as u8);
+        for reading in &readings {
+            let idx = syllable_map.get(*reading).copied().unwrap_or(0xFFFF);
+            phrase_data.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        trie_entries.push((char_str.as_bytes().to_vec(), offset.to_le_bytes().to_vec()));
+    }
+
+    trie_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Build the char trie with phrase data embedded in the trie's value region.
+    // DATrie::get_phrase_pinyin reads from self.vals, so the phrase data must
+    // be appended after the normal 4-byte value slots.
+    let mut trie_data = build_datrie(&trie_entries);
+
+    // The trie values region already has num_values * 4 bytes of offset values.
+    // We need to adjust each offset by adding num_values * 4 (the size of the
+    // offset table that precedes the actual data in vals).
+    let offset_base = trie_data.num_values as u32 * 4;
+    // Fix up the stored offsets.
+    for i in 0..trie_data.num_values as usize {
+        let start = i * 4;
+        let old_offset = u32::from_le_bytes([
+            trie_data.values[start],
+            trie_data.values[start + 1],
+            trie_data.values[start + 2],
+            trie_data.values[start + 3],
+        ]);
+        let new_offset = old_offset + offset_base;
+        trie_data.values[start..start + 4].copy_from_slice(&new_offset.to_le_bytes());
+    }
+    // Append phrase_data to the values region.
+    trie_data.values.extend_from_slice(&phrase_data);
+
+    let char_trie_bytes = serialize_trie(&trie_data);
+
+    // Serialize flat table as LE bytes.
+    let mut char_table_bytes = Vec::with_capacity(CJK_TABLE_LEN * 2);
+    for &si in &char_table {
+        char_table_bytes.extend_from_slice(&si.to_le_bytes());
+    }
+
+    PinyinCharsResult {
+        char_table: char_table_bytes,
+        char_trie_bytes,
+    }
+}
+
+// -- Pinyin phrases ----------------------------------------------------------
+
+struct PinyinPhrasesResult {
+    phrase_trie_bytes: Vec<u8>,
+    phrase_data: Vec<u8>,
+}
+
+fn build_pinyin_phrases(data_path: &Path, syllable_map: &HashMap<String, u16>) -> PinyinPhrasesResult {
+    let phrases_path = data_path.join("pinyin/phrases.txt");
+    let content = fs::read_to_string(&phrases_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", phrases_path.display(), e));
+
+    let mut phrase_data: Vec<u8> = Vec::new();
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, [' ', '\t']);
+        let phrase = parts.next().unwrap();
+        let pinyin_str = parts.next().unwrap_or("").trim();
+        if phrase.is_empty() || pinyin_str.is_empty() {
+            continue;
+        }
+
+        let readings: Vec<&str> = pinyin_str.split_whitespace().collect();
+        let offset = phrase_data.len() as u32;
+
+        // Phrase data: [char_count: u8][idx0: u16][idx1: u16]...
+        phrase_data.push(readings.len() as u8);
+        for reading in &readings {
+            let idx = syllable_map.get(*reading).copied().unwrap_or(0xFFFF);
+            phrase_data.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        entries.push((phrase.as_bytes().to_vec(), offset.to_le_bytes().to_vec()));
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Same approach as pinyin chars: embed phrase_data in trie's vals region.
+    let mut trie_data = build_datrie(&entries);
+    let offset_base = trie_data.num_values as u32 * 4;
+    for i in 0..trie_data.num_values as usize {
+        let start = i * 4;
+        let old_offset = u32::from_le_bytes([
+            trie_data.values[start],
+            trie_data.values[start + 1],
+            trie_data.values[start + 2],
+            trie_data.values[start + 3],
+        ]);
+        let new_offset = old_offset + offset_base;
+        trie_data.values[start..start + 4].copy_from_slice(&new_offset.to_le_bytes());
+    }
+    trie_data.values.extend_from_slice(&phrase_data);
+
+    let phrase_trie_bytes = serialize_trie(&trie_data);
+
+    PinyinPhrasesResult {
+        phrase_trie_bytes,
+        phrase_data,
+    }
+}
+
+// -- Syllables ---------------------------------------------------------------
+
+fn load_syllables(data_path: &Path) -> (Vec<String>, HashMap<String, u16>) {
+    let path = data_path.join("pinyin/syllables.txt");
+    let content = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
+
+    let mut syllables = Vec::new();
+    let mut map = HashMap::new();
+
+    for line in content.lines() {
+        let s = line.trim().to_string();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let idx = syllables.len() as u16;
+        map.insert(s.clone(), idx);
+        syllables.push(s);
+    }
+
+    (syllables, map)
+}
+
+// -- HMM data ----------------------------------------------------------------
+
+/// Packed HMM binary format:
+/// ```text
+/// [initial: [f64; 4]]                           (32 bytes)
+/// [transition: [[f64; 4]; 4]]                   (128 bytes)
+/// [num_emission_b: u32]                          (4 bytes)
+/// [num_emission_m: u32]                          (4 bytes)
+/// [num_emission_e: u32]                          (4 bytes)
+/// [num_emission_s: u32]                          (4 bytes)
+/// [emission_b: [(u32, f64); n]]                  (12 * n)
+/// [emission_m: [(u32, f64); n]]                  (12 * n)
+/// [emission_e: [(u32, f64); n]]                  (12 * n)
+/// [emission_s: [(u32, f64); n]]                  (12 * n)
+/// ```
+fn build_hmm(data_path: &Path) -> Vec<u8> {
+    let initial_path = data_path.join("hmm/initial.txt");
+    let transition_path = data_path.join("hmm/transition.txt");
+    let emission_path = data_path.join("hmm/emission.txt");
+
+    // State name to index.
+    let state_idx = |s: &str| -> usize {
+        match s.trim() {
+            "B" => 0,
+            "M" => 1,
+            "E" => 2,
+            "S" => 3,
+            other => panic!("unknown HMM state: '{}'", other),
+        }
+    };
+
+    // -- Initial probabilities ------------------------------------------------
+    let mut initial = [f64::NEG_INFINITY; 4];
+    let content = fs::read_to_string(&initial_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", initial_path.display(), e));
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let state = parts.next().unwrap();
+        let prob: f64 = parts.next().unwrap().parse().unwrap();
+        initial[state_idx(state)] = prob;
+    }
+
+    // -- Transition probabilities ---------------------------------------------
+    let mut transition = [[f64::NEG_INFINITY; 4]; 4];
+    let content = fs::read_to_string(&transition_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", transition_path.display(), e));
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let from = parts.next().unwrap();
+        let to = parts.next().unwrap();
+        let prob: f64 = parts.next().unwrap().parse().unwrap();
+        transition[state_idx(from)][state_idx(to)] = prob;
+    }
+
+    // -- Emission probabilities -----------------------------------------------
+    let mut emissions: [Vec<(u32, f64)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let content = fs::read_to_string(&emission_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", emission_path.display(), e));
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let state = parts.next().unwrap();
+        let ch_str = parts.next().unwrap();
+        let prob: f64 = parts.next().unwrap().parse().unwrap();
+        let ch = ch_str.chars().next().unwrap();
+        emissions[state_idx(state)].push((ch as u32, prob));
+    }
+
+    // Sort each emission table by codepoint for binary search.
+    for table in &mut emissions {
+        table.sort_by_key(|&(cp, _)| cp);
+    }
+
+    // -- Serialize ------------------------------------------------------------
+    let mut blob = Vec::new();
+
+    // Initial (4 * 8 = 32 bytes).
+    for &p in &initial {
+        blob.extend_from_slice(&p.to_le_bytes());
+    }
+
+    // Transition (4 * 4 * 8 = 128 bytes).
+    for row in &transition {
+        for &p in row {
+            blob.extend_from_slice(&p.to_le_bytes());
+        }
+    }
+
+    // Emission counts (4 * 4 = 16 bytes).
+    for table in &emissions {
+        blob.extend_from_slice(&(table.len() as u32).to_le_bytes());
+    }
+
+    // Emission entries.
+    for table in &emissions {
+        for &(cp, prob) in table {
+            blob.extend_from_slice(&cp.to_le_bytes());
+            blob.extend_from_slice(&prob.to_le_bytes());
+        }
+    }
+
+    blob
+}
+
+// ============================================================================
+// Code generation
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn generate_dict_data_rs(
+    out_dir: &Path,
+    seg: &SegResult,
+    st: &ConvertResult,
+    ts: &ConvertResult,
+    pinyin_chars: &PinyinCharsResult,
+    pinyin_phrases: &PinyinPhrasesResult,
+    hmm_blob: &[u8],
+    syllables: &[String],
+) {
+    // Write all binary blobs to OUT_DIR.
+    let write_bin = |name: &str, data: &[u8]| {
+        let path = out_dir.join(name);
+        fs::write(&path, data)
+            .unwrap_or_else(|e| panic!("cannot write {}: {}", path.display(), e));
+    };
+
+    write_bin("seg_trie.bin", &seg.trie_bytes);
+    write_bin("st_char_table.bin", &st.char_table);
+    write_bin("st_phrase_trie.bin", &st.phrase_trie_bytes);
+    write_bin("st_string_table.bin", &st.string_table);
+    write_bin("ts_char_table.bin", &ts.char_table);
+    write_bin("ts_phrase_trie.bin", &ts.phrase_trie_bytes);
+    write_bin("ts_string_table.bin", &ts.string_table);
+    write_bin("pinyin_char_table.bin", &pinyin_chars.char_table);
+    write_bin("pinyin_char_trie.bin", &pinyin_chars.char_trie_bytes);
+    write_bin("pinyin_phrase_trie.bin", &pinyin_phrases.phrase_trie_bytes);
+    write_bin("pinyin_phrase_data.bin", &pinyin_phrases.phrase_data);
+    write_bin("hmm.bin", hmm_blob);
+
+    // Generate dict_data.rs.
+    let rs_path = out_dir.join("dict_data.rs");
+    let mut f = fs::File::create(&rs_path)
+        .unwrap_or_else(|e| panic!("cannot create {}: {}", rs_path.display(), e));
+
+    // Write static byte arrays.
+    writeln!(f, "// Auto-generated by build.rs — do not edit.").unwrap();
+    writeln!(f).unwrap();
+
+    let statics = [
+        ("SEG_TRIE_DATA", "seg_trie.bin"),
+        ("ST_CHAR_TABLE_DATA", "st_char_table.bin"),
+        ("ST_PHRASE_TRIE_DATA", "st_phrase_trie.bin"),
+        ("ST_STRING_TABLE_DATA", "st_string_table.bin"),
+        ("TS_CHAR_TABLE_DATA", "ts_char_table.bin"),
+        ("TS_PHRASE_TRIE_DATA", "ts_phrase_trie.bin"),
+        ("TS_STRING_TABLE_DATA", "ts_string_table.bin"),
+        ("PINYIN_CHAR_TABLE_DATA", "pinyin_char_table.bin"),
+        ("PINYIN_CHAR_TRIE_DATA", "pinyin_char_trie.bin"),
+        ("PINYIN_PHRASE_TRIE_DATA", "pinyin_phrase_trie.bin"),
+        ("PINYIN_PHRASE_DATA", "pinyin_phrase_data.bin"),
+        ("HMM_DATA", "hmm.bin"),
+    ];
+
+    for (name, file) in &statics {
+        writeln!(
+            f,
+            r#"static {name}_BYTES: &[u8] = {{
+    #[repr(C, align(8))]
+    struct Aligned<const N: usize>([u8; N]);
+    const BYTES: &Aligned<{{ include_bytes!(concat!(env!("OUT_DIR"), "/{file}")).len() }}> =
+        &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/{file}")));
+    &BYTES.0
+}};"#
+        ).unwrap();
+        writeln!(f).unwrap();
+    }
+
+    // Write syllable list.
+    writeln!(f, "const SYLLABLE_LIST: &[&str] = &[").unwrap();
+    for s in syllables {
+        writeln!(f, "    {:?},", s).unwrap();
+    }
+    writeln!(f, "];").unwrap();
+    writeln!(f).unwrap();
+
+    // Write total_freq constant.
+    writeln!(f, "const TOTAL_FREQ: u64 = {};", seg.total_freq).unwrap();
+    writeln!(f).unwrap();
+
+    // Write the _build_dict_data function.
+    writeln!(f, r#"fn _build_dict_data() -> DictData {{
+    use crate::trie::DATrie;
+
+    // Helper to cast a flat byte table to a &'static [T; CJK_TABLE_LEN] reference.
+    // If the data is properly aligned, we borrow in-place. Otherwise, we copy
+    // into a boxed array and leak it for a 'static lifetime.
+    fn cast_u32_table(data: &'static [u8]) -> &'static [u32; CJK_TABLE_LEN] {{
+        assert_eq!(data.len(), CJK_TABLE_LEN * 4);
+        let ptr = data.as_ptr();
+        if (ptr as usize).is_multiple_of(core::mem::align_of::<u32>()) {{
+            unsafe {{ &*(ptr as *const [u32; CJK_TABLE_LEN]) }}
+        }} else {{
+            let mut arr = Box::new([0u32; CJK_TABLE_LEN]);
+            for i in 0..CJK_TABLE_LEN {{
+                let off = i * 4;
+                arr[i] = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]);
+            }}
+            Box::leak(arr)
+        }}
+    }}
+
+    fn cast_u16_table(data: &'static [u8]) -> &'static [u16; CJK_TABLE_LEN] {{
+        assert_eq!(data.len(), CJK_TABLE_LEN * 2);
+        let ptr = data.as_ptr();
+        if (ptr as usize).is_multiple_of(core::mem::align_of::<u16>()) {{
+            unsafe {{ &*(ptr as *const [u16; CJK_TABLE_LEN]) }}
+        }} else {{
+            let mut arr = Box::new([0u16; CJK_TABLE_LEN]);
+            for i in 0..CJK_TABLE_LEN {{
+                let off = i * 2;
+                arr[i] = u16::from_le_bytes([data[off], data[off+1]]);
+            }}
+            Box::leak(arr)
+        }}
+    }}
+
+    // Parse HMM binary blob.
+    fn parse_hmm(data: &[u8]) -> HmmData {{
+        let mut pos = 0;
+
+        let read_f64 = |data: &[u8], pos: &mut usize| -> f64 {{
+            let bytes = [
+                data[*pos], data[*pos+1], data[*pos+2], data[*pos+3],
+                data[*pos+4], data[*pos+5], data[*pos+6], data[*pos+7],
+            ];
+            *pos += 8;
+            f64::from_le_bytes(bytes)
+        }};
+
+        let read_u32 = |data: &[u8], pos: &mut usize| -> u32 {{
+            let bytes = [data[*pos], data[*pos+1], data[*pos+2], data[*pos+3]];
+            *pos += 4;
+            u32::from_le_bytes(bytes)
+        }};
+
+        let mut initial = [0.0f64; 4];
+        for v in initial.iter_mut() {{
+            *v = read_f64(data, &mut pos);
+        }}
+
+        let mut transition = [[0.0f64; 4]; 4];
+        for row in transition.iter_mut() {{
+            for v in row.iter_mut() {{
+                *v = read_f64(data, &mut pos);
+            }}
+        }}
+
+        let num_b = read_u32(data, &mut pos) as usize;
+        let num_m = read_u32(data, &mut pos) as usize;
+        let num_e = read_u32(data, &mut pos) as usize;
+        let num_s = read_u32(data, &mut pos) as usize;
+
+        let read_emissions = |data: &[u8], pos: &mut usize, count: usize| -> Vec<HmmEmission> {{
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {{
+                let codepoint = read_u32(data, pos);
+                let log_prob = read_f64(data, pos);
+                v.push(HmmEmission {{ codepoint, log_prob }});
+            }}
+            v
+        }};
+
+        let emission_b = read_emissions(data, &mut pos, num_b);
+        let emission_m = read_emissions(data, &mut pos, num_m);
+        let emission_e = read_emissions(data, &mut pos, num_e);
+        let emission_s = read_emissions(data, &mut pos, num_s);
+
+        HmmData {{
+            initial,
+            transition,
+            emission_b,
+            emission_m,
+            emission_e,
+            emission_s,
+        }}
+    }}
+
+    let seg_trie = DATrie::from_bytes(SEG_TRIE_DATA_BYTES)
+        .expect("build-generated seg_trie.bin is invalid");
+    let st_phrase_trie = DATrie::from_bytes(ST_PHRASE_TRIE_DATA_BYTES)
+        .expect("build-generated st_phrase_trie.bin is invalid");
+    let ts_phrase_trie = DATrie::from_bytes(TS_PHRASE_TRIE_DATA_BYTES)
+        .expect("build-generated ts_phrase_trie.bin is invalid");
+    let pinyin_char_trie = DATrie::from_bytes(PINYIN_CHAR_TRIE_DATA_BYTES)
+        .expect("build-generated pinyin_char_trie.bin is invalid");
+    let pinyin_phrase_trie = DATrie::from_bytes(PINYIN_PHRASE_TRIE_DATA_BYTES)
+        .expect("build-generated pinyin_phrase_trie.bin is invalid");
+
+    let st_char_table = cast_u32_table(ST_CHAR_TABLE_DATA_BYTES);
+    let ts_char_table = cast_u32_table(TS_CHAR_TABLE_DATA_BYTES);
+    let pinyin_char_table = cast_u16_table(PINYIN_CHAR_TABLE_DATA_BYTES);
+
+    let hmm = parse_hmm(HMM_DATA_BYTES);
+
+    let syllables: Vec<String> = SYLLABLE_LIST.iter().map(|s| s.to_string()).collect();
+
+    DictData {{
+        seg_trie,
+        st_phrase_trie,
+        ts_phrase_trie,
+        pinyin_char_trie,
+        pinyin_phrase_trie,
+        st_char_table,
+        ts_char_table,
+        pinyin_char_table,
+        hmm,
+        total_freq: TOTAL_FREQ,
+        syllables,
+        st_string_table: ST_STRING_TABLE_DATA_BYTES,
+        ts_string_table: TS_STRING_TABLE_DATA_BYTES,
+        pinyin_phrase_data: PINYIN_PHRASE_DATA_BYTES,
+    }}
+}}"#).unwrap();
+}
+
+// ============================================================================
+// Verification
+// ============================================================================
+
+fn verify_output(out_dir: &Path) {
+    // Verify all expected binary files exist and are non-empty.
+    let files = [
+        "seg_trie.bin",
+        "st_char_table.bin",
+        "st_phrase_trie.bin",
+        "st_string_table.bin",
+        "ts_char_table.bin",
+        "ts_phrase_trie.bin",
+        "ts_string_table.bin",
+        "pinyin_char_table.bin",
+        "pinyin_char_trie.bin",
+        "pinyin_phrase_trie.bin",
+        "pinyin_phrase_data.bin",
+        "hmm.bin",
+        "dict_data.rs",
+    ];
+    for name in &files {
+        let path = out_dir.join(name);
+        let meta = fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("missing output file {}: {}", path.display(), e));
+        assert!(
+            meta.len() > 0,
+            "output file {} is empty",
+            path.display()
+        );
+    }
+
+    // Verify flat tables have correct size.
+    let st_table = out_dir.join("st_char_table.bin");
+    let st_size = fs::metadata(&st_table).unwrap().len();
+    assert_eq!(
+        st_size as usize,
+        CJK_TABLE_LEN * 4,
+        "st_char_table.bin has wrong size: expected {}, got {}",
+        CJK_TABLE_LEN * 4,
+        st_size
+    );
+
+    let ts_table = out_dir.join("ts_char_table.bin");
+    let ts_size = fs::metadata(&ts_table).unwrap().len();
+    assert_eq!(
+        ts_size as usize,
+        CJK_TABLE_LEN * 4,
+        "ts_char_table.bin has wrong size: expected {}, got {}",
+        CJK_TABLE_LEN * 4,
+        ts_size
+    );
+
+    let pinyin_table = out_dir.join("pinyin_char_table.bin");
+    let pinyin_size = fs::metadata(&pinyin_table).unwrap().len();
+    assert_eq!(
+        pinyin_size as usize,
+        CJK_TABLE_LEN * 2,
+        "pinyin_char_table.bin has wrong size: expected {}, got {}",
+        CJK_TABLE_LEN * 2,
+        pinyin_size
+    );
+
+    // Verify trie binaries start with the correct magic.
+    let trie_files = [
+        "seg_trie.bin",
+        "st_phrase_trie.bin",
+        "ts_phrase_trie.bin",
+        "pinyin_char_trie.bin",
+        "pinyin_phrase_trie.bin",
+    ];
+    for name in &trie_files {
+        let path = out_dir.join(name);
+        let data = fs::read(&path).unwrap();
+        assert!(
+            data.len() >= HEADER_SIZE,
+            "{} is too short for a trie header",
+            name
+        );
+        let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        assert_eq!(
+            magic, MAGIC,
+            "{} has wrong magic: expected 0x{:08X}, got 0x{:08X}",
+            name, MAGIC, magic
+        );
+    }
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let data_path = data_dir();
+
+    // Set up rerun-if-changed for all data files.
+    let data_dirs = ["segment", "convert", "pinyin", "hmm"];
+    for dir in &data_dirs {
+        let dir_path = data_path.join(dir);
+        if dir_path.exists() {
+            println!("cargo:rerun-if-changed={}", dir_path.display());
+            if let Ok(entries) = fs::read_dir(&dir_path) {
+                for entry in entries.flatten() {
+                    println!("cargo:rerun-if-changed={}", entry.path().display());
+                }
+            }
+        }
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+
+    // Load syllables first (needed by pinyin builders).
+    let (syllables, syllable_map) = load_syllables(&data_path);
+
+    // Build all data.
+    let seg = build_seg_trie(&data_path);
+    let st = build_convert(&data_path, "st");
+    let ts = build_convert(&data_path, "ts");
+    let pinyin_chars = build_pinyin_chars(&data_path, &syllable_map);
+    let pinyin_phrases = build_pinyin_phrases(&data_path, &syllable_map);
+    let hmm_blob = build_hmm(&data_path);
+
+    // Generate the Rust source file.
+    generate_dict_data_rs(
+        &out_dir,
+        &seg,
+        &st,
+        &ts,
+        &pinyin_chars,
+        &pinyin_phrases,
+        &hmm_blob,
+        &syllables,
+    );
+
+    // Post-generation integrity checks.
+    verify_output(&out_dir);
+}
