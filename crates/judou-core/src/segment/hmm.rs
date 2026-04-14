@@ -1,0 +1,469 @@
+// crates/judou-core/src/segment/hmm.rs
+
+use core::ops::Range;
+
+/// HMM states for Chinese word segmentation.
+/// B = Begin (first char of multi-char word)
+/// M = Middle (interior char of multi-char word)
+/// E = End (last char of multi-char word)
+/// S = Single (single-char word)
+pub const B: usize = 0;
+pub const M: usize = 1;
+pub const E: usize = 2;
+pub const S: usize = 3;
+pub const NUM_STATES: usize = 4;
+
+/// Valid transitions: state -> list of successor states.
+/// B -> {M, E}
+/// M -> {M, E}
+/// E -> {B, S}
+/// S -> {B, S}
+const TRANSITIONS: [[usize; 2]; NUM_STATES] = [
+    [M, E],  // from B
+    [M, E],  // from M
+    [B, S],  // from E
+    [B, S],  // from S
+];
+
+/// HMM model with references to pre-computed probability tables.
+///
+/// All probabilities are stored as `ln(prob)` (natural log).
+pub struct HmmModel<'a> {
+    /// Initial state log-probabilities. Length = NUM_STATES.
+    pub initial: &'a [f64; NUM_STATES],
+    /// Transition log-probabilities. `transition[from][to]`.
+    /// Shape: [NUM_STATES][NUM_STATES]. Invalid transitions store f64::NEG_INFINITY.
+    pub transition: &'a [[f64; NUM_STATES]; NUM_STATES],
+    /// Per-state emission tables.
+    pub emission: &'a [HmmEmission<'a>; NUM_STATES],
+}
+
+/// Emission probability table for a single HMM state.
+///
+/// Keys are Unicode codepoints stored as a sorted `u32` array.
+/// Values are the corresponding `ln(prob)` entries.
+/// Lookup is via binary search on `keys`.
+pub struct HmmEmission<'a> {
+    /// Sorted codepoint keys.
+    pub keys: &'a [u32],
+    /// Corresponding log-probability values. Same length as `keys`.
+    pub values: &'a [f64],
+}
+
+impl<'a> HmmEmission<'a> {
+    /// Look up the emission log-probability for `codepoint`.
+    /// Returns a large negative value if the codepoint is not found.
+    pub fn get(&self, codepoint: u32) -> f64 {
+        match self.keys.binary_search(&codepoint) {
+            Ok(idx) => self.values[idx],
+            Err(_) => -20.0, // floor penalty for unseen emissions
+        }
+    }
+}
+
+/// Run the Viterbi algorithm on a sequence of characters and produce
+/// word boundary byte ranges.
+///
+/// `chars` is the sequence of Unicode characters to segment.
+/// `result` receives `Range<usize>` values representing byte ranges
+/// in the original input. The caller must provide the byte offset of
+/// the first character in `byte_offset_start` so that the ranges are
+/// relative to the full input string.
+///
+/// The state sequence is converted to word boundaries:
+/// - B starts a new word.
+/// - M continues the current word.
+/// - E ends the current word (the range is emitted).
+/// - S is a single-character word (emitted immediately).
+pub fn viterbi(
+    model: &HmmModel,
+    chars: &[char],
+    byte_offset_start: usize,
+    result: &mut Vec<Range<usize>>,
+) {
+    let n = chars.len();
+    if n == 0 {
+        return;
+    }
+
+    // Viterbi tables: `prob[t][s]` = best log-prob of being in state s at time t.
+    // `prev[t][s]` = best predecessor state at time t.
+    let mut prob = vec![[f64::NEG_INFINITY; NUM_STATES]; n];
+    let mut prev = vec![[0_usize; NUM_STATES]; n];
+
+    // Initialization (t = 0).
+    let cp0 = chars[0] as u32;
+    for s in 0..NUM_STATES {
+        prob[0][s] = model.initial[s] + model.emission[s].get(cp0);
+    }
+
+    // Recursion (t = 1..n-1).
+    for t in 1..n {
+        let cp = chars[t] as u32;
+        for s in 0..NUM_STATES {
+            let emit = model.emission[s].get(cp);
+            let mut best_prob = f64::NEG_INFINITY;
+            let mut best_prev = 0_usize;
+
+            // Only consider valid predecessors.
+            // A state `p` can transition to `s` if `s` is in TRANSITIONS[p].
+            for p in 0..NUM_STATES {
+                if TRANSITIONS[p].contains(&s) {
+                    let score = prob[t - 1][p] + model.transition[p][s] + emit;
+                    if score > best_prob {
+                        best_prob = score;
+                        best_prev = p;
+                    }
+                }
+            }
+
+            prob[t][s] = best_prob;
+            prev[t][s] = best_prev;
+        }
+    }
+
+    // Termination: pick the best final state.
+    // Valid final states are E and S (a word must end).
+    let mut best_state = E;
+    if prob[n - 1][S] > prob[n - 1][E] {
+        best_state = S;
+    }
+
+    // Backtrace to recover the state sequence.
+    let mut states = vec![0_usize; n];
+    states[n - 1] = best_state;
+    for t in (0..n - 1).rev() {
+        states[t] = prev[t + 1][states[t + 1]];
+    }
+
+    // Convert state sequence to byte ranges.
+    states_to_ranges(chars, &states, byte_offset_start, result);
+}
+
+/// Convert a state sequence (B/M/E/S) into word-boundary byte ranges.
+///
+/// Rules:
+/// - B: start a new word.
+/// - M: continue the current word.
+/// - E: end the current word, emit range.
+/// - S: emit a single-character word.
+fn states_to_ranges(
+    chars: &[char],
+    states: &[usize],
+    byte_offset_start: usize,
+    result: &mut Vec<Range<usize>>,
+) {
+    let mut byte_pos = byte_offset_start;
+    let mut word_start = byte_pos;
+
+    for (i, &state) in states.iter().enumerate() {
+        let ch_len = chars[i].len_utf8();
+
+        match state {
+            B => {
+                // Start a new word.
+                word_start = byte_pos;
+            }
+            M => {
+                // Continue current word (no action needed).
+            }
+            E => {
+                // End current word.
+                result.push(word_start..byte_pos + ch_len);
+            }
+            S => {
+                // Single-character word.
+                result.push(byte_pos..byte_pos + ch_len);
+            }
+            _ => {
+                // Should not happen with 4 states.
+                result.push(byte_pos..byte_pos + ch_len);
+            }
+        }
+
+        byte_pos += ch_len;
+    }
+
+    // If the sequence ends in B or M (shouldn't happen with valid
+    // constraints, but handle gracefully), emit the remaining range.
+    if !states.is_empty() {
+        let last = *states.last().unwrap();
+        if last == B || last == M {
+            result.push(word_start..byte_pos);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- HmmEmission binary search ----
+
+    #[test]
+    fn emission_get_found() {
+        let keys: &[u32] = &[0x4E00, 0x4E01, 0x4E02];
+        let values: &[f64] = &[-1.0, -2.0, -3.0];
+        let emission = HmmEmission { keys, values };
+
+        assert_eq!(emission.get(0x4E00), -1.0);
+        assert_eq!(emission.get(0x4E01), -2.0);
+        assert_eq!(emission.get(0x4E02), -3.0);
+    }
+
+    #[test]
+    fn emission_get_not_found() {
+        let keys: &[u32] = &[0x4E00, 0x4E02];
+        let values: &[f64] = &[-1.0, -3.0];
+        let emission = HmmEmission { keys, values };
+
+        assert_eq!(emission.get(0x4E01), -20.0); // floor penalty
+    }
+
+    #[test]
+    fn emission_get_empty() {
+        let emission = HmmEmission {
+            keys: &[],
+            values: &[],
+        };
+        assert_eq!(emission.get(0x4E00), -20.0);
+    }
+
+    // ---- states_to_ranges ----
+
+    #[test]
+    fn states_to_ranges_single_char_s() {
+        let chars = &['我']; // 3 bytes
+        let states = &[S];
+        let mut result = Vec::new();
+        states_to_ranges(chars, states, 0, &mut result);
+        assert_eq!(result, vec![0..3]);
+    }
+
+    #[test]
+    fn states_to_ranges_two_char_word_be() {
+        let chars = &['我', '们']; // 3 + 3 = 6 bytes
+        let states = &[B, E];
+        let mut result = Vec::new();
+        states_to_ranges(chars, states, 0, &mut result);
+        assert_eq!(result, vec![0..6]);
+    }
+
+    #[test]
+    fn states_to_ranges_three_char_word_bme() {
+        let chars = &['北', '京', '市']; // 3 + 3 + 3 = 9 bytes
+        let states = &[B, M, E];
+        let mut result = Vec::new();
+        states_to_ranges(chars, states, 0, &mut result);
+        assert_eq!(result, vec![0..9]);
+    }
+
+    #[test]
+    fn states_to_ranges_mixed() {
+        // "我们喜欢" -> "我们" (BE) + "喜欢" (BE)
+        let chars = &['我', '们', '喜', '欢'];
+        let states = &[B, E, B, E];
+        let mut result = Vec::new();
+        states_to_ranges(chars, states, 0, &mut result);
+        assert_eq!(result, vec![0..6, 6..12]);
+    }
+
+    #[test]
+    fn states_to_ranges_all_singles() {
+        let chars = &['我', '是'];
+        let states = &[S, S];
+        let mut result = Vec::new();
+        states_to_ranges(chars, states, 0, &mut result);
+        assert_eq!(result, vec![0..3, 3..6]);
+    }
+
+    #[test]
+    fn states_to_ranges_with_byte_offset() {
+        // Start at byte offset 10 (e.g., after ASCII prefix).
+        let chars = &['我'];
+        let states = &[S];
+        let mut result = Vec::new();
+        states_to_ranges(chars, states, 10, &mut result);
+        assert_eq!(result, vec![10..13]);
+    }
+
+    #[test]
+    fn states_to_ranges_empty() {
+        let mut result = Vec::new();
+        states_to_ranges(&[], &[], 0, &mut result);
+        assert!(result.is_empty());
+    }
+
+    // ---- viterbi with synthetic model ----
+
+    /// Build a simple HMM model that strongly favors "S S" for two
+    /// characters (i.e., each character is its own word).
+    fn make_all_singles_model() -> (
+        [f64; NUM_STATES],
+        [[f64; NUM_STATES]; NUM_STATES],
+        [HmmEmission<'static>; NUM_STATES],
+    ) {
+        // Initial: strongly favor S.
+        let initial = [-10.0, -10.0, -10.0, -0.1]; // S is most likely
+
+        // Transition: S -> S is strongly favored.
+        let mut transition = [[f64::NEG_INFINITY; NUM_STATES]; NUM_STATES];
+        // Valid transitions only:
+        transition[B][M] = -10.0;
+        transition[B][E] = -10.0;
+        transition[M][M] = -10.0;
+        transition[M][E] = -10.0;
+        transition[E][B] = -10.0;
+        transition[E][S] = -10.0;
+        transition[S][B] = -10.0;
+        transition[S][S] = -0.1; // strongly favor S -> S
+
+        // Emission: all states emit all characters with equal probability,
+        // but S has a bonus.
+        static KEYS_B: [u32; 0] = [];
+        static VALS_B: [f64; 0] = [];
+        static KEYS_M: [u32; 0] = [];
+        static VALS_M: [f64; 0] = [];
+        static KEYS_E: [u32; 0] = [];
+        static VALS_E: [f64; 0] = [];
+        static KEYS_S: [u32; 0] = [];
+        static VALS_S: [f64; 0] = [];
+
+        let emission = [
+            HmmEmission { keys: &KEYS_B, values: &VALS_B }, // B
+            HmmEmission { keys: &KEYS_M, values: &VALS_M }, // M
+            HmmEmission { keys: &KEYS_E, values: &VALS_E }, // E
+            HmmEmission { keys: &KEYS_S, values: &VALS_S }, // S
+        ];
+
+        (initial, transition, emission)
+    }
+
+    #[test]
+    fn viterbi_all_singles() {
+        let (initial, transition, emission) = make_all_singles_model();
+        let model = HmmModel {
+            initial: &initial,
+            transition: &transition,
+            emission: &emission,
+        };
+
+        let chars: Vec<char> = "我们".chars().collect();
+        let mut result = Vec::new();
+        viterbi(&model, &chars, 0, &mut result);
+
+        // With the all-singles model, each character should be its own word.
+        assert_eq!(result, vec![0..3, 3..6]);
+    }
+
+    /// Build a model that favors "B E" (two-char words).
+    fn make_compound_model() -> (
+        [f64; NUM_STATES],
+        [[f64; NUM_STATES]; NUM_STATES],
+        [HmmEmission<'static>; NUM_STATES],
+    ) {
+        // Initial: favor B.
+        let initial = [-0.1, -10.0, -10.0, -10.0]; // B is most likely
+
+        let mut transition = [[f64::NEG_INFINITY; NUM_STATES]; NUM_STATES];
+        transition[B][M] = -10.0;
+        transition[B][E] = -0.1;   // B -> E strongly favored
+        transition[M][M] = -10.0;
+        transition[M][E] = -10.0;
+        transition[E][B] = -0.1;   // E -> B for next word
+        transition[E][S] = -10.0;
+        transition[S][B] = -10.0;
+        transition[S][S] = -10.0;
+
+        static KEYS: [u32; 0] = [];
+        static VALS: [f64; 0] = [];
+
+        let emission = [
+            HmmEmission { keys: &KEYS, values: &VALS },
+            HmmEmission { keys: &KEYS, values: &VALS },
+            HmmEmission { keys: &KEYS, values: &VALS },
+            HmmEmission { keys: &KEYS, values: &VALS },
+        ];
+
+        (initial, transition, emission)
+    }
+
+    #[test]
+    fn viterbi_compound_words() {
+        let (initial, transition, emission) = make_compound_model();
+        let model = HmmModel {
+            initial: &initial,
+            transition: &transition,
+            emission: &emission,
+        };
+
+        let chars: Vec<char> = "我们喜欢".chars().collect(); // 4 chars
+        let mut result = Vec::new();
+        viterbi(&model, &chars, 0, &mut result);
+
+        // Model favors B-E pairs, so we expect two two-char words.
+        assert_eq!(result, vec![0..6, 6..12]);
+    }
+
+    #[test]
+    fn viterbi_empty_input() {
+        let (initial, transition, emission) = make_all_singles_model();
+        let model = HmmModel {
+            initial: &initial,
+            transition: &transition,
+            emission: &emission,
+        };
+
+        let mut result = Vec::new();
+        viterbi(&model, &[], 0, &mut result);
+
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn viterbi_single_char() {
+        let (initial, transition, emission) = make_all_singles_model();
+        let model = HmmModel {
+            initial: &initial,
+            transition: &transition,
+            emission: &emission,
+        };
+
+        let chars: Vec<char> = "我".chars().collect();
+        let mut result = Vec::new();
+        viterbi(&model, &chars, 0, &mut result);
+
+        // Single character should be labeled S.
+        assert_eq!(result, vec![0..3]);
+    }
+
+    #[test]
+    fn viterbi_with_byte_offset() {
+        let (initial, transition, emission) = make_all_singles_model();
+        let model = HmmModel {
+            initial: &initial,
+            transition: &transition,
+            emission: &emission,
+        };
+
+        let chars: Vec<char> = "我".chars().collect();
+        let mut result = Vec::new();
+        viterbi(&model, &chars, 15, &mut result);
+
+        assert_eq!(result, vec![15..18]);
+    }
+
+    // ---- transition constraint validation ----
+
+    #[test]
+    fn valid_transitions_are_correct() {
+        // B -> M, E
+        assert_eq!(TRANSITIONS[B], [M, E]);
+        // M -> M, E
+        assert_eq!(TRANSITIONS[M], [M, E]);
+        // E -> B, S
+        assert_eq!(TRANSITIONS[E], [B, S]);
+        // S -> B, S
+        assert_eq!(TRANSITIONS[S], [B, S]);
+    }
+}
