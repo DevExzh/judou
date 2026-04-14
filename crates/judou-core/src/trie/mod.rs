@@ -1,3 +1,4 @@
+pub mod build;
 pub mod lookup;
 
 // Re-export primary types for ergonomic imports:
