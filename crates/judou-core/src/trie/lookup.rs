@@ -593,6 +593,38 @@ where
     }
 }
 
+// -- Test helpers (cfg(test) only) -------------------------------------------
+
+#[cfg(test)]
+impl DATrie<'static> {
+    /// Build a trie from `(key, freq)` entries for unit testing.
+    ///
+    /// Each key is a `&str` (UTF-8) and each value is a `u32` frequency stored
+    /// as 4 little-endian bytes. The returned `DATrie` owns a leaked `Vec<u8>`
+    /// so it lives for `'static` — acceptable in tests.
+    pub fn from_test_entries(entries: &[(&str, u32)]) -> Self {
+        Self::from_test_entries_with_freq(entries)
+    }
+
+    /// Same as [`from_test_entries`] — provided for name clarity.
+    pub fn from_test_entries_with_freq(entries: &[(&str, u32)]) -> Self {
+        use super::build::{build_datrie, serialize_trie};
+
+        let mut sorted: Vec<(Vec<u8>, Vec<u8>)> = entries
+            .iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.to_le_bytes().to_vec()))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let trie_data = build_datrie(&sorted);
+        let blob = serialize_trie(&trie_data);
+
+        // Leak the blob so we can hand out a `DATrie<'static>`.
+        let leaked: &'static [u8] = Box::leak(blob.into_boxed_slice());
+        DATrie::from_bytes(leaked).expect("test trie blob should be valid")
+    }
+}
+
 // -- Tests --------------------------------------------------------------------
 
 #[cfg(test)]
