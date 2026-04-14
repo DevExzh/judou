@@ -98,22 +98,26 @@ pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16
     scalar::pinyin_gather(codepoints, table, output);
 }
 
-// Stubs for non-aarch64 targets
+// Stubs for non-aarch64 targets (compiled but unused on other architectures).
+#[allow(dead_code)]
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn ascii_skip(input: &[u8]) -> usize {
     scalar::ascii_skip(input)
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn cjk_classify(input: &[u8]) -> u64 {
     scalar::cjk_classify(input)
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
     scalar::bulk_map(codepoints, table, output);
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16]) {
     scalar::pinyin_gather(codepoints, table, output);
