@@ -1,0 +1,214 @@
+# judou (句读)
+
+High-performance Chinese text processing library written in Rust.
+
+Provides word segmentation, Traditional/Simplified Chinese conversion, and pinyin lookup with SIMD acceleration across multiple platforms.
+
+## Features
+
+- **Word segmentation** -- DAG + dynamic programming with HMM Viterbi for out-of-vocabulary words, plus forward/reverse/bidirectional maximum match modes
+- **T/S conversion** -- Traditional-to-Simplified and Simplified-to-Traditional with phrase-level disambiguation via double-array trie
+- **Pinyin** -- Character-to-pinyin with 5 output styles and polyphonic disambiguation
+- **SIMD acceleration** -- Platform-adaptive fast paths for ASCII detection, CJK scanning, and batch lookups
+- **Multiple interfaces** -- Rust library, CLI binary, C FFI (`cdylib`), and WebAssembly
+
+## Crate Structure
+
+```
+judou/
+  crates/
+    judou-core/     Core library (segmentation, conversion, pinyin, SIMD, trie, dict)
+    judou-cli/      Command-line interface (clap-based)
+    judou-ffi/      C dynamic library with cbindgen header generation
+  wasm/             WebAssembly bindings via wasm-bindgen (standalone, not a workspace member)
+```
+
+## Quick Start (Rust)
+
+Add `judou-core` as a dependency:
+
+```toml
+[dependencies]
+judou-core = { path = "crates/judou-core" }
+```
+
+```rust
+use judou_core::{Judou, PinyinStyle, SegmentMode};
+
+let ju = Judou::new();
+
+// Word segmentation
+let words = ju.segment("我们喜欢北京烤鸭", SegmentMode::Dag);
+
+// Traditional -> Simplified
+let simplified = ju.to_simplified("記憶體容量");
+
+// Simplified -> Traditional
+let traditional = ju.to_traditional("内存容量");
+
+// Pinyin
+let pinyin = ju.pinyin("中国人", PinyinStyle::ToneMark);
+// => ["zhōng", "guó", "rén"]
+
+// Fused pipeline
+let result = ju.pipeline("我們喜歡聽音樂")
+    .segment(SegmentMode::Dag)
+    .to_simplified()
+    .pinyin(PinyinStyle::ToneMark)
+    .run();
+
+if let Some(segs) = result.segment_strs() {
+    println!("segments: {:?}", segs);
+}
+if let Some(conv) = result.converted() {
+    println!("converted: {conv}");
+}
+if let Some(py) = result.pinyin() {
+    println!("pinyin: {:?}", py);
+}
+```
+
+### Segmentation Modes
+
+| Mode | Description |
+|------|-------------|
+| `Dag` | DAG + DP + HMM -- highest quality, moderate speed |
+| `Forward` | Left-to-right maximum match -- fast |
+| `Reverse` | Right-to-left maximum match -- fast |
+| `Bidirectional` | Forward + reverse, picks fewer singles -- balanced |
+
+### Pinyin Styles
+
+| Style | Example |
+|-------|---------|
+| `ToneMark` | zhōng guó rén |
+| `ToneNumber` | zhong1 guo2 ren2 |
+| `Plain` | zhong guo ren |
+| `Initial` | zh g r |
+| `FirstLetter` | z g r |
+
+## CLI
+
+```bash
+cargo install --path crates/judou-cli
+```
+
+### Subcommands
+
+```bash
+# Word segmentation
+echo "我们喜欢北京烤鸭" | judou segment
+echo "我们喜欢北京烤鸭" | judou segment --mode forward --delimiter /
+
+# Traditional -> Simplified
+echo "記憶體容量" | judou t2s
+
+# Simplified -> Traditional
+echo "内存容量" | judou s2t
+
+# Pinyin
+echo "中国人" | judou pinyin
+echo "中国人" | judou pinyin --style tone-number
+
+# Fused pipeline (text output)
+echo "我們喜歡聽音樂" | judou pipeline --segment --t2s --pinyin
+
+# Fused pipeline (JSON output)
+echo "我們喜歡聽音樂" | judou pipeline --segment --t2s --pinyin --json
+```
+
+All subcommands support `--input <file>` and `--output <file>` for file I/O.
+
+## C FFI
+
+Build the shared library:
+
+```bash
+cargo build -p judou-ffi --release
+```
+
+This produces `libjudou_ffi.so` (Linux), `libjudou_ffi.dylib` (macOS), or `judou_ffi.dll` (Windows) along with a generated `judou.h` header.
+
+```c
+#include "judou.h"
+
+Judou *ju = judou_new();
+
+// Segmentation (mode: 0=Dag, 1=Forward, 2=Reverse, 3=Bidi)
+JudouSegments *segs = judou_segment(ju, "我们喜欢北京烤鸭", 0);
+size_t len = judou_segments_len(segs);
+for (size_t i = 0; i < len; i++) {
+    printf("%s ", judou_segments_get(segs, i));
+}
+judou_segments_free(segs);
+
+// Conversion
+char *simplified = judou_to_simplified(ju, "記憶體容量");
+printf("%s\n", simplified);
+judou_free_string(simplified);
+
+// Pinyin (style: 0=ToneMark, 1=ToneNumber, 2=Plain, 3=Initial, 4=FirstLetter)
+JudouPinyin *py = judou_pinyin(ju, "中国人", 0);
+size_t py_len = judou_pinyin_len(py);
+for (size_t i = 0; i < py_len; i++) {
+    printf("%s ", judou_pinyin_get(py, i));
+}
+judou_pinyin_free(py);
+
+judou_free(ju);
+```
+
+All returned pointers must be freed through their matching `judou_*_free` function. Null pointers are safe to pass to all free functions.
+
+## WebAssembly
+
+```bash
+cd wasm
+wasm-pack build --target web --out-dir pkg
+```
+
+```javascript
+import init, { Judou } from './pkg/judou_wasm.js';
+
+await init();
+const ju = new Judou();
+
+const words = ju.segment("我们喜欢北京烤鸭", "dag");
+const simplified = ju.toSimplified("記憶體容量");
+const pinyin = ju.pinyin("中国人", "tone-mark");
+```
+
+Mode strings: `"dag"`, `"forward"`, `"reverse"`, `"bidi"`
+Style strings: `"tone-mark"`, `"tone-number"`, `"plain"`, `"initial"`, `"first-letter"`
+
+## SIMD Support
+
+The library auto-detects and uses the best available SIMD instruction set at runtime:
+
+| Platform | Instruction Sets |
+|----------|-----------------|
+| x86_64 | AVX-512BW > AVX2 > SSE4.2 > scalar |
+| aarch64 | NEON > scalar |
+| wasm32 | simd128 > scalar |
+| Other | scalar fallback |
+
+SIMD is used for ASCII fast-lane detection, CJK codepoint scanning, and batch table lookups across segmentation, conversion, and pinyin paths.
+
+## Building
+
+```bash
+# Build all workspace crates
+cargo build --workspace
+
+# Run all tests (313 tests)
+cargo test --workspace
+
+# Build WASM (separate, not a workspace member)
+cd wasm && wasm-pack build --target web --out-dir pkg
+```
+
+Requires Rust edition 2024 (nightly or stable 1.85+).
+
+## License
+
+MIT OR Apache-2.0
