@@ -1,0 +1,14 @@
+{
+  "name": "judou-wasm",
+  "version": "0.1.0",
+  "description": "High-performance Chinese text processing (segmentation, T/S conversion, pinyin) compiled to WebAssembly",
+  "main": "judou_wasm.js",
+  "types": "judou_wasm.d.ts",
+  "files": [
+    "judou_wasm_bg.wasm",
+    "judou_wasm.js",
+    "judou_wasm.d.ts"
+  ],
+  "keywords": ["chinese", "segmentation", "pinyin", "traditional", "simplified", "nlp", "wasm"],
+  "license": "MIT OR Apache-2.0"
+}

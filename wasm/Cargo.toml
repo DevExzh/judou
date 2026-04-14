@@ -1,0 +1,23 @@
+[package]
+name = "judou-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "WASM bindings for judou Chinese text processing"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+judou-core = { path = "../crates/judou-core" }
+wasm-bindgen = "0.2"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
