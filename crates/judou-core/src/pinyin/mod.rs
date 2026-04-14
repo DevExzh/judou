@@ -225,6 +225,85 @@ impl<'a> PinyinConverter<'a> {
         result
     }
 
+    /// Convert using pre-scanned chunks (pipeline fusion path).
+    ///
+    /// Avoids re-scanning for ASCII/CJK boundaries by consuming the
+    /// pre-classified [`InputChunk`]s and shared codepoints buffer
+    /// produced by `pre_scan`. An optional `word_boundaries` slice from
+    /// segmentation can be provided for future disambiguation refinement.
+    pub(crate) fn convert_prescan(
+        &self,
+        input: &str,
+        chunks: &[crate::pipeline::InputChunk],
+        codepoints: &[u32],
+        style: PinyinStyle,
+        _word_boundaries: Option<&[core::ops::Range<usize>]>,
+    ) -> Vec<String> {
+        let mut result: Vec<String> = Vec::with_capacity(input.len() / 2);
+        let mut syl_buf: Vec<u16> = Vec::new();
+
+        for chunk in chunks {
+            match chunk {
+                crate::pipeline::InputChunk::Ascii { start, end } => {
+                    for i in *start..*end {
+                        result.push(input[i..i + 1].to_owned());
+                    }
+                }
+                crate::pipeline::InputChunk::Cjk {
+                    start,
+                    cp_offset,
+                    count,
+                    ..
+                } => {
+                    let cps = &codepoints[*cp_offset..*cp_offset + *count];
+
+                    // Batch lookup via pinyin_gather (SIMD-accelerated).
+                    syl_buf.clear();
+                    syl_buf.resize(*count, 0);
+                    crate::simd::pinyin_gather(cps, &self.flat_table[..], &mut syl_buf);
+
+                    let mut i = 0;
+                    while i < *count {
+                        let syllable_idx = syl_buf[i];
+                        if syllable_idx == POLYPHONIC {
+                            // Slow path: phrase-level disambiguation.
+                            let char_pos = *start + i * 3;
+                            let ch = unsafe { char::from_u32_unchecked(cps[i]) };
+                            let (syllables, consumed) =
+                                self.disambiguate_phrase(input, char_pos, ch);
+                            for syl in &syllables {
+                                if style == PinyinStyle::ToneMark {
+                                    result.push(syl.clone());
+                                } else {
+                                    result.push(format_syllable(syl, style));
+                                }
+                            }
+                            debug_assert_eq!(consumed % 3, 0);
+                            i += consumed / 3;
+                            continue;
+                        } else {
+                            // Fast path: direct syllable lookup.
+                            let syllable = self.syllable_str(syllable_idx);
+                            if style == PinyinStyle::ToneMark {
+                                result.push(syllable.to_owned());
+                            } else {
+                                result.push(format_syllable(syllable, style));
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                crate::pipeline::InputChunk::Other { start, end } => {
+                    for ch in input[*start..*end].chars() {
+                        result.push(ch.to_string());
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
     // -- Internal helpers -----------------------------------------------------
 
     /// Disambiguate polyphonic characters starting at `byte_pos` using

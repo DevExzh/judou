@@ -72,6 +72,87 @@ impl<'a> Converter<'a> {
         output
     }
 
+    /// Convert using pre-scanned chunks (pipeline fusion path).
+    ///
+    /// Avoids re-scanning for ASCII/CJK boundaries by consuming the
+    /// pre-classified [`InputChunk`]s and shared codepoints buffer
+    /// produced by `pre_scan`.
+    pub(crate) fn convert_prescan(
+        &self,
+        input: &str,
+        chunks: &[crate::pipeline::InputChunk],
+        codepoints: &[u32],
+        output: &mut String,
+    ) {
+        output.reserve(input.len());
+
+        let mut map_buf: Vec<u32> = Vec::new();
+
+        for chunk in chunks {
+            match chunk {
+                crate::pipeline::InputChunk::Ascii { start, end } => {
+                    output.push_str(&input[*start..*end]);
+                }
+                crate::pipeline::InputChunk::Cjk {
+                    start,
+                    end,
+                    cp_offset,
+                    count,
+                } => {
+                    let cps = &codepoints[*cp_offset..*cp_offset + *count];
+                    let run_bytes = *end - *start;
+
+                    // Bulk-map all codepoints through the flat table.
+                    map_buf.clear();
+                    map_buf.resize(*count, 0);
+                    crate::simd::bulk_map(cps, &self.flat_table[..], &mut map_buf);
+
+                    // Process the mapped batch (same logic as convert_into).
+                    let mut i = 0;
+                    while i < *count {
+                        let mapped = map_buf[i];
+                        let cp = cps[i];
+
+                        if mapped == IDENTITY {
+                            if let Some(ch) = char::from_u32(cp) {
+                                output.push(ch);
+                            }
+                        } else if mapped == PHRASE_DEPENDENT {
+                            let char_pos = *start + i * 3;
+                            let ch = unsafe { char::from_u32_unchecked(cp) };
+                            let consumed = self.resolve_phrase(input, char_pos, ch, output);
+                            let new_pos = char_pos + consumed;
+                            let batch_end = *start + run_bytes;
+                            if new_pos >= batch_end {
+                                // Phrase consumed past the end of this CJK run.
+                                // The remaining chars in this chunk are already
+                                // consumed by the phrase. Break out of this chunk.
+                                i = *count;
+                                continue;
+                            }
+                            debug_assert_eq!(consumed % 3, 0);
+                            i += consumed / 3;
+                            continue;
+                        } else {
+                            match char::from_u32(mapped) {
+                                Some(replacement) => output.push(replacement),
+                                None => {
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        output.push(ch);
+                                    }
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                crate::pipeline::InputChunk::Other { start, end } => {
+                    output.push_str(&input[*start..*end]);
+                }
+            }
+        }
+    }
+
     /// Like `convert`, but appends into a caller-provided buffer.
     pub fn convert_into(&self, input: &str, output: &mut String) {
         let bytes = input.as_bytes();
