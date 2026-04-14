@@ -1,5 +1,7 @@
 // crates/judou-core/src/convert/mod.rs
 
+pub mod chain;
+
 use crate::dict::DictData;
 use crate::trie::DATrie;
 
@@ -26,20 +28,25 @@ pub enum ConvertDirection {
 /// static data and allocates nothing.
 pub struct Converter<'a> {
     flat_table: &'a [u32; 0x5200],
-    #[allow(dead_code)]
     phrase_trie: &'a DATrie<'static>,
+    string_table: &'a [u8],
 }
 
 impl<'a> Converter<'a> {
     /// Create a converter for the given direction.
     pub fn new(dict: &'a DictData, direction: ConvertDirection) -> Self {
-        let (flat_table, phrase_trie) = match direction {
-            ConvertDirection::ToSimplified => (dict.ts_char_table(), dict.ts_phrase_trie()),
-            ConvertDirection::ToTraditional => (dict.st_char_table(), dict.st_phrase_trie()),
+        let (flat_table, phrase_trie, string_table) = match direction {
+            ConvertDirection::ToSimplified => {
+                (dict.ts_char_table(), dict.ts_phrase_trie(), dict.ts_string_table)
+            }
+            ConvertDirection::ToTraditional => {
+                (dict.st_char_table(), dict.st_phrase_trie(), dict.st_string_table)
+            }
         };
         Self {
             flat_table,
             phrase_trie,
+            string_table,
         }
     }
 
@@ -51,6 +58,123 @@ impl<'a> Converter<'a> {
     /// (i.e., no phrase-dependent characters were encountered).
     pub fn convert_fast_path(&self, input: &str, output: &mut String) -> bool {
         convert_fast_path(input, self.flat_table, output)
+    }
+
+    /// Full conversion: fast path for 1:1 mappings, trie slow path for
+    /// phrase-dependent characters.
+    pub fn convert(&self, input: &str) -> String {
+        let mut output = String::with_capacity(input.len());
+        self.convert_into(input, &mut output);
+        output
+    }
+
+    /// Like `convert`, but appends into a caller-provided buffer.
+    pub fn convert_into(&self, input: &str, output: &mut String) {
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut pos: usize = 0;
+
+        output.reserve(input.len());
+
+        while pos < len {
+            // --- ASCII fast lane ---
+            let skip = crate::simd::ascii_skip(&bytes[pos..]);
+            if skip > 0 {
+                output.push_str(&input[pos..pos + skip]);
+                pos += skip;
+                continue;
+            }
+
+            // --- Decode one UTF-8 character ---
+            let ch = match input[pos..].chars().next() {
+                Some(c) => c,
+                None => break,
+            };
+            let ch_len = ch.len_utf8();
+            let cp = ch as u32;
+
+            // --- CJK flat-table lookup ---
+            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                let idx = (cp - CJK_BASE) as usize;
+                let mapped = self.flat_table[idx];
+
+                if mapped == IDENTITY {
+                    output.push(ch);
+                } else if mapped == PHRASE_DEPENDENT {
+                    // Slow path: try trie-based phrase match
+                    let consumed = self.resolve_phrase(input, pos, ch, output);
+                    pos += consumed;
+                    continue;
+                } else {
+                    match char::from_u32(mapped) {
+                        Some(replacement) => output.push(replacement),
+                        None => output.push(ch),
+                    }
+                }
+            } else {
+                output.push(ch);
+            }
+
+            pos += ch_len;
+        }
+    }
+
+    /// Attempt phrase-level trie match starting at `byte_pos`.
+    ///
+    /// Returns the number of input bytes consumed. If the trie matches
+    /// a multi-character phrase, the replacement string is appended to
+    /// `output` and the full matched byte length is returned. Otherwise
+    /// the `fallback_char` is appended and its UTF-8 byte length is
+    /// returned.
+    fn resolve_phrase(
+        &self,
+        input: &str,
+        byte_pos: usize,
+        fallback_char: char,
+        output: &mut String,
+    ) -> usize {
+        let tail = &input.as_bytes()[byte_pos..];
+
+        if let Some((matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail) {
+            let replacement = Self::read_string_table(self.string_table, value_bytes);
+            if matched_len > 0 && !replacement.is_empty() {
+                output.push_str(replacement);
+                return matched_len;
+            }
+        }
+
+        // No phrase match -- apply single-char fast-path logic for the
+        // fallback character. Since we know it was PHRASE_DEPENDENT but
+        // no phrase matched, push unchanged.
+        output.push(fallback_char);
+        fallback_char.len_utf8()
+    }
+
+    /// Decode a replacement string from the string table given the raw
+    /// trie value bytes (a u32 LE offset into the string table).
+    fn read_string_table<'b>(string_table: &'b [u8], value_bytes: &[u8]) -> &'b str {
+        if value_bytes.len() < 4 {
+            return "";
+        }
+        let offset = u32::from_le_bytes([
+            value_bytes[0],
+            value_bytes[1],
+            value_bytes[2],
+            value_bytes[3],
+        ]) as usize;
+
+        // String table entries are length-prefixed: [len: u16][utf8_bytes: [u8; len]]
+        if offset + 2 > string_table.len() {
+            return "";
+        }
+        let str_len =
+            u16::from_le_bytes([string_table[offset], string_table[offset + 1]]) as usize;
+        let str_start = offset + 2;
+        let str_end = str_start + str_len;
+        if str_end > string_table.len() {
+            return "";
+        }
+        core::str::from_utf8(&string_table[str_start..str_end]).unwrap_or("")
     }
 }
 
@@ -106,6 +230,16 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
     }
 
     all_resolved
+}
+
+/// Convert Traditional Chinese text to Simplified Chinese.
+pub fn to_simplified(dict: &DictData, input: &str) -> String {
+    Converter::new(dict, ConvertDirection::ToSimplified).convert(input)
+}
+
+/// Convert Simplified Chinese text to Traditional Chinese.
+pub fn to_traditional(dict: &DictData, input: &str) -> String {
+    Converter::new(dict, ConvertDirection::ToTraditional).convert(input)
 }
 
 #[cfg(test)]
@@ -235,5 +369,220 @@ mod tests {
     fn converter_direction_debug() {
         let s = format!("{:?}", ConvertDirection::ToSimplified);
         assert!(s.contains("ToSimplified"));
+    }
+
+    // -- Helper: build test phrase data ----------------------------------------
+
+    /// Build a string table and a phrase trie from `(from, to)` pairs.
+    fn build_test_phrase_data(pairs: &[(&str, &str)]) -> (DATrie<'static>, Vec<u8>) {
+        use crate::trie::build::{build_datrie, serialize_trie};
+
+        let mut string_table: Vec<u8> = Vec::new();
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+        for &(from, to) in pairs {
+            let offset = string_table.len() as u32;
+            let to_bytes = to.as_bytes();
+            string_table.extend_from_slice(&(to_bytes.len() as u16).to_le_bytes());
+            string_table.extend_from_slice(to_bytes);
+            entries.push((from.as_bytes().to_vec(), offset.to_le_bytes().to_vec()));
+        }
+
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let trie_data = build_datrie(&entries);
+        let blob = serialize_trie(&trie_data);
+        let leaked: &'static [u8] = Box::leak(blob.into_boxed_slice());
+        let trie = DATrie::from_bytes(leaked).expect("test trie blob should be valid");
+
+        (trie, string_table)
+    }
+
+    /// Construct a `Converter` from custom test data (table + phrase trie + string table).
+    struct TestConverter {
+        table: [u32; 0x5200],
+        trie: DATrie<'static>,
+        string_table: Vec<u8>,
+    }
+
+    impl TestConverter {
+        fn new(
+            char_mappings: &[(char, u32)],
+            phrase_pairs: &[(&str, &str)],
+        ) -> Self {
+            let table = make_test_table(char_mappings);
+            let (trie, string_table) = if phrase_pairs.is_empty() {
+                (DATrie::empty(), Vec::new())
+            } else {
+                build_test_phrase_data(phrase_pairs)
+            };
+            Self {
+                table,
+                trie,
+                string_table,
+            }
+        }
+
+        fn converter(&self) -> Converter<'_> {
+            Converter {
+                flat_table: &self.table,
+                phrase_trie: &self.trie,
+                string_table: &self.string_table,
+            }
+        }
+    }
+
+    // -- convert() and convert_into() tests ------------------------------------
+
+    #[test]
+    fn convert_identity_copies_unchanged() {
+        let tc = TestConverter::new(&[], &[]);
+        assert_eq!(tc.converter().convert("中国人民"), "中国人民");
+    }
+
+    #[test]
+    fn convert_direct_1to1_mapping() {
+        let tc = TestConverter::new(&[('國', '国' as u32)], &[]);
+        assert_eq!(tc.converter().convert("中國人民"), "中国人民");
+    }
+
+    #[test]
+    fn convert_empty_input() {
+        let tc = TestConverter::new(&[], &[]);
+        assert_eq!(tc.converter().convert(""), "");
+    }
+
+    #[test]
+    fn convert_pure_ascii() {
+        let tc = TestConverter::new(&[], &[]);
+        assert_eq!(
+            tc.converter().convert("Hello, World!"),
+            "Hello, World!"
+        );
+    }
+
+    #[test]
+    fn convert_phrase_match() {
+        let tc = TestConverter::new(
+            &[
+                ('記', PHRASE_DEPENDENT),
+                ('憶', PHRASE_DEPENDENT),
+                ('體', PHRASE_DEPENDENT),
+            ],
+            &[("記憶體", "内存")],
+        );
+        assert_eq!(tc.converter().convert("記憶體"), "内存");
+    }
+
+    #[test]
+    fn convert_phrase_fallback_no_match() {
+        // Mark a char as PHRASE_DEPENDENT but provide no matching phrase
+        let tc = TestConverter::new(
+            &[('記', PHRASE_DEPENDENT)],
+            &[],
+        );
+        // Should fall back to pushing the char unchanged
+        assert_eq!(tc.converter().convert("記錄"), "記錄");
+    }
+
+    #[test]
+    fn convert_mixed_phrase_and_char() {
+        let tc = TestConverter::new(
+            &[
+                ('記', PHRASE_DEPENDENT),
+                ('憶', PHRASE_DEPENDENT),
+                ('體', PHRASE_DEPENDENT),
+                ('國', '国' as u32),
+            ],
+            &[("記憶體", "内存")],
+        );
+        assert_eq!(tc.converter().convert("中國的記憶體"), "中国的内存");
+    }
+
+    #[test]
+    fn convert_phrase_partial_match_falls_back() {
+        // The trie has "記憶體" but input is just "記憶" (incomplete phrase)
+        let tc = TestConverter::new(
+            &[
+                ('記', PHRASE_DEPENDENT),
+                ('憶', PHRASE_DEPENDENT),
+            ],
+            &[("記憶體", "内存")],
+        );
+        // "記憶" doesn't match the trie entry "記憶體", so both chars
+        // should be pushed unchanged
+        assert_eq!(tc.converter().convert("記憶"), "記憶");
+    }
+
+    #[test]
+    fn convert_multiple_phrases() {
+        let tc = TestConverter::new(
+            &[
+                ('記', PHRASE_DEPENDENT),
+                ('憶', PHRASE_DEPENDENT),
+                ('體', PHRASE_DEPENDENT),
+                ('軟', PHRASE_DEPENDENT),
+            ],
+            &[("記憶體", "内存"), ("軟體", "软件")],
+        );
+        assert_eq!(
+            tc.converter().convert("記憶體和軟體"),
+            "内存和软件"
+        );
+    }
+
+    #[test]
+    fn convert_into_appends_to_existing_buffer() {
+        let tc = TestConverter::new(&[('國', '国' as u32)], &[]);
+        let mut buf = String::from("prefix:");
+        tc.converter().convert_into("國", &mut buf);
+        assert_eq!(buf, "prefix:国");
+    }
+
+    // -- to_simplified / to_traditional convenience tests ----------------------
+
+    #[test]
+    fn to_simplified_basic() {
+        let dd = DictData::global();
+        let result = to_simplified(dd, "國");
+        // The T->S table should map 國→国
+        assert_eq!(result, "国");
+    }
+
+    #[test]
+    fn to_traditional_basic() {
+        let dd = DictData::global();
+        // The S->T table should have at least some mappings.
+        // Since our test data has 國→国 in both st_chars and ts_chars,
+        // 國 may also map via the S->T table.
+        let result = to_traditional(dd, "国");
+        assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn to_simplified_empty() {
+        let dd = DictData::global();
+        assert_eq!(to_simplified(dd, ""), "");
+    }
+
+    #[test]
+    fn to_traditional_empty() {
+        let dd = DictData::global();
+        assert_eq!(to_traditional(dd, ""), "");
+    }
+
+    #[test]
+    fn to_simplified_ascii_passthrough() {
+        let dd = DictData::global();
+        assert_eq!(to_simplified(dd, "Hello!"), "Hello!");
+    }
+
+    #[test]
+    fn convert_with_global_dict_t2s() {
+        let dd = DictData::global();
+        let conv = Converter::new(dd, ConvertDirection::ToSimplified);
+        let result = conv.convert("中國人民");
+        // At minimum, 國 should be mapped to 国
+        assert!(result.contains('国'));
     }
 }
