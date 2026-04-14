@@ -38,6 +38,65 @@ pub fn cjk_classify(input: &[u8]) -> u64 {
     let len = input.len().min(64);
     let mut mask: u64 = 0;
     let mut i = 0;
+
+    // SWAR (SIMD Within A Register) constants for word-at-a-time processing.
+    //
+    // We use the Hacker's Delight `hasbetween` technique to detect bytes in
+    // [0xE4, 0xE9] (CJK lead bytes) across 8 bytes simultaneously.
+    //
+    // Step 1: XOR with 0x80 to map [0xE4, 0xE9] → [0x64, 0x69] (unsigned
+    //         range within [0, 127]).
+    // Step 2: Apply hasbetween(t, 0x64, 0x69) using the classic formulas:
+    //         hasless(t, 0x6A) = (t - ONE*0x6A) & ~t & MASK_80
+    //         hasmore(t, 0x63) = (t + ONE*0x3C) | t) & MASK_80
+    //         candidates = hasless & hasmore
+    //
+    // This may produce rare false positives at byte boundaries (per Hacker's
+    // Delight), so each candidate is validated byte-by-byte.
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    const MASK_80: u64 = 0x8080_8080_8080_8080;
+    const XOR_80: u64 = MASK_80; // 0x80 broadcast
+    const SUB_6A: u64 = 0x6A * ONE; // broadcast(0x6A) for hasless
+    const ADD_3C: u64 = 0x3C * ONE; // broadcast(127 - 0x63) for hasmore
+
+    // Process 8 bytes at a time using SWAR
+    while i + 8 <= len {
+        let word = u64::from_le_bytes(input[i..i + 8].try_into().unwrap());
+
+        // Map to signed-comparison space: [0xE4, 0xE9] → [0x64, 0x69]
+        let t = word ^ XOR_80;
+
+        // hasless(t, 0x6A): detects bytes < 0x6A (i.e. <= 0x69 = hi)
+        let less = t.wrapping_sub(SUB_6A) & !t & MASK_80;
+        // hasmore(t, 0x63): detects bytes > 0x63 (i.e. >= 0x64 = lo)
+        let more = (t.wrapping_add(ADD_3C) | t) & MASK_80;
+        // Intersection: bytes likely in [0x64, 0x69] (original [0xE4, 0xE9])
+        let candidates = less & more;
+
+        if candidates != 0 {
+            // Validate each candidate byte and apply the 0xE4 boundary fixup.
+            let mut bits = candidates;
+            while bits != 0 {
+                let bit_pos = bits.trailing_zeros() as usize;
+                let byte_idx = i + bit_pos / 8;
+                let b = input[byte_idx];
+                if b >= CJK_LEAD_MIN && b <= CJK_LEAD_MAX {
+                    if b == CJK_LEAD_MIN {
+                        if byte_idx + 1 < input.len() && input[byte_idx + 1] >= 0xB8 {
+                            mask |= 1u64 << byte_idx;
+                        }
+                    } else {
+                        mask |= 1u64 << byte_idx;
+                    }
+                }
+                bits &= bits - 1; // clear lowest set bit
+            }
+        }
+
+        i += 8;
+    }
+
+    // Process remaining tail bytes individually (0-7 bytes)
     while i < len {
         let b = input[i];
         if b >= CJK_LEAD_MIN && b <= CJK_LEAD_MAX {
@@ -51,6 +110,7 @@ pub fn cjk_classify(input: &[u8]) -> u64 {
         }
         i += 1;
     }
+
     mask
 }
 
