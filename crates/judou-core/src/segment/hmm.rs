@@ -36,6 +36,11 @@ pub struct HmmModel<'a> {
     pub transition: &'a [[f64; NUM_STATES]; NUM_STATES],
     /// Per-state emission tables.
     pub emission: &'a [HmmEmission<'a>; NUM_STATES],
+    /// Optional flat emission tables for O(1) CJK lookup.
+    /// Each inner `Vec<f64>` has `CJK_TABLE_LEN` entries, indexed by
+    /// `(codepoint - CJK_BASE)`. When `Some`, CJK codepoints bypass the
+    /// binary-search path in `HmmEmission::get`.
+    pub flat_emit: Option<&'a [Vec<f64>; NUM_STATES]>,
 }
 
 /// Emission probability table for a single HMM state.
@@ -61,10 +66,54 @@ impl<'a> HmmEmission<'a> {
     }
 }
 
+/// CJK Unified Ideographs range used for flat emission tables.
+const CJK_BASE: u32 = 0x4E00;
+const CJK_TABLE_LEN: usize = 0x5200;
+
+/// Reusable scratch buffers for the Viterbi algorithm.
+///
+/// Storing these in the `Segmenter` avoids fresh heap allocations on
+/// every call to `viterbi()`. The buffers are resized in-place: when
+/// the next input is shorter than a previous one, the existing capacity
+/// is reused without re-allocating.
+pub struct ViterbiScratch {
+    prob: Vec<[f64; NUM_STATES]>,
+    prev: Vec<[usize; NUM_STATES]>,
+    states: Vec<usize>,
+}
+
+impl ViterbiScratch {
+    /// Create an empty scratch space (no allocation until first use).
+    pub fn new() -> Self {
+        Self {
+            prob: Vec::new(),
+            prev: Vec::new(),
+            states: Vec::new(),
+        }
+    }
+}
+
+/// Look up emission log-probability for `state` and `codepoint`.
+///
+/// When flat emission tables are available, CJK codepoints in
+/// `[CJK_BASE, CJK_BASE + CJK_TABLE_LEN)` use O(1) direct indexing.
+/// All other codepoints (and the `None` case) fall back to the
+/// binary-search `HmmEmission::get`.
+#[inline]
+fn emit_prob(model: &HmmModel, state: usize, cp: u32) -> f64 {
+    if let Some(flat) = model.flat_emit {
+        if cp >= CJK_BASE && ((cp - CJK_BASE) as usize) < CJK_TABLE_LEN {
+            return flat[state][(cp - CJK_BASE) as usize];
+        }
+    }
+    model.emission[state].get(cp)
+}
+
 /// Run the Viterbi algorithm on a sequence of characters and produce
 /// word boundary byte ranges.
 ///
 /// `chars` is the sequence of Unicode characters to segment.
+/// `scratch` provides reusable buffers that are resized in-place.
 /// `result` receives `Range<usize>` values representing byte ranges
 /// in the original input. The caller must provide the byte offset of
 /// the first character in `byte_offset_start` so that the ranges are
@@ -79,6 +128,7 @@ pub fn viterbi(
     model: &HmmModel,
     chars: &[char],
     byte_offset_start: usize,
+    scratch: &mut ViterbiScratch,
     result: &mut Vec<Range<usize>>,
 ) {
     let n = chars.len();
@@ -86,22 +136,23 @@ pub fn viterbi(
         return;
     }
 
-    // Viterbi tables: `prob[t][s]` = best log-prob of being in state s at time t.
-    // `prev[t][s]` = best predecessor state at time t.
-    let mut prob = vec![[f64::NEG_INFINITY; NUM_STATES]; n];
-    let mut prev = vec![[0_usize; NUM_STATES]; n];
+    // Resize scratch buffers in-place (reuses existing capacity).
+    scratch.prob.clear();
+    scratch.prob.resize(n, [f64::NEG_INFINITY; NUM_STATES]);
+    scratch.prev.clear();
+    scratch.prev.resize(n, [0_usize; NUM_STATES]);
 
     // Initialization (t = 0).
     let cp0 = chars[0] as u32;
     for s in 0..NUM_STATES {
-        prob[0][s] = model.initial[s] + model.emission[s].get(cp0);
+        scratch.prob[0][s] = model.initial[s] + emit_prob(model, s, cp0);
     }
 
     // Recursion (t = 1..n-1).
     for t in 1..n {
         let cp = chars[t] as u32;
         for s in 0..NUM_STATES {
-            let emit = model.emission[s].get(cp);
+            let emit = emit_prob(model, s, cp);
             let mut best_prob = f64::NEG_INFINITY;
             let mut best_prev = 0_usize;
 
@@ -109,7 +160,7 @@ pub fn viterbi(
             // A state `p` can transition to `s` if `s` is in TRANSITIONS[p].
             for p in 0..NUM_STATES {
                 if TRANSITIONS[p].contains(&s) {
-                    let score = prob[t - 1][p] + model.transition[p][s] + emit;
+                    let score = scratch.prob[t - 1][p] + model.transition[p][s] + emit;
                     if score > best_prob {
                         best_prob = score;
                         best_prev = p;
@@ -117,27 +168,28 @@ pub fn viterbi(
                 }
             }
 
-            prob[t][s] = best_prob;
-            prev[t][s] = best_prev;
+            scratch.prob[t][s] = best_prob;
+            scratch.prev[t][s] = best_prev;
         }
     }
 
     // Termination: pick the best final state.
     // Valid final states are E and S (a word must end).
     let mut best_state = E;
-    if prob[n - 1][S] > prob[n - 1][E] {
+    if scratch.prob[n - 1][S] > scratch.prob[n - 1][E] {
         best_state = S;
     }
 
     // Backtrace to recover the state sequence.
-    let mut states = vec![0_usize; n];
-    states[n - 1] = best_state;
+    scratch.states.clear();
+    scratch.states.resize(n, 0_usize);
+    scratch.states[n - 1] = best_state;
     for t in (0..n - 1).rev() {
-        states[t] = prev[t + 1][states[t + 1]];
+        scratch.states[t] = scratch.prev[t + 1][scratch.states[t + 1]];
     }
 
     // Convert state sequence to byte ranges.
-    states_to_ranges(chars, &states, byte_offset_start, result);
+    states_to_ranges(chars, &scratch.states, byte_offset_start, result);
 }
 
 /// Convert a state sequence (B/M/E/S) into word-boundary byte ranges.
@@ -358,11 +410,13 @@ mod tests {
             initial: &initial,
             transition: &transition,
             emission: &emission,
+            flat_emit: None,
         };
 
         let chars: Vec<char> = "我们".chars().collect();
+        let mut scratch = ViterbiScratch::new();
         let mut result = Vec::new();
-        viterbi(&model, &chars, 0, &mut result);
+        viterbi(&model, &chars, 0, &mut scratch, &mut result);
 
         // With the all-singles model, each character should be its own word.
         assert_eq!(result, vec![0..3, 3..6]);
@@ -419,11 +473,13 @@ mod tests {
             initial: &initial,
             transition: &transition,
             emission: &emission,
+            flat_emit: None,
         };
 
         let chars: Vec<char> = "我们喜欢".chars().collect(); // 4 chars
+        let mut scratch = ViterbiScratch::new();
         let mut result = Vec::new();
-        viterbi(&model, &chars, 0, &mut result);
+        viterbi(&model, &chars, 0, &mut scratch, &mut result);
 
         // Model favors B-E pairs, so we expect two two-char words.
         assert_eq!(result, vec![0..6, 6..12]);
@@ -436,10 +492,12 @@ mod tests {
             initial: &initial,
             transition: &transition,
             emission: &emission,
+            flat_emit: None,
         };
 
+        let mut scratch = ViterbiScratch::new();
         let mut result = Vec::new();
-        viterbi(&model, &[], 0, &mut result);
+        viterbi(&model, &[], 0, &mut scratch, &mut result);
 
         assert!(result.is_empty());
     }
@@ -451,11 +509,13 @@ mod tests {
             initial: &initial,
             transition: &transition,
             emission: &emission,
+            flat_emit: None,
         };
 
         let chars: Vec<char> = "我".chars().collect();
+        let mut scratch = ViterbiScratch::new();
         let mut result = Vec::new();
-        viterbi(&model, &chars, 0, &mut result);
+        viterbi(&model, &chars, 0, &mut scratch, &mut result);
 
         // Single character should be labeled S.
         assert_eq!(result, vec![0..3]);
@@ -468,11 +528,13 @@ mod tests {
             initial: &initial,
             transition: &transition,
             emission: &emission,
+            flat_emit: None,
         };
 
         let chars: Vec<char> = "我".chars().collect();
+        let mut scratch = ViterbiScratch::new();
         let mut result = Vec::new();
-        viterbi(&model, &chars, 15, &mut result);
+        viterbi(&model, &chars, 15, &mut scratch, &mut result);
 
         assert_eq!(result, vec![15..18]);
     }

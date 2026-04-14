@@ -15,7 +15,7 @@ use core::ops::Range;
 
 use crate::dict::DictData;
 use dag::{Dag, build_dag, dp_route};
-use hmm::{HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES, viterbi};
+use hmm::{HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES, ViterbiScratch, viterbi};
 use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
 
 // ---------------------------------------------------------------------------
@@ -49,6 +49,11 @@ pub struct Segmenter<'a> {
     // Pre-computed HMM parallel arrays bridging HmmData -> HmmModel.
     hmm_keys: [Vec<u32>; NUM_STATES],
     hmm_values: [Vec<f64>; NUM_STATES],
+    // Reusable Viterbi scratch buffers (avoids per-call allocation).
+    viterbi_scratch: ViterbiScratch,
+    // Flat emission tables for O(1) CJK lookup: one Vec<f64> of length
+    // CJK_TABLE_LEN per HMM state.
+    hmm_flat_emit: [Vec<f64>; NUM_STATES],
 }
 
 impl<'a> Segmenter<'a> {
@@ -56,6 +61,7 @@ impl<'a> Segmenter<'a> {
     ///
     /// Pre-extracts the HMM emission parallel arrays from `HmmData` so
     /// that an `HmmModel` can be cheaply constructed on every call.
+    /// Also pre-computes flat CJK emission tables for O(1) lookup.
     pub fn new(dict: &'a DictData) -> Self {
         let hmm_data = dict.hmm();
 
@@ -77,6 +83,26 @@ impl<'a> Segmenter<'a> {
             }
         }
 
+        // Build flat emission tables for O(1) CJK lookup.
+        const CJK_TABLE_LEN: usize = 0x5200;
+        const CJK_BASE: u32 = 0x4E00;
+        let default_penalty: f64 = -20.0;
+
+        let mut hmm_flat_emit: [Vec<f64>; NUM_STATES] = [
+            vec![default_penalty; CJK_TABLE_LEN],
+            vec![default_penalty; CJK_TABLE_LEN],
+            vec![default_penalty; CJK_TABLE_LEN],
+            vec![default_penalty; CJK_TABLE_LEN],
+        ];
+
+        for state in 0..NUM_STATES {
+            for (i, &key) in hmm_keys[state].iter().enumerate() {
+                if key >= CJK_BASE && ((key - CJK_BASE) as usize) < CJK_TABLE_LEN {
+                    hmm_flat_emit[state][(key - CJK_BASE) as usize] = hmm_values[state][i];
+                }
+            }
+        }
+
         Self {
             dict,
             dag: Dag::new(),
@@ -84,6 +110,8 @@ impl<'a> Segmenter<'a> {
             ranges: Vec::new(),
             hmm_keys,
             hmm_values,
+            viterbi_scratch: ViterbiScratch::new(),
+            hmm_flat_emit,
         }
     }
 
@@ -172,6 +200,7 @@ impl<'a> Segmenter<'a> {
             initial: &hmm_data.initial,
             transition: &hmm_data.transition,
             emission: &hmm_emissions,
+            flat_emit: Some(&self.hmm_flat_emit),
         };
 
         // HMM pass: merge consecutive single-unknown-CJK ranges.
@@ -193,7 +222,7 @@ impl<'a> Segmenter<'a> {
                     let oov_start = raw_ranges[run_start].start;
                     let oov_end = raw_ranges[run_end - 1].end;
                     let oov_chars: Vec<char> = input[oov_start..oov_end].chars().collect();
-                    viterbi(&hmm_model, &oov_chars, oov_start, &mut self.ranges);
+                    viterbi(&hmm_model, &oov_chars, oov_start, &mut self.viterbi_scratch, &mut self.ranges);
                     i = run_end;
                 } else {
                     self.ranges.push(range.clone());
