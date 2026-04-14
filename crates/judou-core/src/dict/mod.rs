@@ -246,11 +246,7 @@ impl DictData {
             return None;
         }
         let si = self.pinyin_char_table[idx];
-        if si == 0xFFFF {
-            None
-        } else {
-            Some(si)
-        }
+        if si == 0xFFFF { None } else { Some(si) }
     }
 }
 
@@ -304,8 +300,14 @@ mod tests {
                 [-0.7, f64::NEG_INFINITY, f64::NEG_INFINITY, -0.6],
             ],
             emission_b: vec![
-                HmmEmission { codepoint: 0x4E2D, log_prob: -3.9 },
-                HmmEmission { codepoint: 0x6211, log_prob: -3.6 },
+                HmmEmission {
+                    codepoint: 0x4E2D,
+                    log_prob: -3.9,
+                },
+                HmmEmission {
+                    codepoint: 0x6211,
+                    log_prob: -3.6,
+                },
             ],
             emission_m: Vec::new(),
             emission_e: Vec::new(),
@@ -323,9 +325,18 @@ mod tests {
             initial: [0.0; 4],
             transition: [[0.0; 4]; 4],
             emission_b: vec![
-                HmmEmission { codepoint: 0x4E2D, log_prob: -3.9 },  // 中
-                HmmEmission { codepoint: 0x5317, log_prob: -4.8 },  // 北
-                HmmEmission { codepoint: 0x6211, log_prob: -3.6 },  // 我
+                HmmEmission {
+                    codepoint: 0x4E2D,
+                    log_prob: -3.9,
+                }, // 中
+                HmmEmission {
+                    codepoint: 0x5317,
+                    log_prob: -4.8,
+                }, // 北
+                HmmEmission {
+                    codepoint: 0x6211,
+                    log_prob: -3.6,
+                }, // 我
             ],
             emission_m: Vec::new(),
             emission_e: Vec::new(),
@@ -384,7 +395,11 @@ mod tests {
     #[test]
     fn global_total_freq_is_positive() {
         let dd = DictData::global();
-        assert!(dd.total_freq > 0, "total_freq should be > 0, got {}", dd.total_freq);
+        assert!(
+            dd.total_freq > 0,
+            "total_freq should be > 0, got {}",
+            dd.total_freq
+        );
     }
 
     #[test]
@@ -423,6 +438,10 @@ mod tests {
         assert!(idx.is_some(), "pinyin_char_table should have entry for 中");
         // The syllable index should point to a valid syllable.
         let si = idx.unwrap() as usize;
-        assert!(si < dd.syllables.len(), "syllable index {} out of range", si);
+        assert!(
+            si < dd.syllables.len(),
+            "syllable index {} out of range",
+            si
+        );
     }
 }

@@ -90,12 +90,7 @@ pub unsafe fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
             let idx_v = _mm512_sub_epi32(cp_v, base_v);
             let in_range = _mm512_cmple_epu32_mask(idx_v, range_v);
 
-            let gathered = _mm512_mask_i32gather_epi32::<4>(
-                zero_v,
-                in_range,
-                idx_v,
-                table_ptr,
-            );
+            let gathered = _mm512_mask_i32gather_epi32::<4>(zero_v, in_range, idx_v, table_ptr);
 
             _mm512_storeu_si512(output.as_mut_ptr().add(offset) as *mut __m512i, gathered);
 
@@ -129,7 +124,11 @@ mod tests {
     #[test]
     fn avx512bw_ascii_skip_matches_scalar() {
         require_avx512bw!();
-        for input in [b"" as &[u8], &vec![b'A'; 128], "Hello \u{6211}\u{4EEC} World".as_bytes()] {
+        for input in [
+            b"" as &[u8],
+            &vec![b'A'; 128],
+            "Hello \u{6211}\u{4EEC} World".as_bytes(),
+        ] {
             assert_eq!(scalar::ascii_skip(input), unsafe { ascii_skip(input) });
         }
     }
@@ -137,7 +136,12 @@ mod tests {
     #[test]
     fn avx512bw_cjk_classify_matches_scalar() {
         require_avx512bw!();
-        for input in [b"" as &[u8], "\u{4E2D}\u{56FD}\u{4EBA}\u{6C11}\u{5171}\u{548C}\u{56FD}".as_bytes(), "Hi\u{6211}ok".as_bytes(), &vec![b'X'; 64]] {
+        for input in [
+            b"" as &[u8],
+            "\u{4E2D}\u{56FD}\u{4EBA}\u{6C11}\u{5171}\u{548C}\u{56FD}".as_bytes(),
+            "Hi\u{6211}ok".as_bytes(),
+            &vec![b'X'; 64],
+        ] {
             assert_eq!(scalar::cjk_classify(input), unsafe { cjk_classify(input) });
         }
     }

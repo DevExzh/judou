@@ -168,12 +168,7 @@ fn find_base(trie: &TrieData, children: &[u8]) -> i32 {
 ///
 /// All entries in `entries` share the same prefix up to byte position
 /// `depth`. `state` is the trie state reached after consuming that prefix.
-fn insert_range(
-    trie: &mut TrieData,
-    entries: &[(Vec<u8>, Vec<u8>)],
-    state: usize,
-    depth: usize,
-) {
+fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usize, depth: usize) {
     // Separate terminal entries (key exhausted at this depth) from non-terminals.
     let terminal_value: Option<&[u8]> = entries
         .iter()
@@ -250,10 +245,8 @@ fn insert_range(
         let child_state = b as usize + *byte as usize;
 
         // Collect the sub-entries for this child.
-        let sub_entries: Vec<(Vec<u8>, Vec<u8>)> = indices
-            .iter()
-            .map(|&i| entries[i].clone())
-            .collect();
+        let sub_entries: Vec<(Vec<u8>, Vec<u8>)> =
+            indices.iter().map(|&i| entries[i].clone()).collect();
 
         insert_range(trie, &sub_entries, child_state, depth + 1);
     }
@@ -314,14 +307,15 @@ mod tests {
     fn build_two_keys_shared_prefix() {
         // "a" and "ab" share prefix "a".
         // "a" is an internal terminal (has child "b"), "ab" is a leaf.
-        let entries = vec![
-            (b"a".to_vec(), val_u32(1)),
-            (b"ab".to_vec(), val_u32(2)),
-        ];
+        let entries = vec![(b"a".to_vec(), val_u32(1)), (b"ab".to_vec(), val_u32(2))];
         let trie = build_datrie(&entries);
         // At least: root, state for 'a', null-byte child for 'a' terminal,
         // state for 'b'.
-        assert!(trie.base.len() >= 3, "expected >= 3 states, got {}", trie.base.len());
+        assert!(
+            trie.base.len() >= 3,
+            "expected >= 3 states, got {}",
+            trie.base.len()
+        );
         assert_eq!(trie.num_values, 2);
     }
 
@@ -353,10 +347,7 @@ mod tests {
 
     #[test]
     fn serialize_header_counts() {
-        let entries = vec![
-            (b"a".to_vec(), val_u32(1)),
-            (b"b".to_vec(), val_u32(2)),
-        ];
+        let entries = vec![(b"a".to_vec(), val_u32(1)), (b"b".to_vec(), val_u32(2))];
         let trie = build_datrie(&entries);
         let blob = serialize_trie(&trie);
 
@@ -386,10 +377,7 @@ mod tests {
 
     #[test]
     fn round_trip_two_keys_shared_prefix() {
-        let entries = vec![
-            (b"a".to_vec(), val_u32(1)),
-            (b"ab".to_vec(), val_u32(2)),
-        ];
+        let entries = vec![(b"a".to_vec(), val_u32(1)), (b"ab".to_vec(), val_u32(2))];
         let blob = round_trip(&entries);
         let trie = DATrie::from_bytes(&blob).unwrap();
 
@@ -472,20 +460,12 @@ mod tests {
             .longest_prefix_match(b"abcdef")
             .expect("should find longest prefix");
         assert_eq!(len, 3);
-        assert_eq!(
-            u32::from_le_bytes([val[0], val[1], val[2], val[3]]),
-            3
-        );
+        assert_eq!(u32::from_le_bytes([val[0], val[1], val[2], val[3]]), 3);
 
         // "ax" should match just "a".
-        let (len, val) = trie
-            .longest_prefix_match(b"ax")
-            .expect("should match 'a'");
+        let (len, val) = trie.longest_prefix_match(b"ax").expect("should match 'a'");
         assert_eq!(len, 1);
-        assert_eq!(
-            u32::from_le_bytes([val[0], val[1], val[2], val[3]]),
-            1
-        );
+        assert_eq!(u32::from_le_bytes([val[0], val[1], val[2], val[3]]), 1);
     }
 
     #[test]
@@ -527,17 +507,14 @@ mod tests {
         let val = trie
             .exact_match("\u{6211}".as_bytes())
             .expect("CJK char should match");
-        assert_eq!(
-            u32::from_le_bytes([val[0], val[1], val[2], val[3]]),
-            100
-        );
+        assert_eq!(u32::from_le_bytes([val[0], val[1], val[2], val[3]]), 100);
     }
 
     #[test]
     fn round_trip_cjk_compound() {
         // "我" and "我们"
         let entries = vec![
-            ("\u{6211}".as_bytes().to_vec(), val_u32(1)),       // 我
+            ("\u{6211}".as_bytes().to_vec(), val_u32(1)), // 我
             ("\u{6211}\u{4EEC}".as_bytes().to_vec(), val_u32(2)), // 我们
         ];
         let blob = round_trip(&entries);
@@ -559,20 +536,20 @@ mod tests {
             .longest_prefix_match(input)
             .expect("should find longest");
         assert_eq!(len, 6);
-        assert_eq!(
-            u32::from_le_bytes([val[0], val[1], val[2], val[3]]),
-            2
-        );
+        assert_eq!(u32::from_le_bytes([val[0], val[1], val[2], val[3]]), 2);
     }
 
     #[test]
     fn round_trip_cjk_multiple_words() {
         // "北", "北京", "北京烤鸭", "喜欢"
         let entries = vec![
-            ("\u{5317}".as_bytes().to_vec(), val_u32(1)),                   // 北
-            ("\u{5317}\u{4EAC}".as_bytes().to_vec(), val_u32(2)),           // 北京
-            ("\u{5317}\u{4EAC}\u{70E4}\u{9E2D}".as_bytes().to_vec(), val_u32(3)), // 北京烤鸭
-            ("\u{559C}\u{6B22}".as_bytes().to_vec(), val_u32(4)),           // 喜欢
+            ("\u{5317}".as_bytes().to_vec(), val_u32(1)), // 北
+            ("\u{5317}\u{4EAC}".as_bytes().to_vec(), val_u32(2)), // 北京
+            (
+                "\u{5317}\u{4EAC}\u{70E4}\u{9E2D}".as_bytes().to_vec(),
+                val_u32(3),
+            ), // 北京烤鸭
+            ("\u{559C}\u{6B22}".as_bytes().to_vec(), val_u32(4)), // 喜欢
         ];
         let blob = round_trip(&entries);
         let trie = DATrie::from_bytes(&blob).unwrap();
@@ -580,12 +557,11 @@ mod tests {
         // Exact matches.
         assert!(trie.exact_match("\u{5317}".as_bytes()).is_some());
         assert!(trie.exact_match("\u{5317}\u{4EAC}".as_bytes()).is_some());
-        assert!(trie
-            .exact_match("\u{5317}\u{4EAC}\u{70E4}\u{9E2D}".as_bytes())
-            .is_some());
-        assert!(trie
-            .exact_match("\u{559C}\u{6B22}".as_bytes())
-            .is_some());
+        assert!(
+            trie.exact_match("\u{5317}\u{4EAC}\u{70E4}\u{9E2D}".as_bytes())
+                .is_some()
+        );
+        assert!(trie.exact_match("\u{559C}\u{6B22}".as_bytes()).is_some());
 
         // "北京烤鸭好吃" should yield 3 prefix matches: 北, 北京, 北京烤鸭.
         let input = "\u{5317}\u{4EAC}\u{70E4}\u{9E2D}\u{597D}\u{5403}".as_bytes();
@@ -598,14 +574,13 @@ mod tests {
 
     #[test]
     fn round_trip_get_value() {
-        let entries = vec![
-            (b"hello".to_vec(), val_u32(999)),
-        ];
+        let entries = vec![(b"hello".to_vec(), val_u32(999))];
         let blob = round_trip(&entries);
         let trie = DATrie::from_bytes(&blob).unwrap();
 
         let val_bytes = trie.exact_match(b"hello").expect("should match");
-        let from_match = u32::from_le_bytes([val_bytes[0], val_bytes[1], val_bytes[2], val_bytes[3]]);
+        let from_match =
+            u32::from_le_bytes([val_bytes[0], val_bytes[1], val_bytes[2], val_bytes[3]]);
 
         // get_value(0) should return the same value.
         let from_get = trie.get_value(0);

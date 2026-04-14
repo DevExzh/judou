@@ -36,12 +36,16 @@ impl<'a> Converter<'a> {
     /// Create a converter for the given direction.
     pub fn new(dict: &'a DictData, direction: ConvertDirection) -> Self {
         let (flat_table, phrase_trie, string_table) = match direction {
-            ConvertDirection::ToSimplified => {
-                (dict.ts_char_table(), dict.ts_phrase_trie(), dict.ts_string_table)
-            }
-            ConvertDirection::ToTraditional => {
-                (dict.st_char_table(), dict.st_phrase_trie(), dict.st_string_table)
-            }
+            ConvertDirection::ToSimplified => (
+                dict.ts_char_table(),
+                dict.ts_phrase_trie(),
+                dict.ts_string_table,
+            ),
+            ConvertDirection::ToTraditional => (
+                dict.st_char_table(),
+                dict.st_phrase_trie(),
+                dict.st_string_table,
+            ),
         };
         Self {
             flat_table,
@@ -167,8 +171,7 @@ impl<'a> Converter<'a> {
         if offset + 2 > string_table.len() {
             return "";
         }
-        let str_len =
-            u16::from_le_bytes([string_table[offset], string_table[offset + 1]]) as usize;
+        let str_len = u16::from_le_bytes([string_table[offset], string_table[offset + 1]]) as usize;
         let str_start = offset + 2;
         let str_end = str_start + str_len;
         if str_end > string_table.len() {
@@ -406,10 +409,7 @@ mod tests {
     }
 
     impl TestConverter {
-        fn new(
-            char_mappings: &[(char, u32)],
-            phrase_pairs: &[(&str, &str)],
-        ) -> Self {
+        fn new(char_mappings: &[(char, u32)], phrase_pairs: &[(&str, &str)]) -> Self {
             let table = make_test_table(char_mappings);
             let (trie, string_table) = if phrase_pairs.is_empty() {
                 (DATrie::empty(), Vec::new())
@@ -455,10 +455,7 @@ mod tests {
     #[test]
     fn convert_pure_ascii() {
         let tc = TestConverter::new(&[], &[]);
-        assert_eq!(
-            tc.converter().convert("Hello, World!"),
-            "Hello, World!"
-        );
+        assert_eq!(tc.converter().convert("Hello, World!"), "Hello, World!");
     }
 
     #[test]
@@ -477,10 +474,7 @@ mod tests {
     #[test]
     fn convert_phrase_fallback_no_match() {
         // Mark a char as PHRASE_DEPENDENT but provide no matching phrase
-        let tc = TestConverter::new(
-            &[('記', PHRASE_DEPENDENT)],
-            &[],
-        );
+        let tc = TestConverter::new(&[('記', PHRASE_DEPENDENT)], &[]);
         // Should fall back to pushing the char unchanged
         assert_eq!(tc.converter().convert("記錄"), "記錄");
     }
@@ -503,10 +497,7 @@ mod tests {
     fn convert_phrase_partial_match_falls_back() {
         // The trie has "記憶體" but input is just "記憶" (incomplete phrase)
         let tc = TestConverter::new(
-            &[
-                ('記', PHRASE_DEPENDENT),
-                ('憶', PHRASE_DEPENDENT),
-            ],
+            &[('記', PHRASE_DEPENDENT), ('憶', PHRASE_DEPENDENT)],
             &[("記憶體", "内存")],
         );
         // "記憶" doesn't match the trie entry "記憶體", so both chars
@@ -525,10 +516,7 @@ mod tests {
             ],
             &[("記憶體", "内存"), ("軟體", "软件")],
         );
-        assert_eq!(
-            tc.converter().convert("記憶體和軟體"),
-            "内存和软件"
-        );
+        assert_eq!(tc.converter().convert("記憶體和軟體"), "内存和软件");
     }
 
     #[test]

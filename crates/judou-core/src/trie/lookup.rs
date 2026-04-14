@@ -165,12 +165,10 @@ impl<'a> DATrie<'a> {
         // SAFETY: we verified alignment and bounds above. The
         // binary format guarantees these regions contain valid
         // little-endian i32/u32 values.
-        let base: &[i32] = unsafe {
-            core::slice::from_raw_parts(base_ptr as *const i32, num_states)
-        };
-        let check: &[u32] = unsafe {
-            core::slice::from_raw_parts(check_ptr as *const u32, num_states)
-        };
+        let base: &[i32] =
+            unsafe { core::slice::from_raw_parts(base_ptr as *const i32, num_states) };
+        let check: &[u32] =
+            unsafe { core::slice::from_raw_parts(check_ptr as *const u32, num_states) };
         let vals = &data[vals_offset..];
 
         Ok(Self {
@@ -371,7 +369,10 @@ impl<'a> DATrie<'a> {
             return "";
         }
         let offset = u32::from_le_bytes([
-            value_bytes[0], value_bytes[1], value_bytes[2], value_bytes[3],
+            value_bytes[0],
+            value_bytes[1],
+            value_bytes[2],
+            value_bytes[3],
         ]) as usize;
 
         // String table entries are length-prefixed:
@@ -379,10 +380,7 @@ impl<'a> DATrie<'a> {
         if offset + 2 > self.vals.len() {
             return "";
         }
-        let str_len = u16::from_le_bytes([
-            self.vals[offset],
-            self.vals[offset + 1],
-        ]) as usize;
+        let str_len = u16::from_le_bytes([self.vals[offset], self.vals[offset + 1]]) as usize;
         let str_start = offset + 2;
         let str_end = str_start + str_len;
         if str_end > self.vals.len() {
@@ -399,17 +397,16 @@ impl<'a> DATrie<'a> {
     ///   [char_count: u8][idx0: u16][idx1: u16]...[idxN: u16]
     ///
     /// Returns the syllable strings by indexing into `syllables`.
-    pub fn get_phrase_pinyin(
-        &self,
-        value_bytes: &[u8],
-        syllables: &[&str],
-    ) -> Vec<String> {
+    pub fn get_phrase_pinyin(&self, value_bytes: &[u8], syllables: &[&str]) -> Vec<String> {
         // value_bytes is typically 4 bytes encoding an offset.
         if value_bytes.len() < 4 {
             return Vec::new();
         }
         let offset = u32::from_le_bytes([
-            value_bytes[0], value_bytes[1], value_bytes[2], value_bytes[3],
+            value_bytes[0],
+            value_bytes[1],
+            value_bytes[2],
+            value_bytes[3],
         ]) as usize;
 
         if offset >= self.vals.len() {
@@ -437,7 +434,10 @@ impl<'a> DATrie<'a> {
             return None;
         }
         let offset = u32::from_le_bytes([
-            value_bytes[0], value_bytes[1], value_bytes[2], value_bytes[3],
+            value_bytes[0],
+            value_bytes[1],
+            value_bytes[2],
+            value_bytes[3],
         ]) as usize;
 
         if offset >= self.vals.len() {
@@ -455,16 +455,15 @@ impl<'a> DATrie<'a> {
     }
 
     /// Get syllable indices for a phrase entry.
-    pub fn get_phrase_pinyin_indices(
-        &self,
-        value_bytes: &[u8],
-        expected_count: usize,
-    ) -> Vec<u16> {
+    pub fn get_phrase_pinyin_indices(&self, value_bytes: &[u8], expected_count: usize) -> Vec<u16> {
         if value_bytes.len() < 4 {
             return Vec::new();
         }
         let offset = u32::from_le_bytes([
-            value_bytes[0], value_bytes[1], value_bytes[2], value_bytes[3],
+            value_bytes[0],
+            value_bytes[1],
+            value_bytes[2],
+            value_bytes[3],
         ]) as usize;
 
         if offset >= self.vals.len() {
@@ -499,11 +498,7 @@ impl<'a> DATrie<'a> {
     ///
     /// This searches for a special heteronym entry keyed by the
     /// character. The entry contains all syllable indices.
-    pub fn all_readings_for_char(
-        &self,
-        ch: char,
-        syllables: &[&str],
-    ) -> Option<Vec<String>> {
+    pub fn all_readings_for_char(&self, ch: char, syllables: &[&str]) -> Option<Vec<String>> {
         let mut buf = [0u8; 4];
         let key = ch.encode_utf8(&mut buf);
         let val = self.exact_match(key.as_bytes())?;

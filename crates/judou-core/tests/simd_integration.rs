@@ -30,11 +30,7 @@ fn ascii_skip_non_ascii_at_every_alignment() {
     for pos in 0..128 {
         let mut buf = vec![b'A'; 128];
         buf[pos] = 0xE4;
-        assert_eq!(
-            simd::ascii_skip(&buf),
-            pos,
-            "failed at position {pos}"
-        );
+        assert_eq!(simd::ascii_skip(&buf), pos, "failed at position {pos}");
     }
 }
 

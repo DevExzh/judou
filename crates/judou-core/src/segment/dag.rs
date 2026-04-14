@@ -493,11 +493,11 @@ mod tests {
         assert_eq!(edges0.len(), 2);
 
         let (e0_end, e0_freq) = unpack_entry(edges0[0]);
-        assert_eq!(e0_end, 3);   // "我" => byte 3
+        assert_eq!(e0_end, 3); // "我" => byte 3
         assert_eq!(e0_freq, 100);
 
         let (e1_end, e1_freq) = unpack_entry(edges0[1]);
-        assert_eq!(e1_end, 6);   // "我们" => byte 6
+        assert_eq!(e1_end, 6); // "我们" => byte 6
         assert_eq!(e1_freq, 200);
 
         // Char 1 ("们"): not a word start, fallback.
@@ -573,11 +573,7 @@ mod tests {
     #[test]
     fn dp_route_walks_correctly() {
         // "北" (freq=10), "北京" (freq=500), "烤鸭" (freq=300)
-        let trie = DATrie::from_test_entries(&[
-            ("北", 10),
-            ("北京", 500),
-            ("烤鸭", 300),
-        ]);
+        let trie = DATrie::from_test_entries(&[("北", 10), ("北京", 500), ("烤鸭", 300)]);
         let mut dag = Dag::new();
         let input = "北京烤鸭".as_bytes(); // 12 bytes, 4 chars
         build_dag(input, &trie, &mut dag);

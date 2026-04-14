@@ -421,7 +421,8 @@ mod tests {
         let cases: &[&[u8]] = &[
             b"",
             b"Only ASCII",
-            "\u{4E00}\u{4E8C}\u{4E09}\u{56DB}\u{4E94}\u{516D}\u{4E03}\u{516B}\u{4E5D}\u{5341}".as_bytes(),
+            "\u{4E00}\u{4E8C}\u{4E09}\u{56DB}\u{4E94}\u{516D}\u{4E03}\u{516B}\u{4E5D}\u{5341}"
+                .as_bytes(),
             "Hello \u{4E16}\u{754C}!".as_bytes(),
             "\u{4DFF}\u{4E00}\u{9FFF}\u{A000}".as_bytes(),
         ];

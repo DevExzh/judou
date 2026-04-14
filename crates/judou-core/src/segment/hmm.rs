@@ -19,10 +19,10 @@ pub const NUM_STATES: usize = 4;
 /// E -> {B, S}
 /// S -> {B, S}
 const TRANSITIONS: [[usize; 2]; NUM_STATES] = [
-    [M, E],  // from B
-    [M, E],  // from M
-    [B, S],  // from E
-    [B, S],  // from S
+    [M, E], // from B
+    [M, E], // from M
+    [B, S], // from E
+    [B, S], // from S
 ];
 
 /// HMM model with references to pre-computed probability tables.
@@ -330,10 +330,22 @@ mod tests {
         static VALS_S: [f64; 0] = [];
 
         let emission = [
-            HmmEmission { keys: &KEYS_B, values: &VALS_B }, // B
-            HmmEmission { keys: &KEYS_M, values: &VALS_M }, // M
-            HmmEmission { keys: &KEYS_E, values: &VALS_E }, // E
-            HmmEmission { keys: &KEYS_S, values: &VALS_S }, // S
+            HmmEmission {
+                keys: &KEYS_B,
+                values: &VALS_B,
+            }, // B
+            HmmEmission {
+                keys: &KEYS_M,
+                values: &VALS_M,
+            }, // M
+            HmmEmission {
+                keys: &KEYS_E,
+                values: &VALS_E,
+            }, // E
+            HmmEmission {
+                keys: &KEYS_S,
+                values: &VALS_S,
+            }, // S
         ];
 
         (initial, transition, emission)
@@ -367,10 +379,10 @@ mod tests {
 
         let mut transition = [[f64::NEG_INFINITY; NUM_STATES]; NUM_STATES];
         transition[B][M] = -10.0;
-        transition[B][E] = -0.1;   // B -> E strongly favored
+        transition[B][E] = -0.1; // B -> E strongly favored
         transition[M][M] = -10.0;
         transition[M][E] = -10.0;
-        transition[E][B] = -0.1;   // E -> B for next word
+        transition[E][B] = -0.1; // E -> B for next word
         transition[E][S] = -10.0;
         transition[S][B] = -10.0;
         transition[S][S] = -10.0;
@@ -379,10 +391,22 @@ mod tests {
         static VALS: [f64; 0] = [];
 
         let emission = [
-            HmmEmission { keys: &KEYS, values: &VALS },
-            HmmEmission { keys: &KEYS, values: &VALS },
-            HmmEmission { keys: &KEYS, values: &VALS },
-            HmmEmission { keys: &KEYS, values: &VALS },
+            HmmEmission {
+                keys: &KEYS,
+                values: &VALS,
+            },
+            HmmEmission {
+                keys: &KEYS,
+                values: &VALS,
+            },
+            HmmEmission {
+                keys: &KEYS,
+                values: &VALS,
+            },
+            HmmEmission {
+                keys: &KEYS,
+                values: &VALS,
+            },
         ];
 
         (initial, transition, emission)

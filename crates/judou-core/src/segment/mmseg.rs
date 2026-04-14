@@ -11,11 +11,7 @@ use crate::trie::DATrie;
 /// No match: emits one UTF-8 character and advances.
 ///
 /// Results are appended to `result` as byte ranges.
-pub fn forward_max_match(
-    input: &[u8],
-    trie: &DATrie,
-    result: &mut Vec<Range<usize>>,
-) {
+pub fn forward_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usize>>) {
     let len = input.len();
     let mut pos: usize = 0;
 
@@ -40,11 +36,7 @@ pub fn forward_max_match(
 /// candidate start position, working backwards.
 ///
 /// Results are produced in left-to-right order (reversed after scan).
-pub fn reverse_max_match(
-    input: &[u8],
-    trie: &DATrie,
-    result: &mut Vec<Range<usize>>,
-) {
+pub fn reverse_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usize>>) {
     let len = input.len();
     if len == 0 {
         return;
@@ -106,11 +98,7 @@ pub fn reverse_max_match(
 ///
 /// Runs both forward and reverse max-match, then picks the result
 /// with fewer single-character words. On tie, picks the forward result.
-pub fn bidirectional_max_match(
-    input: &[u8],
-    trie: &DATrie,
-    result: &mut Vec<Range<usize>>,
-) {
+pub fn bidirectional_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usize>>) {
     let mut forward_result = Vec::new();
     forward_max_match(input, trie, &mut forward_result);
 
@@ -191,10 +179,7 @@ mod tests {
     #[test]
     fn forward_exact_matches() {
         // Trie has "我们" (6 bytes) and "喜欢" (6 bytes).
-        let trie = DATrie::from_test_entries(&[
-            ("我们", 0),
-            ("喜欢", 1),
-        ]);
+        let trie = DATrie::from_test_entries(&[("我们", 0), ("喜欢", 1)]);
         let input = "我们喜欢".as_bytes(); // 12 bytes
         let mut result = Vec::new();
         forward_max_match(input, &trie, &mut result);
@@ -205,11 +190,7 @@ mod tests {
     #[test]
     fn forward_prefers_longest_match() {
         // Trie has "北" (3 bytes), "北京" (6 bytes), "北京烤鸭" (12 bytes).
-        let trie = DATrie::from_test_entries(&[
-            ("北", 0),
-            ("北京", 1),
-            ("北京烤鸭", 2),
-        ]);
+        let trie = DATrie::from_test_entries(&[("北", 0), ("北京", 1), ("北京烤鸭", 2)]);
         let input = "北京烤鸭".as_bytes(); // 12 bytes
         let mut result = Vec::new();
         forward_max_match(input, &trie, &mut result);
@@ -221,9 +202,7 @@ mod tests {
     #[test]
     fn forward_mixed_matches_and_singles() {
         // Trie has "我们" but not "喜" or "欢".
-        let trie = DATrie::from_test_entries(&[
-            ("我们", 0),
-        ]);
+        let trie = DATrie::from_test_entries(&[("我们", 0)]);
         let input = "我们喜欢".as_bytes();
         let mut result = Vec::new();
         forward_max_match(input, &trie, &mut result);
@@ -264,10 +243,7 @@ mod tests {
 
     #[test]
     fn reverse_exact_matches() {
-        let trie = DATrie::from_test_entries(&[
-            ("我们", 0),
-            ("喜欢", 1),
-        ]);
+        let trie = DATrie::from_test_entries(&[("我们", 0), ("喜欢", 1)]);
         let input = "我们喜欢".as_bytes();
         let mut result = Vec::new();
         reverse_max_match(input, &trie, &mut result);
@@ -282,12 +258,7 @@ mod tests {
         //
         // Forward: "研究生" + "命"    (greedy from left)
         // Reverse: "研究" + "生命"    (greedy from right)
-        let trie = DATrie::from_test_entries(&[
-            ("研究", 0),
-            ("研究生", 1),
-            ("生命", 2),
-            ("命", 3),
-        ]);
+        let trie = DATrie::from_test_entries(&[("研究", 0), ("研究生", 1), ("生命", 2), ("命", 3)]);
         let input = "研究生命".as_bytes(); // 12 bytes
 
         let mut fwd = Vec::new();
@@ -316,12 +287,7 @@ mod tests {
         // "研究生命": forward = "研究生" + "命" (1 single),
         //            reverse = "研究" + "生命" (0 singles).
         // Bidi should pick reverse.
-        let trie = DATrie::from_test_entries(&[
-            ("研究", 0),
-            ("研究生", 1),
-            ("生命", 2),
-            ("命", 3),
-        ]);
+        let trie = DATrie::from_test_entries(&[("研究", 0), ("研究生", 1), ("生命", 2), ("命", 3)]);
         let input = "研究生命".as_bytes();
 
         let mut result = Vec::new();
@@ -335,9 +301,7 @@ mod tests {
     fn bidi_forward_wins_on_tie() {
         // When both directions produce the same number of singles,
         // forward is preferred.
-        let trie = DATrie::from_test_entries(&[
-            ("我们", 0),
-        ]);
+        let trie = DATrie::from_test_entries(&[("我们", 0)]);
         let input = "我们".as_bytes();
 
         let mut result = Vec::new();

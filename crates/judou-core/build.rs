@@ -114,12 +114,7 @@ fn find_base(trie: &TrieData, children: &[u8]) -> i32 {
     }
 }
 
-fn insert_range(
-    trie: &mut TrieData,
-    entries: &[(Vec<u8>, Vec<u8>)],
-    state: usize,
-    depth: usize,
-) {
+fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usize, depth: usize) {
     let terminal_value: Option<&[u8]> = entries
         .iter()
         .find(|(k, _)| k.len() == depth)
@@ -183,10 +178,8 @@ fn insert_range(
 
     for (byte, indices) in &child_groups {
         let child_state = b as usize + *byte as usize;
-        let sub_entries: Vec<(Vec<u8>, Vec<u8>)> = indices
-            .iter()
-            .map(|&i| entries[i].clone())
-            .collect();
+        let sub_entries: Vec<(Vec<u8>, Vec<u8>)> =
+            indices.iter().map(|&i| entries[i].clone()).collect();
         insert_range(trie, &sub_entries, child_state, depth + 1);
     }
 }
@@ -250,13 +243,16 @@ fn build_seg_trie(data_path: &Path) -> SegResult {
     let trie = build_datrie(&entries);
     let trie_bytes = serialize_trie(&trie);
 
-    SegResult { trie_bytes, total_freq }
+    SegResult {
+        trie_bytes,
+        total_freq,
+    }
 }
 
 // -- Conversion tables (S->T and T->S) ---------------------------------------
 
 struct ConvertResult {
-    char_table: Vec<u8>,       // CJK_TABLE_LEN * 4 bytes (u32 LE per entry)
+    char_table: Vec<u8>, // CJK_TABLE_LEN * 4 bytes (u32 LE per entry)
     phrase_trie_bytes: Vec<u8>,
     string_table: Vec<u8>,
 }
@@ -338,8 +334,8 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
 // -- Pinyin characters -------------------------------------------------------
 
 struct PinyinCharsResult {
-    char_table: Vec<u8>,       // CJK_TABLE_LEN * 2 bytes (u16 LE per entry)
-    char_trie_bytes: Vec<u8>,  // single-char trie for heteronym lookup
+    char_table: Vec<u8>,      // CJK_TABLE_LEN * 2 bytes (u16 LE per entry)
+    char_trie_bytes: Vec<u8>, // single-char trie for heteronym lookup
 }
 
 fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> PinyinCharsResult {
@@ -439,7 +435,10 @@ struct PinyinPhrasesResult {
     phrase_data: Vec<u8>,
 }
 
-fn build_pinyin_phrases(data_path: &Path, syllable_map: &HashMap<String, u16>) -> PinyinPhrasesResult {
+fn build_pinyin_phrases(
+    data_path: &Path,
+    syllable_map: &HashMap<String, u16>,
+) -> PinyinPhrasesResult {
     let phrases_path = data_path.join("pinyin/phrases.txt");
     let content = fs::read_to_string(&phrases_path)
         .unwrap_or_else(|e| panic!("cannot read {}: {}", phrases_path.display(), e));
@@ -654,8 +653,7 @@ fn generate_dict_data_rs(
     // Write all binary blobs to OUT_DIR.
     let write_bin = |name: &str, data: &[u8]| {
         let path = out_dir.join(name);
-        fs::write(&path, data)
-            .unwrap_or_else(|e| panic!("cannot write {}: {}", path.display(), e));
+        fs::write(&path, data).unwrap_or_else(|e| panic!("cannot write {}: {}", path.display(), e));
     };
 
     write_bin("seg_trie.bin", &seg.trie_bytes);
@@ -705,7 +703,8 @@ fn generate_dict_data_rs(
         &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/{file}")));
     &BYTES.0
 }};"#
-        ).unwrap();
+        )
+        .unwrap();
         writeln!(f).unwrap();
     }
 
@@ -722,7 +721,9 @@ fn generate_dict_data_rs(
     writeln!(f).unwrap();
 
     // Write the _build_dict_data function.
-    writeln!(f, r#"fn _build_dict_data() -> DictData {{
+    writeln!(
+        f,
+        r#"fn _build_dict_data() -> DictData {{
     use crate::trie::DATrie;
 
     // Helper to cast a flat byte table to a &'static [T; CJK_TABLE_LEN] reference.
@@ -854,7 +855,9 @@ fn generate_dict_data_rs(
         ts_string_table: TS_STRING_TABLE_DATA_BYTES,
         pinyin_phrase_data: PINYIN_PHRASE_DATA_BYTES,
     }}
-}}"#).unwrap();
+}}"#
+    )
+    .unwrap();
 }
 
 // ============================================================================
@@ -882,11 +885,7 @@ fn verify_output(out_dir: &Path) {
         let path = out_dir.join(name);
         let meta = fs::metadata(&path)
             .unwrap_or_else(|e| panic!("missing output file {}: {}", path.display(), e));
-        assert!(
-            meta.len() > 0,
-            "output file {} is empty",
-            path.display()
-        );
+        assert!(meta.len() > 0, "output file {} is empty", path.display());
     }
 
     // Verify flat tables have correct size.

@@ -102,17 +102,9 @@ pub unsafe fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
             let clamped = _mm256_min_epu32(offset_cp, range_limit);
             let in_range = _mm256_cmpeq_epi32(clamped, offset_cp);
 
-            let gathered = _mm256_mask_i32gather_epi32::<4>(
-                zero_v,
-                table_ptr,
-                offset_cp,
-                in_range,
-            );
+            let gathered = _mm256_mask_i32gather_epi32::<4>(zero_v, table_ptr, offset_cp, in_range);
 
-            _mm256_storeu_si256(
-                output.as_mut_ptr().add(offset) as *mut __m256i,
-                gathered,
-            );
+            _mm256_storeu_si256(output.as_mut_ptr().add(offset) as *mut __m256i, gathered);
 
             offset += 8;
         }
@@ -155,7 +147,12 @@ mod tests {
         for &input in cases {
             let scalar_result = scalar::ascii_skip(input);
             let avx2_result = unsafe { ascii_skip(input) };
-            assert_eq!(scalar_result, avx2_result, "ascii_skip mismatch for input len={}", input.len());
+            assert_eq!(
+                scalar_result,
+                avx2_result,
+                "ascii_skip mismatch for input len={}",
+                input.len()
+            );
         }
     }
 
@@ -173,15 +170,24 @@ mod tests {
         for &input in cases {
             let scalar_result = scalar::cjk_classify(input);
             let avx2_result = unsafe { cjk_classify(input) };
-            assert_eq!(scalar_result, avx2_result, "cjk_classify mismatch for input {:?}", &input[..input.len().min(20)]);
+            assert_eq!(
+                scalar_result,
+                avx2_result,
+                "cjk_classify mismatch for input {:?}",
+                &input[..input.len().min(20)]
+            );
         }
     }
 
     #[test]
     fn avx2_bulk_map_matches_scalar() {
         require_avx2!();
-        let table: Vec<u32> = (0..CJK_TABLE_LEN as u32).map(|i| CJK_BASE + i + 1).collect();
-        let cps: Vec<u32> = (0..20).map(|i| if i % 2 == 0 { CJK_BASE + i } else { 0x41 + i }).collect();
+        let table: Vec<u32> = (0..CJK_TABLE_LEN as u32)
+            .map(|i| CJK_BASE + i + 1)
+            .collect();
+        let cps: Vec<u32> = (0..20)
+            .map(|i| if i % 2 == 0 { CJK_BASE + i } else { 0x41 + i })
+            .collect();
         let mut out_scalar = vec![0u32; cps.len()];
         let mut out_avx2 = vec![0u32; cps.len()];
         scalar::bulk_map(&cps, &table, &mut out_scalar);

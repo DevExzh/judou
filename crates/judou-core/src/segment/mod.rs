@@ -14,8 +14,8 @@ pub mod mmseg;
 use core::ops::Range;
 
 use crate::dict::DictData;
-use dag::{build_byte_offsets, build_dag, dp_route, Dag};
-use hmm::{viterbi, HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES};
+use dag::{Dag, build_byte_offsets, build_dag, dp_route};
+use hmm::{HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES, viterbi};
 use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
 
 // ---------------------------------------------------------------------------
@@ -121,10 +121,7 @@ impl<'a> Segmenter<'a> {
     pub fn segment_str<'s>(&mut self, input: &'s str, mode: SegmentMode) -> Vec<&'s str> {
         // We must collect ranges first because `self` is borrowed mutably.
         self.segment(input, mode);
-        self.ranges
-            .iter()
-            .map(|r| &input[r.start..r.end])
-            .collect()
+        self.ranges.iter().map(|r| &input[r.start..r.end]).collect()
     }
 
     // -- DAG + DP + HMM pipeline ---------------------------------------------
@@ -457,11 +454,7 @@ mod tests {
         ] {
             let ranges = seg.segment(input, mode);
             let reconstructed: String = ranges.iter().map(|r| &input[r.start..r.end]).collect();
-            assert_eq!(
-                reconstructed, input,
-                "mixed ASCII+CJK mode {:?}",
-                mode
-            );
+            assert_eq!(reconstructed, input, "mixed ASCII+CJK mode {:?}", mode);
         }
     }
 }

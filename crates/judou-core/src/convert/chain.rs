@@ -266,11 +266,7 @@ mod tests {
     #[test]
     fn single_step_chain_with_phrase() {
         // Mark '記' and '憶' and '體' as PHRASE_DEPENDENT
-        let table = make_test_table(&[
-            ('記', PHRASE_DEP),
-            ('憶', PHRASE_DEP),
-            ('體', PHRASE_DEP),
-        ]);
+        let table = make_test_table(&[('記', PHRASE_DEP), ('憶', PHRASE_DEP), ('體', PHRASE_DEP)]);
 
         let (trie, string_table) = build_test_phrase_data(&[("記憶體", "内存")]);
 

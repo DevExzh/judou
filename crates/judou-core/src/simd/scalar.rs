@@ -291,7 +291,9 @@ mod tests {
     // ─── bulk_map tests ────────────────────────────────────────────────
 
     fn make_test_table_u32() -> Vec<u32> {
-        (0..CJK_TABLE_LEN).map(|i| CJK_BASE + i as u32 + 1).collect()
+        (0..CJK_TABLE_LEN)
+            .map(|i| CJK_BASE + i as u32 + 1)
+            .collect()
     }
 
     #[test]

@@ -100,10 +100,14 @@ pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16
 
 // Stubs for non-aarch64 targets
 #[cfg(not(target_arch = "aarch64"))]
-pub unsafe fn ascii_skip(input: &[u8]) -> usize { scalar::ascii_skip(input) }
+pub unsafe fn ascii_skip(input: &[u8]) -> usize {
+    scalar::ascii_skip(input)
+}
 
 #[cfg(not(target_arch = "aarch64"))]
-pub unsafe fn cjk_classify(input: &[u8]) -> u64 { scalar::cjk_classify(input) }
+pub unsafe fn cjk_classify(input: &[u8]) -> u64 {
+    scalar::cjk_classify(input)
+}
 
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
