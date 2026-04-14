@@ -15,7 +15,7 @@ use core::ops::Range;
 
 use crate::dict::DictData;
 use dag::{Dag, build_dag, dp_route};
-use hmm::{HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES, ViterbiScratch, viterbi};
+use hmm::{CJK_BASE, CJK_TABLE_LEN, HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES, UNSEEN_EMISSION_PENALTY, ViterbiScratch, viterbi};
 use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
 
 // ---------------------------------------------------------------------------
@@ -84,15 +84,11 @@ impl<'a> Segmenter<'a> {
         }
 
         // Build flat emission tables for O(1) CJK lookup.
-        const CJK_TABLE_LEN: usize = 0x5200;
-        const CJK_BASE: u32 = 0x4E00;
-        let default_penalty: f64 = -20.0;
-
         let mut hmm_flat_emit: [Vec<f64>; NUM_STATES] = [
-            vec![default_penalty; CJK_TABLE_LEN],
-            vec![default_penalty; CJK_TABLE_LEN],
-            vec![default_penalty; CJK_TABLE_LEN],
-            vec![default_penalty; CJK_TABLE_LEN],
+            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
+            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
+            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
+            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
         ];
 
         for state in 0..NUM_STATES {

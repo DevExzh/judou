@@ -61,14 +61,16 @@ impl<'a> HmmEmission<'a> {
     pub fn get(&self, codepoint: u32) -> f64 {
         match self.keys.binary_search(&codepoint) {
             Ok(idx) => self.values[idx],
-            Err(_) => -20.0, // floor penalty for unseen emissions
+            Err(_) => UNSEEN_EMISSION_PENALTY,
         }
     }
 }
 
 /// CJK Unified Ideographs range used for flat emission tables.
-const CJK_BASE: u32 = 0x4E00;
-const CJK_TABLE_LEN: usize = 0x5200;
+pub(crate) const CJK_BASE: u32 = 0x4E00;
+pub(crate) const CJK_TABLE_LEN: usize = 0x5200;
+/// Floor log-probability for unseen emission codepoints.
+pub(crate) const UNSEEN_EMISSION_PENALTY: f64 = -20.0;
 
 /// Reusable scratch buffers for the Viterbi algorithm.
 ///
