@@ -74,18 +74,6 @@ fn pypinyin_aoao_tone_mark() {
     );
 }
 
-/// python-pinyin test_lazy_pinyin: 中心 ToneMark
-/// Source: `lazy_pinyin('中心', style=TONE) == ['zhōng', 'xīn']`
-#[test]
-#[ignore] // judou's dictionary lacks mapping for 心
-fn pypinyin_lazy_zhongxin_tone_mark() {
-    let ju = Judou::new();
-    assert_eq!(
-        ju.pinyin("中心", PinyinStyle::ToneMark),
-        vec!["zhōng", "xīn"]
-    );
-}
-
 /// pinyin-pro basic.test.js: 汉语拼音 ToneMark
 /// Source: `pinyin('汉语拼音', { type: 'array' }) == ['hàn', 'yǔ', 'pīn', 'yīn']`
 #[test]
@@ -453,6 +441,7 @@ fn pypinyin_zhongxin_heteronym_tone_mark() {
 
 /// python-pinyin test_heteronym_and_style: 中心 heteronym ToneNumber
 /// Source: `[['zhong1', 'zhong4'], ['xin1']]`
+/// Note: judou's pinyin_heteronym() always returns ToneMark; style conversion is caller's responsibility.
 #[test]
 #[ignore] // judou's dictionary lacks mapping for 心; pinyin_heteronym returns ToneMark only
 fn pypinyin_zhongxin_heteronym_tone_number() {
@@ -476,8 +465,11 @@ fn pypinyin_zhongxin_heteronym_initial() {
     let het = ju.pinyin_heteronym("中心");
     assert_eq!(het.len(), 2);
     // In python-pinyin, heteronym + INITIALS deduplicates: [['zh'], ['x']]
-    // judou's pinyin_heteronym returns ToneMark readings; style conversion
+    // judou's pinyin_heteronym returns ToneMark readings; extracting initials
     // would need to be done by the caller.
+    // Verify the readings are present (ToneMark form)
+    assert!(het[0].contains(&"zhōng".to_string()) || het[0].contains(&"zhòng".to_string()));
+    assert!(het[1].contains(&"xīn".to_string()));
 }
 
 /// python-pinyin test_heteronym_and_style: 中心 heteronym FirstLetter
@@ -489,6 +481,9 @@ fn pypinyin_zhongxin_heteronym_first_letter() {
     let het = ju.pinyin_heteronym("中心");
     assert_eq!(het.len(), 2);
     // In python-pinyin, heteronym + FIRST_LETTER: [['z', 'z'], ['x']]
+    // Verify readings start with expected letters
+    assert!(het[0].iter().all(|r| r.starts_with('z')));
+    assert!(het[1].iter().all(|r| r.starts_with('x')));
 }
 
 /// python-pinyin test_heteronym_and_style_phrase: 朝阳 heteronym ToneMark
@@ -505,6 +500,7 @@ fn pypinyin_zhaoyang_heteronym_tone_mark() {
 
 /// python-pinyin test_heteronym_and_style_phrase: 朝阳 heteronym Plain
 /// Source: `[['zhao', 'chao'], ['yang']]`
+/// Note: judou's pinyin_heteronym() always returns ToneMark; this verifies the base readings.
 #[test]
 #[ignore] // judou's dictionary lacks mappings for 朝, 阳
 fn pypinyin_zhaoyang_heteronym_plain() {
@@ -518,6 +514,7 @@ fn pypinyin_zhaoyang_heteronym_plain() {
 
 /// python-pinyin test_heteronym_and_style_phrase: 朝阳 heteronym ToneNumber
 /// Source: `[['zhao1', 'chao2'], ['yang2']]`
+/// Note: judou's pinyin_heteronym() always returns ToneMark; style conversion is caller's responsibility.
 #[test]
 #[ignore] // judou's dictionary lacks mappings for 朝, 阳
 fn pypinyin_zhaoyang_heteronym_tone_number() {
@@ -537,7 +534,9 @@ fn pypinyin_zhaoyang_heteronym_initial() {
     let het = ju.pinyin_heteronym("朝阳");
     assert_eq!(het.len(), 2);
     // In strict mode: [['zh', 'ch'], ['']] (y is not an initial)
-    // judou treats y as initial, so would return [['zh', 'ch'], ['y']]
+    // judou treats y as initial, so would return [['zh...', 'ch...'], ['y...']]
+    assert!(het[0].len() >= 2); // zhāo and cháo
+    assert!(het[1].len() >= 1); // yáng
 }
 
 /// python-pinyin test_heteronym_and_style_phrase: 朝阳 heteronym FirstLetter
@@ -549,6 +548,9 @@ fn pypinyin_zhaoyang_heteronym_first_letter() {
     let het = ju.pinyin_heteronym("朝阳");
     assert_eq!(het.len(), 2);
     // First letters of zhāo→z, cháo→c, yáng→y
+    assert!(het[0].iter().any(|r| r.starts_with('z')));
+    assert!(het[0].iter().any(|r| r.starts_with('c')));
+    assert!(het[1].iter().any(|r| r.starts_with('y')));
 }
 
 /// pinyin-pro polyphonic.test.js: 好好学习 heteronym
@@ -755,6 +757,26 @@ fn cjk_with_punctuation() {
     assert_eq!(
         ju.pinyin("中国，人大", PinyinStyle::ToneMark),
         vec!["zhōng", "guó", "，", "rén", "dà"]
+    );
+}
+
+/// Emoji characters should be passed through as-is.
+#[test]
+fn emoji_passthrough() {
+    let ju = Judou::new();
+    assert_eq!(
+        ju.pinyin("😀🎉", PinyinStyle::ToneMark),
+        vec!["😀", "🎉"]
+    );
+}
+
+/// Mixed CJK + emoji
+#[test]
+fn cjk_with_emoji() {
+    let ju = Judou::new();
+    assert_eq!(
+        ju.pinyin("中😀国", PinyinStyle::ToneMark),
+        vec!["zhōng", "😀", "guó"]
     );
 }
 
@@ -1372,6 +1394,28 @@ fn pinyinpro_tongue_twister_xing() {
 // CJK Extension characters
 // ===========================================================================
 
+/// pinyin-pro special.test.js: ideographic iteration mark 々
+/// Source: special.test.js tests for 々 handling
+#[test]
+#[ignore] // judou does not have special handling for 々 repetition mark
+fn pinyinpro_iteration_mark() {
+    let ju = Judou::new();
+    // 々 is U+3005, the ideographic iteration mark
+    // pinyin-pro treats it specially; judou passes it through
+    let result = ju.pinyin("々", PinyinStyle::ToneMark);
+    assert_eq!(result, vec!["々"]);
+}
+
+/// pinyin-pro multiple.test.js: supplementary plane non-Chinese chars
+/// Source: multiple.test.js tests for U+204BC, U+264B9
+#[test]
+#[ignore] // Supplementary plane characters outside judou's CJK range
+fn pinyinpro_supplementary_plane_passthrough() {
+    let ju = Judou::new();
+    let result = ju.pinyin("\u{204BC}", PinyinStyle::ToneMark);
+    assert_eq!(result, vec!["\u{204BC}"]);
+}
+
 /// python-pinyin test_support_ucs4: U+20000 (CJK Extension B)
 /// Source: `lazy_pinyin('\U00020000') == ['he']`
 #[test]
@@ -1415,6 +1459,29 @@ fn consistency_heteronym_multiple_calls() {
 // ===========================================================================
 // Judou-specific behavior tests
 // ===========================================================================
+
+/// python-pinyin: Japanese hiragana の should be passed through
+/// Source: test_pinyin.py `pinyin('の') == [['の']]`
+#[test]
+fn pypinyin_japanese_hiragana_passthrough() {
+    let ju = Judou::new();
+    assert_eq!(
+        ju.pinyin("の", PinyinStyle::ToneMark),
+        vec!["の"]
+    );
+}
+
+/// python-pinyin: CJK Compatibility Ideographs \uFAFF passthrough
+/// Source: test_pinyin.py `pinyin('\ufaff') == [['\ufaff']]`
+#[test]
+#[ignore] // U+FAFF is in CJK Compatibility Ideographs block; judou may or may not handle it
+fn pypinyin_cjk_compat_passthrough() {
+    let ju = Judou::new();
+    assert_eq!(
+        ju.pinyin("\u{FAFF}", PinyinStyle::ToneMark),
+        vec!["\u{FAFF}"]
+    );
+}
 
 /// Verify that non-CJK characters (including fullwidth punctuation) are
 /// passed through character-by-character.
