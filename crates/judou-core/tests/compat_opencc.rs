@@ -293,6 +293,14 @@ fn opencc_s2t_issue950_algorithm_unchanged() {
     assert_eq!(result, "算法");
 }
 
+/// ByVoid_OpenCC_Issue950_AlgorithmConversionRev (s2t): 演算法 -> 演算法 (unchanged)
+#[test]
+fn opencc_s2t_issue950_algorithm_rev_unchanged() {
+    let ju = Judou::new();
+    let result = ju.to_traditional("演算法");
+    assert_eq!(result, "演算法");
+}
+
 /// nVidia_naming_s2t: 英伟达 -> 英偉達
 #[test]
 #[ignore] // judou's S->T tables lack mappings for 伟→偉, 达→達
