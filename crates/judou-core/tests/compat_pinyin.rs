@@ -331,18 +331,6 @@ fn pypinyin_zhongxin_initial() {
     );
 }
 
-/// python-pinyin test_lazy_pinyin: 中心 Initial
-/// Source: `lazy_pinyin('中心', style=INITIALS) == ['zh', 'x']`
-#[test]
-#[ignore] // judou's dictionary lacks mapping for 心
-fn pypinyin_lazy_zhongxin_initial() {
-    let ju = Judou::new();
-    assert_eq!(
-        ju.pinyin("中心", PinyinStyle::Initial),
-        vec!["zh", "x"]
-    );
-}
-
 /// python-pinyin test_pinyin_finals: 嗷嗷 Initial (no initial consonant)
 /// Source: `pinyin(hans, INITIALS) == [[''], ['']]`
 #[test]
@@ -949,7 +937,8 @@ fn neutral_tone_le() {
     // As a particle, 了 is typically "le" (neutral tone)
     let result = ju.pinyin("了", PinyinStyle::ToneMark);
     assert!(result.len() == 1);
-    // Could be "le" or "liǎo" depending on disambiguation
+    assert!(result[0] == "le" || result[0] == "liǎo",
+        "expected 'le' or 'liǎo', got {:?}", result[0]);
 }
 
 /// 的 should have reading de (neutral tone) in most contexts
@@ -1387,7 +1376,8 @@ fn pinyinpro_tongue_twister_xing() {
     );
     // This tests complex polyphonic disambiguation of 行 (xíng/háng)
     // pinyin-pro expected: rén yào shi xíng gàn yì háng xíng yì háng ...
-    assert!(!result.is_empty());
+    // The input has 24 characters (22 CJK + 2 punctuation), so result should match
+    assert_eq!(result.len(), 24);
 }
 
 // ===========================================================================
