@@ -30,30 +30,40 @@ use dict::DictData;
 use pinyin::PinyinConverter;
 use segment::Segmenter;
 
+use std::sync::Mutex;
+
 /// Top-level handle for all judou operations.
 ///
 /// `Judou` is cheaply constructible and holds only `&'static` references
-/// to the embedded dictionary data. It is `Send + Sync` and can be shared
-/// freely across threads.
+/// to the embedded dictionary data plus a cached `Segmenter` behind a
+/// `Mutex` to avoid per-call HMM allocation (~640 KB). It is `Send + Sync`
+/// and can be shared freely across threads.
 pub struct Judou {
     dict: &'static DictData,
+    /// Cached segmenter to avoid re-allocating HMM flat emission tables
+    /// (~640 KB) on every call. Wrapped in a Mutex for thread safety.
+    segmenter: Mutex<Segmenter<'static>>,
 }
 
-// SAFETY: Judou contains only &'static references.
+// Judou contains &'static references and Mutex<Segmenter<'static>>.
+// Mutex<T> is Send+Sync when T: Send, and Segmenter<'static> is Send
+// because it only contains Vecs and &'static refs.
 unsafe impl Send for Judou {}
 unsafe impl Sync for Judou {}
 
 impl Judou {
     /// Creates a new `Judou` instance.
     pub fn new() -> Self {
+        let dict = DictData::global();
         Self {
-            dict: DictData::global(),
+            dict,
+            segmenter: Mutex::new(Segmenter::new(dict)),
         }
     }
 
     /// Segment `input` into words and return string slices.
     pub fn segment<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<&'a str> {
-        let mut segmenter = Segmenter::new(self.dict);
+        let mut segmenter = self.segmenter.lock().unwrap();
         segmenter.segment_str(input, mode)
     }
 

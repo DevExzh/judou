@@ -102,6 +102,7 @@ enum SegmentModeArg {
     Forward,
     Reverse,
     Bidi,
+    Search,
 }
 
 impl SegmentModeArg {
@@ -111,6 +112,7 @@ impl SegmentModeArg {
             SegmentModeArg::Forward => SegmentMode::Forward,
             SegmentModeArg::Reverse => SegmentMode::Reverse,
             SegmentModeArg::Bidi => SegmentMode::Bidirectional,
+            SegmentModeArg::Search => SegmentMode::CutForSearch,
         }
     }
 }
@@ -122,6 +124,7 @@ enum PinyinStyleArg {
     Plain,
     Initial,
     FirstLetter,
+    Final,
 }
 
 impl PinyinStyleArg {
@@ -132,6 +135,7 @@ impl PinyinStyleArg {
             PinyinStyleArg::Plain => PinyinStyle::Plain,
             PinyinStyleArg::Initial => PinyinStyle::Initial,
             PinyinStyleArg::FirstLetter => PinyinStyle::FirstLetter,
+            PinyinStyleArg::Final => PinyinStyle::Final,
         }
     }
 }
@@ -178,7 +182,7 @@ fn open_input(path: &Option<String>) -> io::Result<Box<dyn BufRead>> {
         Some(p) => {
             let contents = fs::read_to_string(p)?;
             Ok(Box::new(io::Cursor::new(contents)))
-        }
+        },
         None => Ok(Box::new(io::BufReader::new(io::stdin()))),
     }
 }
@@ -189,7 +193,7 @@ fn open_output(path: &Option<String>) -> io::Result<Box<dyn Write>> {
         Some(p) => {
             let file = fs::File::create(p)?;
             Ok(Box::new(BufWriter::new(file)))
-        }
+        },
         None => Ok(Box::new(BufWriter::new(io::stdout()))),
     }
 }
@@ -215,31 +219,26 @@ fn main() -> io::Result<()> {
                 let words = ju.segment(line, seg_mode);
                 words.join(&delimiter)
             })?;
-        }
+        },
 
         Commands::T2s { io: io_args } => {
             let reader = open_input(&io_args.input)?;
             let writer = open_output(&io_args.output)?;
             process_lines(reader, writer, |line| ju.to_simplified(line))?;
-        }
+        },
 
         Commands::S2t { io: io_args } => {
             let reader = open_input(&io_args.input)?;
             let writer = open_output(&io_args.output)?;
             process_lines(reader, writer, |line| ju.to_traditional(line))?;
-        }
+        },
 
-        Commands::Pinyin {
-            style,
-            io: io_args,
-        } => {
+        Commands::Pinyin { style, io: io_args } => {
             let reader = open_input(&io_args.input)?;
             let writer = open_output(&io_args.output)?;
             let py_style = style.to_style();
-            process_lines(reader, writer, |line| {
-                ju.pinyin(line, py_style).join(" ")
-            })?;
-        }
+            process_lines(reader, writer, |line| ju.pinyin(line, py_style).join(" "))?;
+        },
 
         Commands::Pipeline {
             segment,
@@ -294,7 +293,7 @@ fn main() -> io::Result<()> {
                     parts.join("\n")
                 }
             })?;
-        }
+        },
     }
 
     Ok(())

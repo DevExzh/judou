@@ -404,7 +404,7 @@ mod tests {
             b"All ASCII text here.",
             "Mixed \u{4F60}\u{597D} world".as_bytes(),
             &[0xFF],
-            &vec![b'z'; 200],
+            &[b'z'; 200],
         ];
         for &input in cases {
             assert_eq!(

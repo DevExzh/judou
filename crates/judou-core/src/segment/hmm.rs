@@ -84,6 +84,12 @@ pub struct ViterbiScratch {
     states: Vec<usize>,
 }
 
+impl Default for ViterbiScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ViterbiScratch {
     /// Create an empty scratch space (no allocation until first use).
     pub fn new() -> Self {
@@ -103,10 +109,11 @@ impl ViterbiScratch {
 /// binary-search `HmmEmission::get`.
 #[inline]
 fn emit_prob(model: &HmmModel, state: usize, cp: u32) -> f64 {
-    if let Some(flat) = model.flat_emit {
-        if cp >= CJK_BASE && ((cp - CJK_BASE) as usize) < CJK_TABLE_LEN {
-            return flat[state][(cp - CJK_BASE) as usize];
-        }
+    if let Some(flat) = model.flat_emit
+        && cp >= CJK_BASE
+        && ((cp - CJK_BASE) as usize) < CJK_TABLE_LEN
+    {
+        return flat[state][(cp - CJK_BASE) as usize];
     }
     model.emission[state].get(cp)
 }
@@ -126,6 +133,7 @@ fn emit_prob(model: &HmmModel, state: usize, cp: u32) -> f64 {
 /// - M continues the current word.
 /// - E ends the current word (the range is emitted).
 /// - S is a single-character word (emitted immediately).
+#[allow(clippy::needless_range_loop)]
 pub fn viterbi(
     model: &HmmModel,
     chars: &[char],
@@ -217,22 +225,22 @@ fn states_to_ranges(
             B => {
                 // Start a new word.
                 word_start = byte_pos;
-            }
+            },
             M => {
                 // Continue current word (no action needed).
-            }
+            },
             E => {
                 // End current word.
                 result.push(word_start..byte_pos + ch_len);
-            }
+            },
             S => {
                 // Single-character word.
                 result.push(byte_pos..byte_pos + ch_len);
-            }
+            },
             _ => {
                 // Should not happen with 4 states.
                 result.push(byte_pos..byte_pos + ch_len);
-            }
+            },
         }
 
         byte_pos += ch_len;

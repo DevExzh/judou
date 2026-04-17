@@ -15,7 +15,10 @@ use core::ops::Range;
 
 use crate::dict::DictData;
 use dag::{Dag, build_dag, dp_route};
-use hmm::{CJK_BASE, CJK_TABLE_LEN, HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES, UNSEEN_EMISSION_PENALTY, ViterbiScratch, viterbi};
+use hmm::{
+    CJK_BASE, CJK_TABLE_LEN, HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES,
+    UNSEEN_EMISSION_PENALTY, ViterbiScratch, viterbi,
+};
 use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
 
 // ---------------------------------------------------------------------------
@@ -33,6 +36,13 @@ pub enum SegmentMode {
     Reverse,
     /// Bidirectional maximum match (picks the result with fewer singles).
     Bidirectional,
+    /// DAG segmentation then sub-word extraction for search indexing.
+    ///
+    /// Like `Dag`, but for each word longer than 2 characters, all
+    /// 2-char and 3-char dictionary substrings are emitted *before*
+    /// the full word. Produces overlapping ranges, matching jieba's
+    /// `cut_for_search` behavior.
+    CutForSearch,
 }
 
 // ---------------------------------------------------------------------------
@@ -127,15 +137,19 @@ impl<'a> Segmenter<'a> {
 
         match mode {
             SegmentMode::Dag => self.segment_dag(input, bytes),
+            SegmentMode::CutForSearch => {
+                self.segment_dag(input, bytes);
+                self.expand_for_search(input, bytes);
+            },
             SegmentMode::Forward => {
                 forward_max_match(bytes, self.dict.seg_trie(), &mut self.ranges);
-            }
+            },
             SegmentMode::Reverse => {
                 reverse_max_match(bytes, self.dict.seg_trie(), &mut self.ranges);
-            }
+            },
             SegmentMode::Bidirectional => {
                 bidirectional_max_match(bytes, self.dict.seg_trie(), &mut self.ranges);
-            }
+            },
         }
 
         &self.ranges
@@ -218,7 +232,13 @@ impl<'a> Segmenter<'a> {
                     let oov_start = raw_ranges[run_start].start;
                     let oov_end = raw_ranges[run_end - 1].end;
                     let oov_chars: Vec<char> = input[oov_start..oov_end].chars().collect();
-                    viterbi(&hmm_model, &oov_chars, oov_start, &mut self.viterbi_scratch, &mut self.ranges);
+                    viterbi(
+                        &hmm_model,
+                        &oov_chars,
+                        oov_start,
+                        &mut self.viterbi_scratch,
+                        &mut self.ranges,
+                    );
                     i = run_end;
                 } else {
                     self.ranges.push(range.clone());
@@ -230,6 +250,57 @@ impl<'a> Segmenter<'a> {
             }
         }
     }
+
+    // -- cut_for_search expansion -----------------------------------------------
+
+    /// Post-process DAG segments: for each word longer than 2 characters,
+    /// emit in-dictionary 2-char and 3-char substrings before the full word.
+    /// Produces overlapping ranges suitable for search indexing (jieba-style
+    /// `cut_for_search`).
+    fn expand_for_search(&mut self, input: &str, bytes: &[u8]) {
+        let trie = self.dict.seg_trie();
+
+        // Swap out the DAG ranges so we can iterate them while building new ones.
+        let dag_ranges = core::mem::take(&mut self.ranges);
+        self.ranges.reserve(dag_ranges.len() * 2);
+
+        for range in &dag_ranges {
+            let word = &input[range.start..range.end];
+            let char_count = word.chars().count();
+
+            if char_count > 2 {
+                // Collect character byte positions (absolute) for this word.
+                let char_positions: Vec<usize> = word
+                    .char_indices()
+                    .map(|(i, _)| range.start + i)
+                    .chain(core::iter::once(range.end))
+                    .collect();
+
+                // Emit 2-char substrings found in the dictionary.
+                for i in 0..char_count - 1 {
+                    let start = char_positions[i];
+                    let end = char_positions[i + 2];
+                    if trie.exact_match(&bytes[start..end]).is_some() {
+                        self.ranges.push(start..end);
+                    }
+                }
+
+                // Emit 3-char substrings found in the dictionary (if word > 3 chars).
+                if char_count > 3 {
+                    for i in 0..char_count - 2 {
+                        let start = char_positions[i];
+                        let end = char_positions[i + 3];
+                        if trie.exact_match(&bytes[start..end]).is_some() {
+                            self.ranges.push(start..end);
+                        }
+                    }
+                }
+            }
+
+            // Always emit the original word.
+            self.ranges.push(range.clone());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -237,18 +308,34 @@ impl<'a> Segmenter<'a> {
 // ---------------------------------------------------------------------------
 
 /// Check whether `range` covers exactly one CJK character that is NOT in
-/// the dictionary (i.e., a 3-byte UTF-8 sequence with a lead byte in the
-/// CJK Unified Ideographs block 0xE4..0xE9).
+/// the dictionary (i.e., a single UTF-8 character in a CJK Unicode block).
 ///
 /// This heuristic identifies OOV (out-of-vocabulary) single CJK characters
-/// produced by the DAG fallback path.
+/// produced by the DAG fallback path. Covers:
+/// - CJK Unified Ideographs (U+4E00-U+9FFF): 3-byte, lead 0xE4-0xE9
+/// - CJK Extension A (U+3400-U+4DBF): 3-byte, lead 0xE3 (b1 >= 0x90) / 0xE4
+/// - CJK Extension B+ (U+20000-U+2FA1F): 4-byte, lead 0xF0 (b1 >= 0xA0)
 fn is_single_unknown_cjk(bytes: &[u8], range: &Range<usize>) -> bool {
     let len = range.end - range.start;
-    if len != 3 {
-        return false;
-    }
     let lead = bytes[range.start];
-    (0xE4..=0xE9).contains(&lead)
+    match len {
+        3 => {
+            // Most CJK: lead byte 0xE4..=0xE9
+            if (0xE4..=0xE9).contains(&lead) {
+                return true;
+            }
+            // CJK Extension A lower range (U+3400-U+3FFF): lead 0xE3, b1 >= 0x90
+            if lead == 0xE3 {
+                return bytes[range.start + 1] >= 0x90;
+            }
+            false
+        },
+        4 => {
+            // CJK Extension B+ (U+20000-U+2FFFF): lead 0xF0, b1 >= 0xA0
+            lead == 0xF0 && bytes[range.start + 1] >= 0xA0
+        },
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -313,10 +400,43 @@ mod tests {
 
     #[test]
     fn is_single_unknown_cjk_false_for_non_cjk_3byte() {
-        // U+0800 = UTF-8: E0 A0 80 (lead byte 0xE0, outside 0xE4..=0xE9)
+        // U+0800 = UTF-8: E0 A0 80 (lead byte 0xE0, outside CJK range)
         let bytes = "\u{0800}".as_bytes();
         assert_eq!(bytes.len(), 3);
         assert!(!is_single_unknown_cjk(bytes, &(0..3)));
+    }
+
+    #[test]
+    fn is_single_unknown_cjk_true_for_extension_a() {
+        // U+3400 (CJK Extension A start) = UTF-8: E3 90 80
+        let bytes = "\u{3400}".as_bytes();
+        assert_eq!(bytes.len(), 3);
+        assert!(is_single_unknown_cjk(bytes, &(0..3)));
+    }
+
+    #[test]
+    fn is_single_unknown_cjk_false_for_hiragana() {
+        // U+3042 (あ) = UTF-8: E3 81 82 (lead 0xE3, b1 < 0x90)
+        let bytes = "\u{3042}".as_bytes();
+        assert_eq!(bytes.len(), 3);
+        assert_eq!(bytes[0], 0xE3);
+        assert!(!is_single_unknown_cjk(bytes, &(0..3)));
+    }
+
+    #[test]
+    fn is_single_unknown_cjk_true_for_extension_b() {
+        // U+20000 (CJK Extension B start) = UTF-8: F0 A0 80 80 (4 bytes)
+        let bytes = "\u{20000}".as_bytes();
+        assert_eq!(bytes.len(), 4);
+        assert!(is_single_unknown_cjk(bytes, &(0..4)));
+    }
+
+    #[test]
+    fn is_single_unknown_cjk_false_for_emoji_4byte() {
+        // U+1F600 (😀) = UTF-8: F0 9F 98 80 (4 bytes, b1=0x9F < 0xA0)
+        let bytes = "\u{1F600}".as_bytes();
+        assert_eq!(bytes.len(), 4);
+        assert!(!is_single_unknown_cjk(bytes, &(0..4)));
     }
 
     // -- Segmenter construction ------------------------------------------------
@@ -480,6 +600,86 @@ mod tests {
             let ranges = seg.segment(input, mode);
             let reconstructed: String = ranges.iter().map(|r| &input[r.start..r.end]).collect();
             assert_eq!(reconstructed, input, "mixed ASCII+CJK mode {:?}", mode);
+        }
+    }
+
+    // -- CutForSearch mode --------------------------------------------------------
+
+    #[test]
+    fn cut_for_search_empty_input() {
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let ranges = seg.segment("", SegmentMode::CutForSearch);
+        assert!(ranges.is_empty());
+    }
+
+    #[test]
+    fn cut_for_search_contains_dag_segments() {
+        // CutForSearch must include all DAG segments as a subset.
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let input = "我们喜欢北京烤鸭";
+
+        let dag_ranges: Vec<Range<usize>> = seg.segment(input, SegmentMode::Dag).to_vec();
+        let search_ranges: Vec<Range<usize>> =
+            seg.segment(input, SegmentMode::CutForSearch).to_vec();
+
+        // Every DAG segment must appear in the search results.
+        for dr in &dag_ranges {
+            assert!(
+                search_ranges.contains(dr),
+                "DAG segment {:?} ('{}') missing from CutForSearch",
+                dr,
+                &input[dr.start..dr.end]
+            );
+        }
+    }
+
+    #[test]
+    fn cut_for_search_has_at_least_as_many_as_dag() {
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let input = "中华人民共和国";
+
+        let dag_count = seg.segment(input, SegmentMode::Dag).len();
+        let search_count = seg.segment(input, SegmentMode::CutForSearch).len();
+
+        // CutForSearch should produce at least as many segments (more if
+        // sub-words are extracted from long words).
+        assert!(
+            search_count >= dag_count,
+            "CutForSearch ({}) should have >= DAG ({})",
+            search_count,
+            dag_count
+        );
+    }
+
+    #[test]
+    fn cut_for_search_short_words_unchanged() {
+        // For 1-2 character words, CutForSearch should be identical to DAG.
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let input = "我的"; // Short words, no sub-word extraction expected.
+
+        let dag_ranges: Vec<Range<usize>> = seg.segment(input, SegmentMode::Dag).to_vec();
+        let search_ranges: Vec<Range<usize>> =
+            seg.segment(input, SegmentMode::CutForSearch).to_vec();
+
+        assert_eq!(dag_ranges, search_ranges);
+    }
+
+    #[test]
+    fn cut_for_search_all_segments_valid_utf8() {
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let input = "中华人民共和国万岁";
+
+        let ranges = seg.segment(input, SegmentMode::CutForSearch);
+        for r in ranges {
+            let slice = &input[r.start..r.end];
+            assert!(!slice.is_empty(), "empty segment at {:?}", r);
+            // Ensure valid UTF-8 (would panic on bad slice if not).
+            let _ = slice.len();
         }
     }
 }

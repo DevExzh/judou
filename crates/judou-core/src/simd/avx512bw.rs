@@ -49,10 +49,11 @@ pub unsafe fn cjk_classify(input: &[u8]) -> u64 {
         while fixup != 0 {
             let bit = fixup.trailing_zeros() as usize;
             fixup &= fixup - 1;
-            if bit < input.len() && input[bit] == 0xE4 {
-                if bit + 1 >= input.len() || input[bit + 1] < 0xB8 {
-                    out &= !(1u64 << bit);
-                }
+            if bit < input.len()
+                && input[bit] == 0xE4
+                && (bit + 1 >= input.len() || input[bit + 1] < 0xB8)
+            {
+                out &= !(1u64 << bit);
             }
         }
 
@@ -102,6 +103,7 @@ pub unsafe fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
 }
 
 #[target_feature(enable = "avx512bw,avx512f")]
+#[allow(clippy::needless_range_loop)]
 pub unsafe fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16]) {
     unsafe {
         debug_assert!(
@@ -182,7 +184,7 @@ mod tests {
         require_avx512bw!();
         for input in [
             b"" as &[u8],
-            &vec![b'A'; 128],
+            &[b'A'; 128],
             "Hello \u{6211}\u{4EEC} World".as_bytes(),
         ] {
             assert_eq!(scalar::ascii_skip(input), unsafe { ascii_skip(input) });
@@ -196,7 +198,7 @@ mod tests {
             b"" as &[u8],
             "\u{4E2D}\u{56FD}\u{4EBA}\u{6C11}\u{5171}\u{548C}\u{56FD}".as_bytes(),
             "Hi\u{6211}ok".as_bytes(),
-            &vec![b'X'; 64],
+            &[b'X'; 64],
         ] {
             assert_eq!(scalar::cjk_classify(input), unsafe { cjk_classify(input) });
         }
@@ -208,7 +210,13 @@ mod tests {
         let table: Vec<u16> = (0..scalar::CJK_TABLE_LEN as u16).collect();
         // 20 elements: 1 full SIMD iteration (16) + scalar tail (4)
         let cps: Vec<u32> = (0..20)
-            .map(|i| if i % 2 == 0 { scalar::CJK_BASE + i } else { 0x41 + i })
+            .map(|i| {
+                if i % 2 == 0 {
+                    scalar::CJK_BASE + i
+                } else {
+                    0x41 + i
+                }
+            })
             .collect();
         let mut out_scalar = vec![0u16; cps.len()];
         let mut out_avx512 = vec![0u16; cps.len()];

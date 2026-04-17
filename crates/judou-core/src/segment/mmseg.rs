@@ -60,18 +60,22 @@ pub fn reverse_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usi
         let mut best_start_char_idx = end_char_idx - 1;
         let mut best_len = 0;
 
+        // Bound lookback to avoid O(n²): no CJK word exceeds ~20 characters.
+        let max_word_chars: usize = 20;
+        let lookback = end_char_idx.saturating_sub(max_word_chars);
+
         // Try starting at progressively earlier positions.
-        for start_char_idx in (0..end_char_idx).rev() {
+        for start_char_idx in (lookback..end_char_idx).rev() {
             let start_byte = char_starts[start_char_idx];
             let candidate = &input[start_byte..end_byte];
 
-            if let Some((matched_len, _value)) = trie.longest_prefix_match(candidate) {
-                if matched_len == candidate.len() {
-                    // Full match of this candidate span.
-                    if matched_len > best_len {
-                        best_len = matched_len;
-                        best_start_char_idx = start_char_idx;
-                    }
+            if let Some((matched_len, _value)) = trie.longest_prefix_match(candidate)
+                && matched_len == candidate.len()
+            {
+                // Full match of this candidate span.
+                if matched_len > best_len {
+                    best_len = matched_len;
+                    best_start_char_idx = start_char_idx;
                 }
             }
         }

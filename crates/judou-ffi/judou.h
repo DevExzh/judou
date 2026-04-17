@@ -30,6 +30,10 @@ Judou *judou_new(void);
  * Free a `Judou` instance previously created with `judou_new`.
  *
  * Passing a null pointer is a safe no-op.
+ *
+ * # Safety
+ *
+ * `ptr` must be a pointer returned by [`judou_new`], or null.
  */
 void judou_free(Judou *ptr);
 
@@ -41,11 +45,20 @@ void judou_free(Judou *ptr);
  * Returns null if any argument is null, the input is not valid UTF-8, or
  * `mode` is out of range. The caller owns the returned pointer and
  * **must** free it with `judou_segments_free`.
+ *
+ * # Safety
+ *
+ * - `ju` must be a valid pointer returned by [`judou_new`], or null.
+ * - `input` must be a valid null-terminated C string, or null.
  */
 struct JudouSegments *judou_segment(const Judou *ju, const char *input, uint32_t mode);
 
 /**
  * Return the number of segments.
+ *
+ * # Safety
+ *
+ * `segs` must be a valid pointer returned by [`judou_segment`], or null.
  */
 uintptr_t judou_segments_len(const struct JudouSegments *segs);
 
@@ -54,6 +67,11 @@ uintptr_t judou_segments_len(const struct JudouSegments *segs);
  *
  * The returned `*const c_char` is valid until `judou_segments_free` is
  * called. Returns null if `segs` is null or `index` is out of bounds.
+ *
+ * # Safety
+ *
+ * - `segs` must be a valid pointer returned by [`judou_segment`], or null.
+ * - The returned pointer is only valid while `segs` is alive.
  */
 const char *judou_segments_get(const struct JudouSegments *segs, uintptr_t index);
 
@@ -61,6 +79,10 @@ const char *judou_segments_get(const struct JudouSegments *segs, uintptr_t index
  * Free a `JudouSegments` handle.
  *
  * Passing a null pointer is a safe no-op.
+ *
+ * # Safety
+ *
+ * `segs` must be a pointer returned by [`judou_segment`], or null.
  */
 void judou_segments_free(struct JudouSegments *segs);
 
@@ -69,6 +91,11 @@ void judou_segments_free(struct JudouSegments *segs);
  *
  * Returns a newly allocated C string that the caller must free with
  * `judou_free_string`. Returns null on error.
+ *
+ * # Safety
+ *
+ * - `ju` must be a valid pointer returned by [`judou_new`], or null.
+ * - `input` must be a valid null-terminated C string, or null.
  */
 char *judou_to_simplified(const Judou *ju, const char *input);
 
@@ -77,6 +104,11 @@ char *judou_to_simplified(const Judou *ju, const char *input);
  *
  * Returns a newly allocated C string that the caller must free with
  * `judou_free_string`. Returns null on error.
+ *
+ * # Safety
+ *
+ * - `ju` must be a valid pointer returned by [`judou_new`], or null.
+ * - `input` must be a valid null-terminated C string, or null.
  */
 char *judou_to_traditional(const Judou *ju, const char *input);
 
@@ -84,16 +116,25 @@ char *judou_to_traditional(const Judou *ju, const char *input);
  * Convert Chinese text to pinyin with the given `style`.
  *
  * `style` mapping: 0 = ToneMark, 1 = ToneNumber, 2 = Plain,
- * 3 = Initial, 4 = FirstLetter.
+ * 3 = Initial, 4 = FirstLetter, 5 = Final.
  *
  * Returns null if any argument is null, the input is not valid UTF-8, or
  * `style` is out of range. The caller owns the returned pointer and
  * **must** free it with `judou_pinyin_free`.
+ *
+ * # Safety
+ *
+ * - `ju` must be a valid pointer returned by [`judou_new`], or null.
+ * - `input` must be a valid null-terminated C string, or null.
  */
 struct JudouPinyin *judou_pinyin(const Judou *ju, const char *input, uint32_t style);
 
 /**
  * Return the number of pinyin syllables.
+ *
+ * # Safety
+ *
+ * `py` must be a valid pointer returned by [`judou_pinyin`], or null.
  */
 uintptr_t judou_pinyin_len(const struct JudouPinyin *py);
 
@@ -102,6 +143,11 @@ uintptr_t judou_pinyin_len(const struct JudouPinyin *py);
  *
  * The returned `*const c_char` is valid until `judou_pinyin_free` is
  * called. Returns null if `py` is null or `index` is out of bounds.
+ *
+ * # Safety
+ *
+ * - `py` must be a valid pointer returned by [`judou_pinyin`], or null.
+ * - The returned pointer is only valid while `py` is alive.
  */
 const char *judou_pinyin_get(const struct JudouPinyin *py, uintptr_t index);
 
@@ -109,6 +155,10 @@ const char *judou_pinyin_get(const struct JudouPinyin *py, uintptr_t index);
  * Free a `JudouPinyin` handle.
  *
  * Passing a null pointer is a safe no-op.
+ *
+ * # Safety
+ *
+ * `py` must be a pointer returned by [`judou_pinyin`], or null.
  */
 void judou_pinyin_free(struct JudouPinyin *py);
 
@@ -117,6 +167,11 @@ void judou_pinyin_free(struct JudouPinyin *py);
  * `judou_to_traditional`.
  *
  * Passing a null pointer is a safe no-op.
+ *
+ * # Safety
+ *
+ * `ptr` must be a pointer returned by [`judou_to_simplified`] or
+ * [`judou_to_traditional`], or null.
  */
 void judou_free_string(char *ptr);
 

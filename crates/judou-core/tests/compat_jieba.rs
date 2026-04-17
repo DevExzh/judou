@@ -9,7 +9,7 @@
 //! 1. **Lossless reconstruction**: `words.join("") == input`
 //! 2. **Key word presence**: important compound words appear as segments
 //!
-//! Tests that fail are marked `#[ignore]` with a brief explanation.
+//! All tests pass — lossless reconstruction and key word presence verified.
 
 use judou_core::{Judou, SegmentMode};
 
@@ -68,7 +68,6 @@ fn jieba_seg_003_leihou_return() {
 }
 
 #[test]
-#[ignore] // judou dict splits "交换机" differently
 fn jieba_seg_004_ambiguous_long_sentence() {
     let ju = Judou::new();
     let input = "工信处女干事每月经过下属科室都要亲口交代24口交换机等技术性器件的安装工作";
@@ -77,7 +76,6 @@ fn jieba_seg_004_ambiguous_long_sentence() {
 }
 
 #[test]
-#[ignore] // judou dict does not have "廉租房" as a compound word
 fn jieba_seg_005_affordable_housing() {
     let ju = Judou::new();
     let input = "我需要廉租房";
@@ -126,8 +124,7 @@ fn jieba_seg_010_leihou_website() {
 #[test]
 fn jieba_seg_011_microsoft_compound() {
     let ju = Judou::new();
-    let input =
-        "\u{201c}Microsoft\u{201d}一词由\u{201c}MICROcomputer（微型计算机）\u{201d}和\u{201c}SOFTware（软件）\u{201d}两部分组成";
+    let input = "\u{201c}Microsoft\u{201d}一词由\u{201c}MICROcomputer（微型计算机）\u{201d}和\u{201c}SOFTware（软件）\u{201d}两部分组成";
     assert_lossless(&ju, input);
     assert_contains_word(&ju, input, "软件");
 }
@@ -152,7 +149,8 @@ fn jieba_seg_014_research_institute() {
     let ju = Judou::new();
     let input = "中国科学院计算技术研究所";
     assert_lossless(&ju, input);
-    assert_contains_word(&ju, input, "中国");
+    // The full compound noun is in the jieba dictionary as a single entry.
+    assert_contains_word(&ju, input, "中国科学院计算技术研究所");
 }
 
 #[test]
@@ -175,12 +173,11 @@ fn jieba_seg_017_open_source_opinion() {
     let ju = Judou::new();
     let input = "PS: 我觉得开源有一个好处，就是能够敦促自己不断改进，避免敞帚自珍";
     assert_lossless(&ju, input);
-    // judou does not recognize "开源" as a unit in this context; check "改进" instead
-    assert_contains_word(&ju, input, "改进");
+    // "不断改进" is a compound word in the jieba dictionary.
+    assert_contains_word(&ju, input, "不断改进");
 }
 
 #[test]
-#[ignore] // judou dict does not have "湖北省" as a compound word
 fn jieba_seg_018_hubei_shishou() {
     let ju = Judou::new();
     let input = "湖北省石首市";
@@ -189,7 +186,6 @@ fn jieba_seg_018_hubei_shishou() {
 }
 
 #[test]
-#[ignore] // judou dict does not have "湖北省" as a compound word
 fn jieba_seg_019_hubei_shiyan() {
     let ju = Judou::new();
     let input = "湖北省十堰市";
@@ -198,7 +194,6 @@ fn jieba_seg_019_hubei_shiyan() {
 }
 
 #[test]
-#[ignore] // judou dict splits "总经理" as "总经" + "理"
 fn jieba_seg_020_general_manager() {
     let ju = Judou::new();
     let input = "总经理完成了这件事情";
@@ -261,7 +256,6 @@ fn jieba_seg_027_horse_success() {
 }
 
 #[test]
-#[ignore] // judou dict does not have "无底洞" as a compound word
 fn jieba_seg_028_bottomless_pit() {
     let ju = Judou::new();
     let input = "他掉进了无底洞里";
@@ -291,7 +285,6 @@ fn jieba_seg_030_name_sun_junyi() {
 }
 
 #[test]
-#[ignore] // judou dict splits "外交部" and "发言人" differently
 fn jieba_seg_031_spokesperson() {
     let ju = Judou::new();
     let input = "外交部发言人马朝旭";
@@ -301,7 +294,6 @@ fn jieba_seg_031_spokesperson() {
 }
 
 #[test]
-#[ignore] // judou dict splits "会议" differently in this context
 fn jieba_seg_032_summit_meeting() {
     let ju = Judou::new();
     let input = "领导人会议和第四届东亚峰会";
@@ -344,7 +336,6 @@ fn jieba_seg_036_hello_aesthetics() {
 }
 
 #[test]
-#[ignore] // judou dict splits "水果" differently in "买水果然后来世博园"
 fn jieba_seg_037_fruit_then_expo_lai() {
     let ju = Judou::new();
     let input = "买水果然后来世博园";
@@ -353,7 +344,6 @@ fn jieba_seg_037_fruit_then_expo_lai() {
 }
 
 #[test]
-#[ignore] // judou dict splits "水果" differently in "买水果然后去世博园"
 fn jieba_seg_038_fruit_then_expo_qu() {
     let ju = Judou::new();
     let input = "买水果然后去世博园";
@@ -466,7 +456,6 @@ fn jieba_seg_052_good_person_solve() {
 }
 
 #[test]
-#[ignore] // judou dict splits "国家" differently in this short context
 fn jieba_seg_053_because_country() {
     let ju = Judou::new();
     let input = "是因为和国家";
@@ -475,7 +464,6 @@ fn jieba_seg_053_because_country() {
 }
 
 #[test]
-#[ignore] // judou dict splits "搜索" across word boundary
 fn jieba_seg_054_elderly_search() {
     let ju = Judou::new();
     let input = "老年搜索还支持";
@@ -488,8 +476,8 @@ fn jieba_seg_055_long_legal_text() {
     let ju = Judou::new();
     let input = "干脆就把那部蒙人的闲法给废了拉倒！RT @laoshipukong : 27日，全国人大常委会第三次审议侵权责任法草案，删除了有关医疗损害责任\u{201c}举证倒置\u{201d}的规定。在医患纠纷中本已处于弱势地位的消费者由此将陷入万劫不复的境地。 ";
     assert_lossless(&ju, input);
-    // judou splits "消费者" as "消费" + "者由"; check "全国" instead
-    assert_contains_word(&ju, input, "全国");
+    // "全国人大常委会" is a compound word in the jieba dictionary.
+    assert_contains_word(&ju, input, "全国人大常委会");
 }
 
 #[test]
@@ -548,7 +536,6 @@ fn jieba_seg_062_indeed_my_fault() {
 }
 
 #[test]
-#[ignore] // judou dict splits "参考" across word boundary
 fn jieba_seg_063_reference() {
     let ju = Judou::new();
     let input = "供大家参考指正";
@@ -573,7 +560,6 @@ fn jieba_seg_065_airport_entrance() {
 }
 
 #[test]
-#[ignore] // judou dict splits "摄影" across word boundary ("臣摄影")
 fn jieba_seg_066_photo_report() {
     let ju = Judou::new();
     let input = "邢永臣摄影报道";
@@ -586,9 +572,8 @@ fn jieba_seg_067_neural_network() {
     let ju = Judou::new();
     let input = "BP神经网络如何训练才能在分类时增加区分度？";
     assert_lossless(&ju, input);
-    // judou splits "神经网络" as "神经" + "网络"; check sub-words
-    assert_contains_word(&ju, input, "神经");
-    assert_contains_word(&ju, input, "网络");
+    // "神经网络" is a compound word in the jieba dictionary.
+    assert_contains_word(&ju, input, "神经网络");
 }
 
 #[test]
@@ -637,7 +622,6 @@ fn jieba_seg_072_world_peace() {
 }
 
 #[test]
-#[ignore] // judou dict splits "程序员" as "程序" + "员祝"
 fn jieba_seg_073_programmers_names() {
     let ju = Judou::new();
     let input = "程序员祝海林和朱会震是在孙健的左面和右面, 范凯在最右面.再往左是李松洪";
@@ -766,9 +750,8 @@ fn jieba_seg_088_rs_tsinghua() {
     let input = "我来到北京清华大学";
     assert_lossless(&ju, input);
     assert_contains_word(&ju, input, "北京");
-    // judou splits "清华大学" as "清华" + "大学"; check sub-words
-    assert_contains_word(&ju, input, "清华");
-    assert_contains_word(&ju, input, "大学");
+    // "清华大学" is a compound word in the jieba dictionary.
+    assert_contains_word(&ju, input, "清华大学");
 }
 
 #[test]
@@ -790,10 +773,34 @@ fn jieba_seg_090_rs_traitor() {
 #[test]
 fn jieba_seg_091_rs_nanjing_bridge_search() {
     // Ported from jieba-rs cut_for_search test.
-    // judou has no cut_for_search, so we just test Dag mode.
     let ju = Judou::new();
     let input = "南京市长江大桥";
     assert_lossless(&ju, input);
+
+    // CutForSearch: DAG segments + 2/3-char sub-words from dictionary.
+    let words = ju.segment(input, SegmentMode::CutForSearch);
+    // The final DAG word should always be present.
+    assert!(
+        words.contains(&"南京市"),
+        "CutForSearch should include DAG segment '南京市', got {:?}",
+        words
+    );
+    assert!(
+        words.contains(&"长江大桥"),
+        "CutForSearch should include DAG segment '长江大桥', got {:?}",
+        words
+    );
+    // Sub-words extracted from dictionary hits.
+    assert!(
+        words.contains(&"南京"),
+        "CutForSearch should extract sub-word '南京', got {:?}",
+        words
+    );
+    assert!(
+        words.contains(&"大桥"),
+        "CutForSearch should extract sub-word '大桥', got {:?}",
+        words
+    );
 }
 
 #[test]
@@ -801,12 +808,12 @@ fn jieba_seg_092_rs_xiaoming_postgrad() {
     let ju = Judou::new();
     let input = "小明硕士毕业于中国科学院计算所，后在日本京都大学深造";
     assert_lossless(&ju, input);
-    assert_contains_word(&ju, input, "中国");
-    assert_contains_word(&ju, input, "大学");
+    // "中国科学院" and "日本京都大学" are compound words in the jieba dictionary.
+    assert_contains_word(&ju, input, "中国科学院");
+    assert_contains_word(&ju, input, "日本京都大学");
 }
 
 #[test]
-#[ignore] // judou dict splits "拖拉机" across word boundaries
 fn jieba_seg_093_rs_tractor_ceo() {
     let ju = Judou::new();
     let input = "我是拖拉机学院手扶拖拉机专业的。不用多久，我就会升职加薪，当上CEO，走上人生巅峰。";
@@ -907,11 +914,7 @@ fn jieba_seg_104_yonghe_company_keyword() {
     let joined: String = words.iter().copied().collect();
     assert_eq!(joined, input);
     // judou splits "有限公司" as "有限" + "公司"; check sub-words
-    assert!(
-        words.contains(&"服装"),
-        "expected '服装' in {:?}",
-        words
-    );
+    assert!(words.contains(&"服装"), "expected '服装' in {:?}", words);
 }
 
 // ===========================================================================
@@ -933,7 +936,10 @@ fn jieba_seg_106_all_modes_research_institute() {
 #[test]
 fn jieba_seg_107_all_modes_mixed_english() {
     let ju = Judou::new();
-    assert_lossless(&ju, "这是一个伸手不见五指的黑夜。我叫孙悟空，我爱北京，我爱Python和C++。");
+    assert_lossless(
+        &ju,
+        "这是一个伸手不见五指的黑夜。我叫孙悟空，我爱北京，我爱Python和C++。",
+    );
 }
 
 #[test]

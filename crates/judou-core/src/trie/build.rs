@@ -24,6 +24,145 @@ pub struct TrieData {
     pub num_values: u32,
 }
 
+/// Build-time state with a circular doubly-linked free list for
+/// efficient base-offset allocation.
+///
+/// Free slots are threaded through `fl_next` / `fl_prev`. Index 0
+/// is a sentinel (never a real free slot). `fl_next[0]` is the head
+/// (first free slot), `fl_prev[0]` is the tail (last free slot).
+struct TrieBuilder {
+    base: Vec<i32>,
+    check: Vec<u32>,
+    values: Vec<u8>,
+    num_values: u32,
+    fl_next: Vec<usize>,
+    fl_prev: Vec<usize>,
+}
+
+impl TrieBuilder {
+    fn new() -> Self {
+        // Start with just the root slot (index 0, occupied).
+        Self {
+            base: vec![0i32; 1],
+            check: vec![0u32; 1], // root check = 0 (occupied)
+            values: Vec::new(),
+            num_values: 0,
+            fl_next: vec![0; 1], // sentinel points to itself (empty list)
+            fl_prev: vec![0; 1],
+        }
+    }
+
+    /// Ensure arrays have at least `min_len` slots, adding new free
+    /// slots to the tail of the free list.
+    fn grow(&mut self, min_len: usize) {
+        let old_len = self.base.len();
+        if old_len >= min_len {
+            return;
+        }
+        // Grow by at least 2× for amortised O(1).
+        let new_len = min_len.max(old_len * 2).max(512);
+        self.base.resize(new_len, 0);
+        self.check.resize(new_len, FREE);
+        self.fl_next.resize(new_len, 0);
+        self.fl_prev.resize(new_len, 0);
+
+        // Append new slots [old_len .. new_len) to the free list tail.
+        let tail = self.fl_prev[0]; // current tail
+        let mut prev = tail;
+        for i in old_len..new_len {
+            self.fl_prev[i] = prev;
+            self.fl_next[prev] = i;
+            prev = i;
+        }
+        // Close the circle: last new slot -> sentinel, sentinel.prev -> last.
+        self.fl_next[new_len - 1] = 0;
+        self.fl_prev[0] = new_len - 1;
+    }
+
+    /// Remove slot `i` from the free list (O(1)).
+    fn claim(&mut self, i: usize) {
+        debug_assert!(self.check[i] == FREE, "slot {} already occupied", i);
+        let nx = self.fl_next[i];
+        let pv = self.fl_prev[i];
+        self.fl_next[pv] = nx;
+        self.fl_prev[nx] = pv;
+    }
+
+    /// Find the smallest `b >= 1` such that every `b + c` is free
+    /// for each `c` in `children`.
+    ///
+    /// Walks the free list starting from the head, testing the first
+    /// child byte at each free position. This is typically O(k) where
+    /// k is the number of free positions tested before finding a fit.
+    fn find_base(&mut self, children: &[u8]) -> i32 {
+        debug_assert!(!children.is_empty());
+
+        let c0 = children[0] as usize;
+        let max_child = *children.iter().max().unwrap() as usize;
+
+        // Walk the free list looking for a position that satisfies c0.
+        let mut pos = self.fl_next[0]; // head of free list
+        while pos != 0 {
+            // pos is a free slot. Try b = pos - c0.
+            if pos >= c0 {
+                let b = pos - c0;
+                if b == 0 {
+                    // base 0 is root; skip.
+                    pos = self.fl_next[pos];
+                    continue;
+                }
+
+                // Make sure arrays are big enough for the maximum child.
+                let needed = b + max_child + 1;
+                if needed > self.base.len() {
+                    self.grow(needed);
+                    // After growing, pos is still valid and free.
+                }
+
+                // Check all children slots.
+                let ok = children.iter().all(|&c| {
+                    let slot = b + c as usize;
+                    self.check[slot] == FREE
+                });
+
+                if ok {
+                    return b as i32;
+                }
+            }
+            pos = self.fl_next[pos];
+        }
+
+        // Exhausted the free list — extend and return first fitting base.
+        let b = self.base.len().max(1);
+        self.grow(b + max_child + 1);
+        b as i32
+    }
+
+    fn alloc_value(&mut self, value: &[u8]) -> u32 {
+        let idx = self.num_values;
+        self.num_values += 1;
+        let mut buf = [0u8; 4];
+        let copy_len = value.len().min(4);
+        buf[..copy_len].copy_from_slice(&value[..copy_len]);
+        self.values.extend_from_slice(&buf);
+        idx
+    }
+
+    fn into_trie_data(self) -> TrieData {
+        let mut td = TrieData {
+            base: self.base,
+            check: self.check,
+            values: self.values,
+            num_values: self.num_values,
+        };
+        // Trim trailing FREE entries.
+        let last = td.check.iter().rposition(|&c| c != FREE).unwrap_or(0);
+        td.base.truncate(last + 1);
+        td.check.truncate(last + 1);
+        td
+    }
+}
+
 /// Build a double-array trie from sorted `(key, value)` pairs.
 ///
 /// Each key is a byte sequence (typically UTF-8 text) and each value is
@@ -44,27 +183,9 @@ pub fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
         };
     }
 
-    let mut trie = TrieData {
-        base: vec![0i32; 1],
-        check: vec![FREE; 1],
-        values: Vec::new(),
-        num_values: 0,
-    };
-
-    // Mark root as used (check[0] is set to a special value to indicate it's occupied).
-    // We use 0 for root's check — it doesn't matter since the root has no parent,
-    // but it must not be FREE so that find_base considers it occupied.
-    trie.check[0] = 0;
-
-    insert_range(&mut trie, entries, 0, 0);
-
-    // Trim trailing FREE entries.
-    let last_used = find_last_used(&trie);
-    let trim_len = last_used + 1;
-    trie.base.truncate(trim_len);
-    trie.check.truncate(trim_len);
-
-    trie
+    let mut builder = TrieBuilder::new();
+    insert_range(&mut builder, entries, 0, 0);
+    builder.into_trie_data()
 }
 
 /// Serialize a [`TrieData`] into the binary format expected by
@@ -112,63 +233,16 @@ pub fn serialize_trie(trie: &TrieData) -> Vec<u8> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Allocate a value index and store the value bytes (padded to 4 bytes).
-fn alloc_value(trie: &mut TrieData, value: &[u8]) -> u32 {
-    let idx = trie.num_values;
-    trie.num_values += 1;
-
-    // Pad or truncate to exactly 4 bytes.
-    let mut buf = [0u8; 4];
-    let copy_len = value.len().min(4);
-    buf[..copy_len].copy_from_slice(&value[..copy_len]);
-    trie.values.extend_from_slice(&buf);
-
-    idx
-}
-
-/// Ensure `base` and `check` arrays are at least `min_len` elements long.
-fn ensure_size(trie: &mut TrieData, min_len: usize) {
-    if trie.base.len() < min_len {
-        trie.base.resize(min_len, 0);
-        trie.check.resize(min_len, FREE);
-    }
-}
-
-/// Find the smallest `b >= 1` such that all slots `b + children[i]` are free.
-///
-/// `b` starts at 1 because slot 0 is always the root.
-fn find_base(trie: &TrieData, children: &[u8]) -> i32 {
-    debug_assert!(!children.is_empty());
-
-    let max_child = *children.iter().max().unwrap() as usize;
-
-    // Start searching from b = 1 (slot 0 is root, never available).
-    let mut b: usize = 1;
-    'outer: loop {
-        let needed = b + max_child + 1;
-        // If arrays are too small, all slots beyond current length are
-        // conceptually free, so this base works as long as b itself is free.
-        // But we need to check existing slots that fall within the current
-        // array bounds.
-        let within_bounds = trie.check.len();
-        for &c in children {
-            let slot = b + c as usize;
-            if slot < within_bounds && trie.check[slot] != FREE {
-                b += 1;
-                continue 'outer;
-            }
-        }
-        // All needed slots are free (either beyond bounds or check == FREE).
-        let _ = needed; // suppress unused warning
-        return b as i32;
-    }
-}
-
 /// Recursively insert entries sharing a common prefix.
 ///
 /// All entries in `entries` share the same prefix up to byte position
 /// `depth`. `state` is the trie state reached after consuming that prefix.
-fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usize, depth: usize) {
+fn insert_range(
+    builder: &mut TrieBuilder,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    state: usize,
+    depth: usize,
+) {
     // Separate terminal entries (key exhausted at this depth) from non-terminals.
     let terminal_value: Option<&[u8]> = entries
         .iter()
@@ -183,21 +257,23 @@ fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usiz
             continue;
         }
         let byte = k[depth];
-        if let Some(last) = child_groups.last_mut() {
-            if last.0 == byte {
-                last.1.push(i);
-                continue;
-            }
+        if let Some(last) = child_groups.last_mut()
+            && last.0 == byte
+        {
+            last.1.push(i);
+            continue;
         }
         child_groups.push((byte, vec![i]));
     }
 
     let has_children = !child_groups.is_empty();
 
-    if terminal_value.is_some() && !has_children {
+    if let Some(tv) = terminal_value
+        && !has_children
+    {
         // Leaf terminal: no children, just store the value.
-        let vi = alloc_value(trie, terminal_value.unwrap());
-        trie.base[state] = -(vi as i32 + 1);
+        let vi = builder.alloc_value(tv);
+        builder.base[state] = -(vi as i32 + 1);
         return;
     }
 
@@ -218,26 +294,28 @@ fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usiz
     }
 
     // Find a base offset where all children slots are free.
-    let b = find_base(trie, &children_bytes);
-    trie.base[state] = b;
+    let b = builder.find_base(&children_bytes);
+    builder.base[state] = b;
 
     // Ensure arrays are big enough for all children.
     let max_slot = b as usize + *children_bytes.iter().max().unwrap() as usize + 1;
-    ensure_size(trie, max_slot);
+    builder.grow(max_slot);
 
-    // Place the null-byte child for internal terminals.
+    // Claim all children slots from the free list and mark them as
+    // occupied BEFORE recursing, so recursive find_base calls don't
+    // steal sibling slots.
     if is_internal_terminal {
         let null_slot = b as usize; // b + 0
-        let vi = alloc_value(trie, terminal_value.unwrap());
-        trie.check[null_slot] = state as u32;
-        trie.base[null_slot] = -(vi as i32 + 1);
+        builder.claim(null_slot);
+        let vi = builder.alloc_value(terminal_value.unwrap());
+        builder.check[null_slot] = state as u32;
+        builder.base[null_slot] = -(vi as i32 + 1);
     }
 
-    // Mark ALL child slots as occupied BEFORE recursing into any of them.
-    // This prevents recursive find_base calls from claiming sibling slots.
     for &(byte, _) in &child_groups {
         let child_state = b as usize + byte as usize;
-        trie.check[child_state] = state as u32;
+        builder.claim(child_state);
+        builder.check[child_state] = state as u32;
     }
 
     // Now recurse into each child group.
@@ -248,19 +326,8 @@ fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usiz
         let sub_entries: Vec<(Vec<u8>, Vec<u8>)> =
             indices.iter().map(|&i| entries[i].clone()).collect();
 
-        insert_range(trie, &sub_entries, child_state, depth + 1);
+        insert_range(builder, &sub_entries, child_state, depth + 1);
     }
-}
-
-/// Find the index of the last non-FREE slot in the check array.
-/// Returns 0 if all slots are free (shouldn't happen for non-empty trie).
-fn find_last_used(trie: &TrieData) -> usize {
-    for i in (0..trie.check.len()).rev() {
-        if trie.check[i] != FREE {
-            return i;
-        }
-    }
-    0
 }
 
 // ---------------------------------------------------------------------------

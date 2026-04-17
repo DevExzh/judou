@@ -41,6 +41,7 @@ fn segment_mode_from_u32(mode: u32) -> Option<SegmentMode> {
         1 => Some(SegmentMode::Forward),
         2 => Some(SegmentMode::Reverse),
         3 => Some(SegmentMode::Bidirectional),
+        4 => Some(SegmentMode::CutForSearch),
         _ => None,
     }
 }
@@ -52,6 +53,7 @@ fn pinyin_style_from_u32(style: u32) -> Option<PinyinStyle> {
         2 => Some(PinyinStyle::Plain),
         3 => Some(PinyinStyle::Initial),
         4 => Some(PinyinStyle::FirstLetter),
+        5 => Some(PinyinStyle::Final),
         _ => None,
     }
 }
@@ -75,6 +77,10 @@ pub extern "C" fn judou_new() -> *mut Judou {
 /// Free a `Judou` instance previously created with `judou_new`.
 ///
 /// Passing a null pointer is a safe no-op.
+///
+/// # Safety
+///
+/// `ptr` must be a pointer returned by [`judou_new`], or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_free(ptr: *mut Judou) {
     if ptr.is_null() {
@@ -96,6 +102,11 @@ pub unsafe extern "C" fn judou_free(ptr: *mut Judou) {
 /// Returns null if any argument is null, the input is not valid UTF-8, or
 /// `mode` is out of range. The caller owns the returned pointer and
 /// **must** free it with `judou_segments_free`.
+///
+/// # Safety
+///
+/// - `ju` must be a valid pointer returned by [`judou_new`], or null.
+/// - `input` must be a valid null-terminated C string, or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_segment(
     ju: *const Judou,
@@ -124,21 +135,27 @@ pub unsafe extern "C" fn judou_segment(
 }
 
 /// Return the number of segments.
+///
+/// # Safety
+///
+/// `segs` must be a valid pointer returned by [`judou_segment`], or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_segments_len(segs: *const JudouSegments) -> usize {
     if segs.is_null() {
         return 0;
     }
-    match catch_unwind(|| unsafe { (*segs).words.len() }) {
-        Ok(len) => len,
-        Err(_) => 0,
-    }
+    catch_unwind(|| unsafe { (*segs).words.len() }).unwrap_or_default()
 }
 
 /// Return a pointer to the segment at `index`.
 ///
 /// The returned `*const c_char` is valid until `judou_segments_free` is
 /// called. Returns null if `segs` is null or `index` is out of bounds.
+///
+/// # Safety
+///
+/// - `segs` must be a valid pointer returned by [`judou_segment`], or null.
+/// - The returned pointer is only valid while `segs` is alive.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_segments_get(
     segs: *const JudouSegments,
@@ -159,6 +176,10 @@ pub unsafe extern "C" fn judou_segments_get(
 /// Free a `JudouSegments` handle.
 ///
 /// Passing a null pointer is a safe no-op.
+///
+/// # Safety
+///
+/// `segs` must be a pointer returned by [`judou_segment`], or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_segments_free(segs: *mut JudouSegments) {
     if segs.is_null() {
@@ -177,6 +198,11 @@ pub unsafe extern "C" fn judou_segments_free(segs: *mut JudouSegments) {
 ///
 /// Returns a newly allocated C string that the caller must free with
 /// `judou_free_string`. Returns null on error.
+///
+/// # Safety
+///
+/// - `ju` must be a valid pointer returned by [`judou_new`], or null.
+/// - `input` must be a valid null-terminated C string, or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_to_simplified(
     ju: *const Judou,
@@ -202,6 +228,11 @@ pub unsafe extern "C" fn judou_to_simplified(
 ///
 /// Returns a newly allocated C string that the caller must free with
 /// `judou_free_string`. Returns null on error.
+///
+/// # Safety
+///
+/// - `ju` must be a valid pointer returned by [`judou_new`], or null.
+/// - `input` must be a valid null-terminated C string, or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_to_traditional(
     ju: *const Judou,
@@ -230,11 +261,16 @@ pub unsafe extern "C" fn judou_to_traditional(
 /// Convert Chinese text to pinyin with the given `style`.
 ///
 /// `style` mapping: 0 = ToneMark, 1 = ToneNumber, 2 = Plain,
-/// 3 = Initial, 4 = FirstLetter.
+/// 3 = Initial, 4 = FirstLetter, 5 = Final.
 ///
 /// Returns null if any argument is null, the input is not valid UTF-8, or
 /// `style` is out of range. The caller owns the returned pointer and
 /// **must** free it with `judou_pinyin_free`.
+///
+/// # Safety
+///
+/// - `ju` must be a valid pointer returned by [`judou_new`], or null.
+/// - `input` must be a valid null-terminated C string, or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_pinyin(
     ju: *const Judou,
@@ -263,26 +299,29 @@ pub unsafe extern "C" fn judou_pinyin(
 }
 
 /// Return the number of pinyin syllables.
+///
+/// # Safety
+///
+/// `py` must be a valid pointer returned by [`judou_pinyin`], or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_pinyin_len(py: *const JudouPinyin) -> usize {
     if py.is_null() {
         return 0;
     }
-    match catch_unwind(|| unsafe { (*py).syllables.len() }) {
-        Ok(len) => len,
-        Err(_) => 0,
-    }
+    catch_unwind(|| unsafe { (*py).syllables.len() }).unwrap_or_default()
 }
 
 /// Return a pointer to the pinyin syllable at `index`.
 ///
 /// The returned `*const c_char` is valid until `judou_pinyin_free` is
 /// called. Returns null if `py` is null or `index` is out of bounds.
+///
+/// # Safety
+///
+/// - `py` must be a valid pointer returned by [`judou_pinyin`], or null.
+/// - The returned pointer is only valid while `py` is alive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn judou_pinyin_get(
-    py: *const JudouPinyin,
-    index: usize,
-) -> *const c_char {
+pub unsafe extern "C" fn judou_pinyin_get(py: *const JudouPinyin, index: usize) -> *const c_char {
     if py.is_null() {
         return ptr::null();
     }
@@ -298,6 +337,10 @@ pub unsafe extern "C" fn judou_pinyin_get(
 /// Free a `JudouPinyin` handle.
 ///
 /// Passing a null pointer is a safe no-op.
+///
+/// # Safety
+///
+/// `py` must be a pointer returned by [`judou_pinyin`], or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_pinyin_free(py: *mut JudouPinyin) {
     if py.is_null() {
@@ -316,6 +359,11 @@ pub unsafe extern "C" fn judou_pinyin_free(py: *mut JudouPinyin) {
 /// `judou_to_traditional`.
 ///
 /// Passing a null pointer is a safe no-op.
+///
+/// # Safety
+///
+/// `ptr` must be a pointer returned by [`judou_to_simplified`] or
+/// [`judou_to_traditional`], or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn judou_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -369,7 +417,10 @@ mod tests {
             let word_ptr = unsafe { judou_segments_get(segs, i) };
             assert!(!word_ptr.is_null(), "segment {i} should not be null");
             let word = unsafe { CStr::from_ptr(word_ptr) };
-            assert!(!word.to_bytes().is_empty(), "segment {i} should not be empty");
+            assert!(
+                !word.to_bytes().is_empty(),
+                "segment {i} should not be empty"
+            );
         }
 
         // Out-of-bounds access returns null.
@@ -392,7 +443,10 @@ mod tests {
         assert!(!result.is_null());
 
         let result_str = unsafe { CStr::from_ptr(result) }.to_str().unwrap();
-        assert!(!result_str.is_empty(), "simplified result should not be empty");
+        assert!(
+            !result_str.is_empty(),
+            "simplified result should not be empty"
+        );
         // The simplified form should contain "记" (simplified of "記").
         assert!(
             result_str.contains('记'),

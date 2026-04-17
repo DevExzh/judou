@@ -54,10 +54,11 @@ pub unsafe fn cjk_classify(input: &[u8]) -> u64 {
         while fixup != 0 {
             let bit = fixup.trailing_zeros() as usize;
             fixup &= fixup - 1;
-            if bit < input.len() && input[bit] == 0xE4 {
-                if bit + 1 >= input.len() || input[bit + 1] < 0xB8 {
-                    result &= !(1u64 << bit);
-                }
+            if bit < input.len()
+                && input[bit] == 0xE4
+                && (bit + 1 >= input.len() || input[bit + 1] < 0xB8)
+            {
+                result &= !(1u64 << bit);
             }
         }
 
@@ -110,7 +111,7 @@ mod tests {
         for input in [
             b"" as &[u8],
             b"short",
-            &vec![b'A'; 64],
+            &[b'A'; 64],
             "Hello \u{6211}\u{4EEC} World".as_bytes(),
         ] {
             assert_eq!(scalar::ascii_skip(input), unsafe { ascii_skip(input) });

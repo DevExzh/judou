@@ -418,7 +418,7 @@ mod tests {
         assert!(val.is_some(), "seg_trie should contain '我们'");
         let freq_bytes = val.unwrap();
         let freq = u32::from_le_bytes([freq_bytes[0], freq_bytes[1], freq_bytes[2], freq_bytes[3]]);
-        assert_eq!(freq, 1234, "frequency of '我们' should be 1234");
+        assert_eq!(freq, 98740, "frequency of '我们' should be 98740");
     }
 
     #[test]
@@ -433,9 +433,9 @@ mod tests {
     #[test]
     fn global_pinyin_table_has_entry() {
         let dd = DictData::global();
-        // '中' (U+4E2D) should have a pinyin entry.
-        let idx = dd.pinyin_index(0x4E2D);
-        assert!(idx.is_some(), "pinyin_char_table should have entry for 中");
+        // '我' (U+6211) is monophonic and should have a direct pinyin entry.
+        let idx = dd.pinyin_index(0x6211);
+        assert!(idx.is_some(), "pinyin_char_table should have entry for 我");
         // The syllable index should point to a valid syllable.
         let si = idx.unwrap() as usize;
         assert!(

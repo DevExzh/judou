@@ -99,10 +99,7 @@ pub(crate) fn pre_scan(input: &str) -> InputScan {
                 break;
             }
         }
-        chunks.push(InputChunk::Other {
-            start,
-            end: pos,
-        });
+        chunks.push(InputChunk::Other { start, end: pos });
     }
 
     InputScan { chunks, codepoints }
@@ -171,8 +168,7 @@ impl<'a> PipelineBuilder<'a> {
         if input.is_empty() {
             // Return properly populated results for empty input so callers
             // that requested an operation still get `Some(empty)`.
-            let segments: Option<Vec<Range<usize>>> =
-                config.segment.map(|_| Vec::new());
+            let segments: Option<Vec<Range<usize>>> = config.segment.map(|_| Vec::new());
             let converted: Option<String> = if config.to_simplified || config.to_traditional {
                 Some(String::new())
             } else {
@@ -190,7 +186,8 @@ impl<'a> PipelineBuilder<'a> {
         }
 
         // Phase 0: Pre-scan input (shared across convert and pinyin phases).
-        let needs_prescan = config.to_simplified || config.to_traditional || config.pinyin.is_some();
+        let needs_prescan =
+            config.to_simplified || config.to_traditional || config.pinyin.is_some();
         let scan = if needs_prescan {
             Some(pre_scan(input))
         } else {
@@ -414,7 +411,10 @@ mod tests {
     fn pre_scan_pure_ascii() {
         let scan = pre_scan("Hello, World!");
         assert_eq!(scan.chunks.len(), 1);
-        assert!(matches!(scan.chunks[0], InputChunk::Ascii { start: 0, end: 13 }));
+        assert!(matches!(
+            scan.chunks[0],
+            InputChunk::Ascii { start: 0, end: 13 }
+        ));
         assert!(scan.codepoints.is_empty());
     }
 
@@ -424,12 +424,17 @@ mod tests {
         let scan = pre_scan(input);
         assert_eq!(scan.chunks.len(), 1);
         match &scan.chunks[0] {
-            InputChunk::Cjk { start, end, cp_offset, count } => {
+            InputChunk::Cjk {
+                start,
+                end,
+                cp_offset,
+                count,
+            } => {
                 assert_eq!(*start, 0);
                 assert_eq!(*end, 9);
                 assert_eq!(*cp_offset, 0);
                 assert_eq!(*count, 3);
-            }
+            },
             _ => panic!("expected Cjk chunk"),
         }
         assert_eq!(scan.codepoints.len(), 3);
@@ -469,8 +474,7 @@ mod tests {
         let input = "Hello, 記憶體容量! 中國人民共和國";
 
         // Standalone convert
-        let standalone_conv =
-            Converter::new(dict, ConvertDirection::ToSimplified).convert(input);
+        let standalone_conv = Converter::new(dict, ConvertDirection::ToSimplified).convert(input);
 
         // Standalone pinyin
         let pc = PinyinConverter::new(dict);
@@ -500,12 +504,9 @@ mod tests {
         let input = "我們喜歡北京烤鴨";
 
         let mut seg = Segmenter::new(dict);
-        let standalone_seg: Vec<Range<usize>> =
-            seg.segment(input, SegmentMode::Dag).to_vec();
-        let standalone_conv =
-            Converter::new(dict, ConvertDirection::ToSimplified).convert(input);
-        let standalone_py =
-            PinyinConverter::new(dict).convert(input, PinyinStyle::ToneNumber);
+        let standalone_seg: Vec<Range<usize>> = seg.segment(input, SegmentMode::Dag).to_vec();
+        let standalone_conv = Converter::new(dict, ConvertDirection::ToSimplified).convert(input);
+        let standalone_py = PinyinConverter::new(dict).convert(input, PinyinStyle::ToneNumber);
 
         let result = PipelineBuilder::new(dict, input)
             .segment(SegmentMode::Dag)
@@ -516,5 +517,27 @@ mod tests {
         assert_eq!(result.segments().unwrap(), &standalone_seg[..]);
         assert_eq!(result.converted().unwrap(), standalone_conv.as_str());
         assert_eq!(result.pinyin().unwrap(), &standalone_py[..]);
+    }
+
+    #[test]
+    fn fused_pinyin_applies_tone_sandhi() {
+        // Regression: convert_prescan must apply tone sandhi for 一/不,
+        // matching the standalone convert() path.
+        let dict = DictData::global();
+        let input = "不对";
+
+        let standalone = PinyinConverter::new(dict).convert(input, PinyinStyle::ToneMark);
+
+        let result = PipelineBuilder::new(dict, input)
+            .pinyin(PinyinStyle::ToneMark)
+            .run();
+
+        assert_eq!(
+            result.pinyin().unwrap(),
+            &standalone[..],
+            "fused pipeline must apply tone sandhi identically to standalone"
+        );
+        // 不 before 4th-tone 对 should become bú.
+        assert_eq!(result.pinyin().unwrap()[0], "bú");
     }
 }

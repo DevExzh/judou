@@ -7,12 +7,30 @@ use crate::trie::DATrie;
 
 /// Sentinel: character has no conversion (identity mapping).
 const IDENTITY: u32 = 0;
-/// Sentinel: character is phrase-dependent, needs trie slow path.
-const PHRASE_DEPENDENT: u32 = 0xFFFF_FFFF;
+/// Bit flag: character is phrase-dependent, needs trie slow path.
+/// Lower 21 bits encode the fallback codepoint (the character-level mapping
+/// to use when no phrase matches). 0 in the lower bits = identity fallback.
+const PHRASE_FLAG: u32 = 0x8000_0000;
+/// Legacy constant kept for test compatibility.
+#[cfg(test)]
+const PHRASE_DEPENDENT: u32 = PHRASE_FLAG;
 /// First codepoint in the CJK Unified Ideographs block.
 const CJK_BASE: u32 = 0x4E00;
 /// One past the last codepoint covered by the flat table.
 const CJK_LIMIT: u32 = CJK_BASE + 0x5200;
+
+/// Check whether a flat-table value is phrase-dependent.
+#[inline]
+fn is_phrase_dependent(mapped: u32) -> bool {
+    (mapped & PHRASE_FLAG) != 0
+}
+
+/// Extract the fallback codepoint from a phrase-dependent value.
+/// Returns 0 for identity (no character-level mapping).
+#[inline]
+fn phrase_fallback_cp(mapped: u32) -> u32 {
+    mapped & 0x001F_FFFF
+}
 
 /// Direction of Traditional/Simplified conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,18 +105,28 @@ impl<'a> Converter<'a> {
         output.reserve(input.len());
 
         let mut map_buf: Vec<u32> = Vec::new();
+        // When a phrase match consumes past a chunk boundary, track the byte
+        // position so subsequent chunks can skip the already-consumed region.
+        let mut skip_until: usize = 0;
 
         for chunk in chunks {
             match chunk {
                 crate::pipeline::InputChunk::Ascii { start, end } => {
-                    output.push_str(&input[*start..*end]);
-                }
+                    if *end <= skip_until {
+                        continue;
+                    }
+                    let effective_start = (*start).max(skip_until);
+                    output.push_str(&input[effective_start..*end]);
+                },
                 crate::pipeline::InputChunk::Cjk {
                     start,
                     end,
                     cp_offset,
                     count,
                 } => {
+                    if *end <= skip_until {
+                        continue;
+                    }
                     let cps = &codepoints[*cp_offset..*cp_offset + *count];
                     let run_bytes = *end - *start;
 
@@ -107,8 +135,15 @@ impl<'a> Converter<'a> {
                     map_buf.resize(*count, 0);
                     crate::simd::bulk_map(cps, &self.flat_table[..], &mut map_buf);
 
+                    // If a prior phrase consumed into this chunk, skip those chars.
+                    let start_i = if *start < skip_until {
+                        (skip_until - *start) / 3
+                    } else {
+                        0
+                    };
+
                     // Process the mapped batch (same logic as convert_into).
-                    let mut i = 0;
+                    let mut i = start_i;
                     while i < *count {
                         let mapped = map_buf[i];
                         let cp = cps[i];
@@ -117,20 +152,23 @@ impl<'a> Converter<'a> {
                             if let Some(ch) = char::from_u32(cp) {
                                 output.push(ch);
                             }
-                        } else if mapped == PHRASE_DEPENDENT {
+                        } else if is_phrase_dependent(mapped) {
                             let char_pos = *start + i * 3;
-                            // SAFETY: cp was decoded from valid UTF-8 in pre_scan,
-                            // so it is a valid Unicode scalar value.
-                            let ch = unsafe { char::from_u32_unchecked(cp) };
-                            let consumed = self.resolve_phrase(input, char_pos, ch, output);
+                            // Compute fallback: the character-level mapping to use
+                            // when no phrase matches at this position.
+                            let fb_cp = phrase_fallback_cp(mapped);
+                            let fallback = if fb_cp != 0 {
+                                unsafe { char::from_u32_unchecked(fb_cp) }
+                            } else {
+                                // SAFETY: cp was decoded from valid UTF-8 in pre_scan.
+                                unsafe { char::from_u32_unchecked(cp) }
+                            };
+                            let consumed = self.resolve_phrase(input, char_pos, fallback, output);
                             let new_pos = char_pos + consumed;
                             let batch_end = *start + run_bytes;
                             if new_pos >= batch_end {
-                                // Phrase consumed past the end of this CJK run.
-                                // The remaining chars in this chunk are already
-                                // consumed by the phrase. Break out of this chunk.
-                                i = *count;
-                                continue;
+                                skip_until = new_pos;
+                                break;
                             }
                             debug_assert_eq!(consumed % 3, 0);
                             i += consumed / 3;
@@ -142,15 +180,19 @@ impl<'a> Converter<'a> {
                                     if let Some(ch) = char::from_u32(cp) {
                                         output.push(ch);
                                     }
-                                }
+                                },
                             }
                         }
                         i += 1;
                     }
-                }
+                },
                 crate::pipeline::InputChunk::Other { start, end } => {
-                    output.push_str(&input[*start..*end]);
-                }
+                    if *end <= skip_until {
+                        continue;
+                    }
+                    let effective_start = (*start).max(skip_until);
+                    output.push_str(&input[effective_start..*end]);
+                },
             }
         }
     }
@@ -201,6 +243,7 @@ impl<'a> Converter<'a> {
 
                 // Process the mapped batch.
                 let mut i = 0;
+                let mut phrase_overran = false;
                 while i < run_count {
                     let mapped = map_buf[i];
                     let cp = cp_buf[i];
@@ -210,12 +253,17 @@ impl<'a> Converter<'a> {
                         if let Some(ch) = char::from_u32(cp) {
                             output.push(ch);
                         }
-                    } else if mapped == PHRASE_DEPENDENT {
+                    } else if is_phrase_dependent(mapped) {
                         // Fall to trie slow path for this character.
                         let char_pos = pos + i * 3;
-                        // Safety: cp came from valid UTF-8.
-                        let ch = unsafe { char::from_u32_unchecked(cp) };
-                        let consumed = self.resolve_phrase(input, char_pos, ch, output);
+                        let fb_cp = phrase_fallback_cp(mapped);
+                        let fallback = if fb_cp != 0 {
+                            unsafe { char::from_u32_unchecked(fb_cp) }
+                        } else {
+                            // Safety: cp came from valid UTF-8.
+                            unsafe { char::from_u32_unchecked(cp) }
+                        };
+                        let consumed = self.resolve_phrase(input, char_pos, fallback, output);
                         // Advance past the consumed bytes.
                         // resolve_phrase may consume more than one character.
                         let new_pos = char_pos + consumed;
@@ -223,9 +271,8 @@ impl<'a> Converter<'a> {
                         if new_pos >= batch_end {
                             // Phrase consumed past the end of this CJK run.
                             pos = new_pos;
-                            // Skip the rest of the batch; outer loop continues.
-                            i = run_count; // break
-                            continue;
+                            phrase_overran = true;
+                            break;
                         }
                         // Phrase consumed within the run; skip the consumed chars.
                         debug_assert_eq!(consumed % 3, 0);
@@ -238,15 +285,15 @@ impl<'a> Converter<'a> {
                                 if let Some(ch) = char::from_u32(cp) {
                                     output.push(ch);
                                 }
-                            }
+                            },
                         }
                     }
                     i += 1;
                 }
 
-                // If we didn't jump out due to a phrase match past the run end,
-                // advance pos by the full run.
-                if i == run_count {
+                // Advance pos by the full run, unless a phrase match already
+                // updated pos past the batch end.
+                if !phrase_overran {
                     pos += run_bytes;
                 }
                 continue;
@@ -268,8 +315,14 @@ impl<'a> Converter<'a> {
 
                 if mapped == IDENTITY {
                     output.push(ch);
-                } else if mapped == PHRASE_DEPENDENT {
-                    let consumed = self.resolve_phrase(input, pos, ch, output);
+                } else if is_phrase_dependent(mapped) {
+                    let fb_cp = phrase_fallback_cp(mapped);
+                    let fallback = if fb_cp != 0 {
+                        unsafe { char::from_u32_unchecked(fb_cp) }
+                    } else {
+                        ch
+                    };
+                    let consumed = self.resolve_phrase(input, pos, fallback, output);
                     pos += consumed;
                     continue;
                 } else {
@@ -416,7 +469,7 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
                     if let Some(ch) = char::from_u32(cp) {
                         output.push(ch);
                     }
-                } else if mapped == PHRASE_DEPENDENT {
+                } else if is_phrase_dependent(mapped) {
                     if let Some(ch) = char::from_u32(cp) {
                         output.push(ch);
                     }
@@ -428,7 +481,7 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
                             if let Some(ch) = char::from_u32(cp) {
                                 output.push(ch);
                             }
-                        }
+                        },
                     }
                 }
             }
@@ -451,7 +504,7 @@ fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) ->
 
             if mapped == IDENTITY {
                 output.push(ch);
-            } else if mapped == PHRASE_DEPENDENT {
+            } else if is_phrase_dependent(mapped) {
                 output.push(ch);
                 all_resolved = false;
             } else {

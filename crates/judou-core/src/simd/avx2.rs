@@ -57,10 +57,11 @@ pub unsafe fn cjk_classify(input: &[u8]) -> u64 {
         while fixup != 0 {
             let bit = fixup.trailing_zeros() as usize;
             fixup &= fixup - 1;
-            if bit < input.len() && input[bit] == 0xE4 {
-                if bit + 1 >= input.len() || input[bit + 1] < 0xB8 {
-                    result &= !(1u64 << bit);
-                }
+            if bit < input.len()
+                && input[bit] == 0xE4
+                && (bit + 1 >= input.len() || input[bit + 1] < 0xB8)
+            {
+                result &= !(1u64 << bit);
             }
         }
 
@@ -203,7 +204,7 @@ mod tests {
             b"AAAAAAAABBBBBBBBCCCCCCCCDDDDDDDD",
             &[0xFF],
             "Hello \u{6211}\u{4EEC} world".as_bytes(),
-            &vec![b'x'; 100],
+            &[b'x'; 100],
         ];
         for &input in cases {
             let scalar_result = scalar::ascii_skip(input);
@@ -226,7 +227,7 @@ mod tests {
             "\u{4E2D}\u{56FD}\u{4EBA}\u{6C11}".as_bytes(),
             "Hi\u{6211}\u{4EEC}ok\u{4E16}\u{754C}xyz".as_bytes(),
             "\u{4DFF}\u{4E00}\u{9FFF}\u{A000}".as_bytes(),
-            &vec![b'A'; 64],
+            &[b'A'; 64],
         ];
         for &input in cases {
             let scalar_result = scalar::cjk_classify(input);

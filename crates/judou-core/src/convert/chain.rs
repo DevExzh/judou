@@ -8,7 +8,7 @@
 
 use crate::trie::DATrie;
 
-use super::{CJK_BASE, CJK_LIMIT, IDENTITY, PHRASE_DEPENDENT};
+use super::{CJK_BASE, CJK_LIMIT, IDENTITY, is_phrase_dependent, phrase_fallback_cp};
 
 /// A single conversion step: flat table + phrase trie + string table.
 pub struct ConvertStep<'a> {
@@ -63,8 +63,14 @@ impl<'a> ConvertStep<'a> {
 
                 if mapped == IDENTITY {
                     output.push(ch);
-                } else if mapped == PHRASE_DEPENDENT {
-                    let consumed = self.resolve_phrase(input, pos, ch, output);
+                } else if is_phrase_dependent(mapped) {
+                    let fb_cp = phrase_fallback_cp(mapped);
+                    let fallback = if fb_cp != 0 {
+                        unsafe { char::from_u32_unchecked(fb_cp) }
+                    } else {
+                        ch
+                    };
+                    let consumed = self.resolve_phrase(input, pos, fallback, output);
                     pos += consumed;
                     continue;
                 } else {
@@ -206,7 +212,7 @@ mod tests {
     use crate::trie::DATrie;
 
     const TABLE_LEN: usize = 0x5200;
-    const PHRASE_DEP: u32 = 0xFFFF_FFFF;
+    const PHRASE_DEP: u32 = crate::convert::PHRASE_FLAG;
 
     fn make_test_table(mappings: &[(char, u32)]) -> [u32; TABLE_LEN] {
         let mut table = [IDENTITY; TABLE_LEN];

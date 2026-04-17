@@ -30,6 +30,120 @@ struct TrieData {
     num_values: u32,
 }
 
+/// Build-time state with a circular doubly-linked free list for
+/// efficient base-offset allocation.
+///
+/// Free slots are threaded through `fl_next` / `fl_prev`. Index 0
+/// is a sentinel (never a real free slot). `fl_next[0]` is the head
+/// (first free slot), `fl_prev[0]` is the tail (last free slot).
+struct TrieBuilder {
+    base: Vec<i32>,
+    check: Vec<u32>,
+    values: Vec<u8>,
+    num_values: u32,
+    fl_next: Vec<usize>,
+    fl_prev: Vec<usize>,
+}
+
+impl TrieBuilder {
+    fn new() -> Self {
+        Self {
+            base: vec![0i32; 1],
+            check: vec![0u32; 1], // root check = 0 (occupied)
+            values: Vec::new(),
+            num_values: 0,
+            fl_next: vec![0; 1],
+            fl_prev: vec![0; 1],
+        }
+    }
+
+    fn grow(&mut self, min_len: usize) {
+        let old_len = self.base.len();
+        if old_len >= min_len {
+            return;
+        }
+        let new_len = min_len.max(old_len * 2).max(512);
+        self.base.resize(new_len, 0);
+        self.check.resize(new_len, FREE);
+        self.fl_next.resize(new_len, 0);
+        self.fl_prev.resize(new_len, 0);
+
+        let tail = self.fl_prev[0];
+        let mut prev = tail;
+        for i in old_len..new_len {
+            self.fl_prev[i] = prev;
+            self.fl_next[prev] = i;
+            prev = i;
+        }
+        self.fl_next[new_len - 1] = 0;
+        self.fl_prev[0] = new_len - 1;
+    }
+
+    fn claim(&mut self, i: usize) {
+        debug_assert!(self.check[i] == FREE, "slot {} already occupied", i);
+        let nx = self.fl_next[i];
+        let pv = self.fl_prev[i];
+        self.fl_next[pv] = nx;
+        self.fl_prev[nx] = pv;
+    }
+
+    fn find_base(&mut self, children: &[u8]) -> i32 {
+        debug_assert!(!children.is_empty());
+        let c0 = children[0] as usize;
+        let max_child = *children.iter().max().unwrap() as usize;
+
+        let mut pos = self.fl_next[0];
+        while pos != 0 {
+            if pos >= c0 {
+                let b = pos - c0;
+                if b == 0 {
+                    pos = self.fl_next[pos];
+                    continue;
+                }
+                let needed = b + max_child + 1;
+                if needed > self.base.len() {
+                    self.grow(needed);
+                }
+                let ok = children.iter().all(|&c| {
+                    let slot = b + c as usize;
+                    self.check[slot] == FREE
+                });
+                if ok {
+                    return b as i32;
+                }
+            }
+            pos = self.fl_next[pos];
+        }
+
+        let b = self.base.len().max(1);
+        self.grow(b + max_child + 1);
+        b as i32
+    }
+
+    fn alloc_value(&mut self, value: &[u8]) -> u32 {
+        let idx = self.num_values;
+        self.num_values += 1;
+        let mut buf = [0u8; 4];
+        let copy_len = value.len().min(4);
+        buf[..copy_len].copy_from_slice(&value[..copy_len]);
+        self.values.extend_from_slice(&buf);
+        idx
+    }
+
+    fn into_trie_data(self) -> TrieData {
+        let mut td = TrieData {
+            base: self.base,
+            check: self.check,
+            values: self.values,
+            num_values: self.num_values,
+        };
+        let last = td.check.iter().rposition(|&c| c != FREE).unwrap_or(0);
+        td.base.truncate(last + 1);
+        td.check.truncate(last + 1);
+        td
+    }
+}
+
 fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
     if entries.is_empty() {
         return TrieData {
@@ -40,22 +154,9 @@ fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
         };
     }
 
-    let mut trie = TrieData {
-        base: vec![0i32; 1],
-        check: vec![FREE; 1],
-        values: Vec::new(),
-        num_values: 0,
-    };
-
-    trie.check[0] = 0;
-    insert_range(&mut trie, entries, 0, 0);
-
-    let last_used = find_last_used(&trie);
-    let trim_len = last_used + 1;
-    trie.base.truncate(trim_len);
-    trie.check.truncate(trim_len);
-
-    trie
+    let mut builder = TrieBuilder::new();
+    insert_range(&mut builder, entries, 0, 0);
+    builder.into_trie_data()
 }
 
 fn serialize_trie(trie: &TrieData) -> Vec<u8> {
@@ -81,40 +182,12 @@ fn serialize_trie(trie: &TrieData) -> Vec<u8> {
     buf
 }
 
-fn alloc_value(trie: &mut TrieData, value: &[u8]) -> u32 {
-    let idx = trie.num_values;
-    trie.num_values += 1;
-    let mut buf = [0u8; 4];
-    let copy_len = value.len().min(4);
-    buf[..copy_len].copy_from_slice(&value[..copy_len]);
-    trie.values.extend_from_slice(&buf);
-    idx
-}
-
-fn ensure_size(trie: &mut TrieData, min_len: usize) {
-    if trie.base.len() < min_len {
-        trie.base.resize(min_len, 0);
-        trie.check.resize(min_len, FREE);
-    }
-}
-
-fn find_base(trie: &TrieData, children: &[u8]) -> i32 {
-    debug_assert!(!children.is_empty());
-    let mut b: usize = 1;
-    'outer: loop {
-        let within_bounds = trie.check.len();
-        for &c in children {
-            let slot = b + c as usize;
-            if slot < within_bounds && trie.check[slot] != FREE {
-                b += 1;
-                continue 'outer;
-            }
-        }
-        return b as i32;
-    }
-}
-
-fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usize, depth: usize) {
+fn insert_range(
+    builder: &mut TrieBuilder,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    state: usize,
+    depth: usize,
+) {
     let terminal_value: Option<&[u8]> = entries
         .iter()
         .find(|(k, _)| k.len() == depth)
@@ -140,8 +213,8 @@ fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usiz
     if let Some(tv) = terminal_value
         && !has_children
     {
-        let vi = alloc_value(trie, tv);
-        trie.base[state] = -(vi as i32 + 1);
+        let vi = builder.alloc_value(tv);
+        builder.base[state] = -(vi as i32 + 1);
         return;
     }
 
@@ -158,39 +231,32 @@ fn insert_range(trie: &mut TrieData, entries: &[(Vec<u8>, Vec<u8>)], state: usiz
         children_bytes.push(byte);
     }
 
-    let b = find_base(trie, &children_bytes);
-    trie.base[state] = b;
+    let b = builder.find_base(&children_bytes);
+    builder.base[state] = b;
 
     let max_slot = b as usize + *children_bytes.iter().max().unwrap() as usize + 1;
-    ensure_size(trie, max_slot);
+    builder.grow(max_slot);
 
     if is_internal_terminal {
         let null_slot = b as usize;
-        let vi = alloc_value(trie, terminal_value.unwrap());
-        trie.check[null_slot] = state as u32;
-        trie.base[null_slot] = -(vi as i32 + 1);
+        builder.claim(null_slot);
+        let vi = builder.alloc_value(terminal_value.unwrap());
+        builder.check[null_slot] = state as u32;
+        builder.base[null_slot] = -(vi as i32 + 1);
     }
 
     for &(byte, _) in &child_groups {
         let child_state = b as usize + byte as usize;
-        trie.check[child_state] = state as u32;
+        builder.claim(child_state);
+        builder.check[child_state] = state as u32;
     }
 
     for (byte, indices) in &child_groups {
         let child_state = b as usize + *byte as usize;
         let sub_entries: Vec<(Vec<u8>, Vec<u8>)> =
             indices.iter().map(|&i| entries[i].clone()).collect();
-        insert_range(trie, &sub_entries, child_state, depth + 1);
+        insert_range(builder, &sub_entries, child_state, depth + 1);
     }
-}
-
-fn find_last_used(trie: &TrieData) -> usize {
-    for i in (0..trie.check.len()).rev() {
-        if trie.check[i] != FREE {
-            return i;
-        }
-    }
-    0
 }
 
 // ============================================================================
@@ -199,6 +265,8 @@ fn find_last_used(trie: &TrieData) -> usize {
 
 const CJK_BASE: u32 = 0x4E00;
 const CJK_TABLE_LEN: usize = 0x5200;
+/// Bit flag matching convert/mod.rs: phrase-dependent character.
+const PHRASE_FLAG: u32 = 0x8000_0000;
 
 // ============================================================================
 // Data builders
@@ -285,15 +353,11 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
         }
     }
 
-    // Serialize flat table as LE bytes.
-    let mut char_table_bytes = Vec::with_capacity(CJK_TABLE_LEN * 4);
-    for &cp in &char_table {
-        char_table_bytes.extend_from_slice(&cp.to_le_bytes());
-    }
-
     // -- Phrase trie + string table -------------------------------------------
     let mut string_table: Vec<u8> = Vec::new();
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // Track first characters of phrase entries for PHRASE_FLAG marking.
+    let mut phrase_first_chars: Vec<u32> = Vec::new();
 
     let phrases_content = fs::read_to_string(&phrases_path)
         .unwrap_or_else(|e| panic!("cannot read {}: {}", phrases_path.display(), e));
@@ -309,6 +373,14 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
             continue;
         }
 
+        // Record the first character of each phrase for PHRASE_FLAG marking.
+        if let Some(first_char) = from_str.chars().next() {
+            let fc = first_char as u32;
+            if fc >= CJK_BASE && ((fc - CJK_BASE) as usize) < CJK_TABLE_LEN {
+                phrase_first_chars.push(fc);
+            }
+        }
+
         // String table entry: [len: u16][utf8_bytes]
         let offset = string_table.len() as u32;
         let to_bytes = to_str.as_bytes();
@@ -317,6 +389,26 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
 
         // Trie value: offset into the string table (u32 LE).
         entries.push((from_str.as_bytes().to_vec(), offset.to_le_bytes().to_vec()));
+    }
+
+    // Mark first characters of phrases as PHRASE_FLAG in the flat table.
+    // The lower 21 bits encode the original character-level mapping as fallback.
+    for &fc in &phrase_first_chars {
+        let idx = (fc - CJK_BASE) as usize;
+        let current = char_table[idx];
+        // Skip if already marked (avoid redundant work).
+        if (current & PHRASE_FLAG) != 0 {
+            continue;
+        }
+        // Encode: PHRASE_FLAG | fallback_codepoint (0 = identity fallback).
+        let fallback = current & 0x001F_FFFF;
+        char_table[idx] = PHRASE_FLAG | fallback;
+    }
+
+    // Serialize flat table as LE bytes (AFTER PHRASE_FLAG marking).
+    let mut char_table_bytes = Vec::with_capacity(CJK_TABLE_LEN * 4);
+    for &cp in &char_table {
+        char_table_bytes.extend_from_slice(&cp.to_le_bytes());
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -368,8 +460,12 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
             continue;
         }
 
-        // Default reading (first one) -> flat table.
-        if let Some(&default_idx) = syllable_map.get(readings[0])
+        // Default reading (first one) -> flat table, but only for
+        // monophonic characters. Polyphonic characters (2+ readings)
+        // stay at 0xFFFF so the phrase trie slow path is used for
+        // context-dependent disambiguation.
+        if readings.len() == 1
+            && let Some(&default_idx) = syllable_map.get(readings[0])
             && cp >= CJK_BASE
             && ((cp - CJK_BASE) as usize) < CJK_TABLE_LEN
         {

@@ -109,6 +109,12 @@ pub struct Dag {
     pub byte_to_char: Vec<u32>,
 }
 
+impl Default for Dag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Dag {
     /// Create an empty DAG.
     pub fn new() -> Self {

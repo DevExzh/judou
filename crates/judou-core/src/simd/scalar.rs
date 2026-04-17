@@ -3,6 +3,7 @@
 /// Returns the byte offset of the first non-ASCII byte in `input`,
 /// or `input.len()` if every byte satisfies `b < 0x80`.
 #[inline]
+#[allow(clippy::needless_range_loop)]
 pub fn ascii_skip(input: &[u8]) -> usize {
     let mut i = 0;
     let chunks = input.len() / 8;
@@ -80,7 +81,7 @@ pub fn cjk_classify(input: &[u8]) -> u64 {
                 let bit_pos = bits.trailing_zeros() as usize;
                 let byte_idx = i + bit_pos / 8;
                 let b = input[byte_idx];
-                if b >= CJK_LEAD_MIN && b <= CJK_LEAD_MAX {
+                if (CJK_LEAD_MIN..=CJK_LEAD_MAX).contains(&b) {
                     if b == CJK_LEAD_MIN {
                         if byte_idx + 1 < input.len() && input[byte_idx + 1] >= 0xB8 {
                             mask |= 1u64 << byte_idx;
@@ -99,7 +100,7 @@ pub fn cjk_classify(input: &[u8]) -> u64 {
     // Process remaining tail bytes individually (0-7 bytes)
     while i < len {
         let b = input[i];
-        if b >= CJK_LEAD_MIN && b <= CJK_LEAD_MAX {
+        if (CJK_LEAD_MIN..=CJK_LEAD_MAX).contains(&b) {
             if b == CJK_LEAD_MIN {
                 if i + 1 < input.len() && input[i + 1] >= 0xB8 {
                     mask |= 1u64 << i;
@@ -134,7 +135,7 @@ pub fn bulk_map(codepoints: &[u32], table: &[u32], output: &mut [u32]) {
         output.len()
     );
     for (i, &cp) in codepoints.iter().enumerate() {
-        if cp >= CJK_BASE && cp <= CJK_LAST {
+        if (CJK_BASE..=CJK_LAST).contains(&cp) {
             output[i] = table[(cp - CJK_BASE) as usize];
         } else {
             output[i] = 0;
@@ -156,7 +157,7 @@ pub fn pinyin_gather(codepoints: &[u32], table: &[u16], output: &mut [u16]) {
         output.len()
     );
     for (i, &cp) in codepoints.iter().enumerate() {
-        if cp >= CJK_BASE && cp <= CJK_LAST {
+        if (CJK_BASE..=CJK_LAST).contains(&cp) {
             output[i] = table[(cp - CJK_BASE) as usize];
         } else {
             output[i] = 0;

@@ -117,10 +117,16 @@ fn pipeline_json() {
     let trimmed = text.trim();
     let v: serde_json::Value = serde_json::from_str(trimmed).expect("valid JSON");
 
-    assert!(v.get("segments").is_some(), "JSON should contain 'segments'");
+    assert!(
+        v.get("segments").is_some(),
+        "JSON should contain 'segments'"
+    );
     assert!(v.get("pinyin").is_some(), "JSON should contain 'pinyin'");
     // converted should be absent since we didn't pass --t2s or --s2t
-    assert!(v.get("converted").is_none(), "JSON should not contain 'converted'");
+    assert!(
+        v.get("converted").is_none(),
+        "JSON should not contain 'converted'"
+    );
 }
 
 #[test]

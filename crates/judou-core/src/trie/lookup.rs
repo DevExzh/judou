@@ -153,11 +153,11 @@ impl<'a> DATrie<'a> {
         // 4-byte aligned. check_offset = 16 + 4*N is also aligned.
         // We still verify at runtime to be safe.
         let base_ptr = data[base_offset..].as_ptr();
-        if (base_ptr as usize) % 4 != 0 {
+        if !(base_ptr as usize).is_multiple_of(4) {
             return Err(TrieError::UnalignedData);
         }
         let check_ptr = data[check_offset..].as_ptr();
-        if (check_ptr as usize) % 4 != 0 {
+        if !(check_ptr as usize).is_multiple_of(4) {
             return Err(TrieError::UnalignedData);
         }
 

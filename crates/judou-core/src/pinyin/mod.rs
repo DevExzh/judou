@@ -13,8 +13,6 @@
 //!    value `0xFFFF`) are disambiguated by context using a longest-prefix
 //!    match on the pinyin phrase trie.
 
-pub mod disambig;
-
 use crate::dict::DictData;
 use crate::trie::DATrie;
 
@@ -48,6 +46,8 @@ pub enum PinyinStyle {
     Initial,
     /// Only the first letter (e.g., "z").
     FirstLetter,
+    /// Only the final (yunmu), i.e. syllable minus the initial (e.g., "ōng").
+    Final,
 }
 
 // ---------------------------------------------------------------------------
@@ -100,17 +100,21 @@ impl<'a> PinyinConverter<'a> {
         let len = bytes.len();
         let mut pos: usize = 0;
 
-        // Rough estimate: one result entry per character.
-        let mut result: Vec<String> = Vec::with_capacity(input.len() / 2);
+        // Collect tone-mark results first, then apply sandhi, then format.
+        let mut tone_mark_result: Vec<String> = Vec::with_capacity(input.len() / 2);
+        // Track the input character for each result entry (for sandhi context).
+        let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
+        // Track which entries have pinyin readings (vs passthrough).
+        let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
 
         while pos < len {
             // --- ASCII fast lane ---
             let skip = crate::simd::ascii_skip(&bytes[pos..]);
             if skip > 0 {
-                // Each ASCII byte is its own character; push individually.
-                // Slice from the input &str to avoid char→String overhead.
                 for i in 0..skip {
-                    result.push(input[pos + i..pos + i + 1].to_owned());
+                    tone_mark_result.push(input[pos + i..pos + i + 1].to_owned());
+                    input_chars.push(bytes[pos + i] as char);
+                    has_pinyin.push(false);
                 }
                 pos += skip;
                 continue;
@@ -124,42 +128,99 @@ impl<'a> PinyinConverter<'a> {
             let ch_len = ch.len_utf8();
             let cp = ch as u32;
 
-            // --- CJK flat-table lookup ---
+            // --- CJK lookup ---
             if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                // First try multi-char phrase match at this position.
+                // This handles phrases like 多重 where the first char
+                // is monophonic but the phrase has context-dependent readings.
+                let tail = &bytes[pos..];
+                if let Some((matched_len, value_bytes)) =
+                    self.phrase_trie.longest_prefix_match(tail)
+                    && matched_len > ch_len
+                {
+                    let char_count = input[pos..pos + matched_len].chars().count();
+                    let indices = self
+                        .phrase_trie
+                        .get_phrase_pinyin_indices(value_bytes, char_count);
+                    if !indices.is_empty() {
+                        let consumed_chars: Vec<char> =
+                            input[pos..pos + matched_len].chars().collect();
+                        for (i, &idx) in indices.iter().enumerate() {
+                            tone_mark_result.push(self.syllable_str(idx).to_owned());
+                            input_chars.push(if i < consumed_chars.len() {
+                                consumed_chars[i]
+                            } else {
+                                ch
+                            });
+                            has_pinyin.push(true);
+                        }
+                        pos += matched_len;
+                        continue;
+                    }
+                }
+
+                // No multi-char phrase match — use flat table / char trie.
                 let idx = (cp - CJK_BASE) as usize;
                 let syllable_idx = self.flat_table[idx];
 
                 if syllable_idx == POLYPHONIC {
-                    // Slow path: phrase-level disambiguation. May resolve
-                    // multiple characters at once when a phrase matches.
                     let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
-                    for syl in &syllables {
-                        if style == PinyinStyle::ToneMark {
-                            result.push(syl.clone());
+                    // Track input chars for the consumed phrase.
+                    let consumed_chars: Vec<char> = input[pos..pos + consumed].chars().collect();
+                    for (i, syl) in syllables.iter().enumerate() {
+                        tone_mark_result.push(syl.clone());
+                        input_chars.push(if i < consumed_chars.len() {
+                            consumed_chars[i]
                         } else {
-                            result.push(format_syllable(syl, style));
-                        }
+                            ch
+                        });
+                        has_pinyin.push(true);
                     }
                     pos += consumed;
                     continue;
                 } else {
-                    // Fast path: direct syllable lookup.
                     let syllable = self.syllable_str(syllable_idx);
-                    if style == PinyinStyle::ToneMark {
-                        result.push(syllable.to_owned());
-                    } else {
-                        result.push(format_syllable(syllable, style));
-                    }
+                    tone_mark_result.push(syllable.to_owned());
+                    input_chars.push(ch);
+                    has_pinyin.push(true);
                 }
             } else {
-                // Non-CJK: pass through unchanged.
-                result.push(ch.to_string());
+                // Not in the flat table range — try char trie for CJK
+                // Extension A/B and special characters like 〇 (U+3007).
+                if let Some(reading_idx) = self.char_trie.default_reading(ch) {
+                    tone_mark_result.push(self.syllable_str(reading_idx).to_owned());
+                    input_chars.push(ch);
+                    has_pinyin.push(true);
+                } else {
+                    tone_mark_result.push(ch.to_string());
+                    input_chars.push(ch);
+                    has_pinyin.push(false);
+                }
             }
 
             pos += ch_len;
         }
 
-        result
+        // Apply tone sandhi rules (不/一).
+        apply_tone_sandhi(&mut tone_mark_result, &input_chars);
+
+        // Format to the requested style. Only format entries with pinyin
+        // readings; passthrough entries are kept as-is.
+        if style == PinyinStyle::ToneMark {
+            tone_mark_result
+        } else {
+            tone_mark_result
+                .iter()
+                .zip(has_pinyin.iter())
+                .map(|(s, &is_pinyin)| {
+                    if is_pinyin {
+                        format_syllable(s, style)
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect()
+        }
     }
 
     /// Convert input text to pinyin, returning all possible readings for
@@ -216,7 +277,18 @@ impl<'a> PinyinConverter<'a> {
                     result.push(vec![syllable.to_owned()]);
                 }
             } else {
-                result.push(vec![ch.to_string()]);
+                // Not in flat table range — try char trie for CJK
+                // Extension A/B and special characters like 〇 (U+3007).
+                if let Some(readings) = self
+                    .char_trie
+                    .all_readings_for_char(ch, &self.syllable_refs)
+                {
+                    result.push(readings);
+                } else if let Some(reading_idx) = self.char_trie.default_reading(ch) {
+                    result.push(vec![self.syllable_str(reading_idx).to_owned()]);
+                } else {
+                    result.push(vec![ch.to_string()]);
+                }
             }
 
             pos += ch_len;
@@ -239,16 +311,20 @@ impl<'a> PinyinConverter<'a> {
         style: PinyinStyle,
         _word_boundaries: Option<&[core::ops::Range<usize>]>,
     ) -> Vec<String> {
-        let mut result: Vec<String> = Vec::with_capacity(input.len() / 2);
+        let mut tone_mark_result: Vec<String> = Vec::with_capacity(input.len() / 2);
+        let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
+        let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
         let mut syl_buf: Vec<u16> = Vec::new();
 
         for chunk in chunks {
             match chunk {
                 crate::pipeline::InputChunk::Ascii { start, end } => {
                     for i in *start..*end {
-                        result.push(input[i..i + 1].to_owned());
+                        tone_mark_result.push(input[i..i + 1].to_owned());
+                        input_chars.push(input.as_bytes()[i] as char);
+                        has_pinyin.push(false);
                     }
-                }
+                },
                 crate::pipeline::InputChunk::Cjk {
                     start,
                     cp_offset,
@@ -264,21 +340,45 @@ impl<'a> PinyinConverter<'a> {
 
                     let mut i = 0;
                     while i < *count {
+                        let cp = cps[i];
                         let syllable_idx = syl_buf[i];
+
+                        // Characters outside the flat table range (e.g., CJK
+                        // Extension A U+4000-U+4DFF) get syllable_idx=0 from
+                        // pinyin_gather. Detect and handle via char_trie.
+                        if !(CJK_BASE..CJK_LIMIT).contains(&cp) {
+                            let ch = unsafe { char::from_u32_unchecked(cp) };
+                            if let Some(reading_idx) = self.char_trie.default_reading(ch) {
+                                tone_mark_result.push(self.syllable_str(reading_idx).to_owned());
+                                input_chars.push(ch);
+                                has_pinyin.push(true);
+                            } else {
+                                tone_mark_result.push(ch.to_string());
+                                input_chars.push(ch);
+                                has_pinyin.push(false);
+                            }
+                            i += 1;
+                            continue;
+                        }
+
                         if syllable_idx == POLYPHONIC {
                             // Slow path: phrase-level disambiguation.
                             let char_pos = *start + i * 3;
                             // SAFETY: cps[i] was decoded from valid UTF-8 in pre_scan,
                             // so it is a valid Unicode scalar value.
-                            let ch = unsafe { char::from_u32_unchecked(cps[i]) };
+                            let ch = unsafe { char::from_u32_unchecked(cp) };
                             let (syllables, consumed) =
                                 self.disambiguate_phrase(input, char_pos, ch);
-                            for syl in &syllables {
-                                if style == PinyinStyle::ToneMark {
-                                    result.push(syl.clone());
+                            let consumed_chars: Vec<char> =
+                                input[char_pos..char_pos + consumed].chars().collect();
+                            for (j, syl) in syllables.iter().enumerate() {
+                                tone_mark_result.push(syl.clone());
+                                input_chars.push(if j < consumed_chars.len() {
+                                    consumed_chars[j]
                                 } else {
-                                    result.push(format_syllable(syl, style));
-                                }
+                                    ch
+                                });
+                                has_pinyin.push(true);
                             }
                             debug_assert_eq!(consumed % 3, 0);
                             let advance = consumed / 3;
@@ -291,24 +391,43 @@ impl<'a> PinyinConverter<'a> {
                         } else {
                             // Fast path: direct syllable lookup.
                             let syllable = self.syllable_str(syllable_idx);
-                            if style == PinyinStyle::ToneMark {
-                                result.push(syllable.to_owned());
-                            } else {
-                                result.push(format_syllable(syllable, style));
-                            }
+                            let ch = unsafe { char::from_u32_unchecked(cp) };
+                            tone_mark_result.push(syllable.to_owned());
+                            input_chars.push(ch);
+                            has_pinyin.push(true);
                         }
                         i += 1;
                     }
-                }
+                },
                 crate::pipeline::InputChunk::Other { start, end } => {
                     for ch in input[*start..*end].chars() {
-                        result.push(ch.to_string());
+                        tone_mark_result.push(ch.to_string());
+                        input_chars.push(ch);
+                        has_pinyin.push(false);
                     }
-                }
+                },
             }
         }
 
-        result
+        // Apply tone sandhi rules (不/一).
+        apply_tone_sandhi(&mut tone_mark_result, &input_chars);
+
+        // Format to the requested style.
+        if style == PinyinStyle::ToneMark {
+            tone_mark_result
+        } else {
+            tone_mark_result
+                .iter()
+                .zip(has_pinyin.iter())
+                .map(|(s, &is_pinyin)| {
+                    if is_pinyin {
+                        format_syllable(s, style)
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect()
+        }
     }
 
     // -- Internal helpers -----------------------------------------------------
@@ -380,11 +499,89 @@ impl<'a> PinyinConverter<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// Tone sandhi
+// ---------------------------------------------------------------------------
+
+/// Get the tone number of a tone-marked syllable (1-4, or 5 for neutral).
+fn syllable_tone(syllable: &str) -> u8 {
+    for c in syllable.chars() {
+        if let Some(t) = tone_number(c) {
+            return t;
+        }
+    }
+    5 // neutral
+}
+
+/// Chinese counting digit characters (excluding 一 itself).
+/// When 一 is followed by one of these, it is in an enumeration context
+/// and tone sandhi should not apply.
+fn is_counting_digit(ch: char) -> bool {
+    matches!(
+        ch,
+        '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '零'
+    )
+}
+
+/// Apply tone sandhi rules for 不 and 一 in-place.
+///
+/// Rules:
+/// - 不 before a 4th-tone syllable: bù → bú
+/// - 不 in A不A pattern: bù → bu (neutral)
+/// - 一 before a 4th-tone syllable: yī → yí
+/// - 一 before a 1st/2nd/3rd-tone syllable: yī → yì
+/// - 一 in A一A pattern: yī → yi (neutral)
+fn apply_tone_sandhi(result: &mut [String], input_chars: &[char]) {
+    let n = result.len();
+    if n < 2 {
+        return;
+    }
+
+    for i in 0..n {
+        let ch = input_chars[i];
+
+        if ch == '不' {
+            // Check for A不A pattern (same char before and after).
+            if i > 0 && i + 1 < n && input_chars[i - 1] == input_chars[i + 1] {
+                result[i] = "bu".to_owned();
+                continue;
+            }
+            // Before a 4th-tone syllable: bù → bú.
+            if i + 1 < n && syllable_tone(&result[i + 1]) == 4 {
+                result[i] = "bú".to_owned();
+            }
+        } else if ch == '一' {
+            // Skip sandhi when 一 is in a counting/enumeration context
+            // (e.g., 一二三四五).
+            if i + 1 < n && is_counting_digit(input_chars[i + 1]) {
+                continue;
+            }
+            // Check for A一A pattern.
+            if i > 0 && i + 1 < n && input_chars[i - 1] == input_chars[i + 1] {
+                result[i] = "yi".to_owned();
+                continue;
+            }
+            // Before a 4th-tone syllable: yī → yí.
+            if i + 1 < n && syllable_tone(&result[i + 1]) == 4 {
+                result[i] = "yí".to_owned();
+            }
+            // Before a 1st/2nd/3rd-tone syllable: yī → yì.
+            else if i + 1 < n {
+                let next_tone = syllable_tone(&result[i + 1]);
+                if (1..=3).contains(&next_tone) {
+                    result[i] = "yì".to_owned();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Format helpers
 // ---------------------------------------------------------------------------
 
-/// Map a tone-marked vowel to its tone number (1-4).
-/// Returns `None` for vowels without tone marks (neutral tone / tone 5).
+/// Map a tone-marked letter to its tone number (1-4).
+/// Returns `None` for letters without tone marks (neutral tone / tone 5).
+/// Handles both precomposed diacritics and combining diacritical marks.
 fn tone_number(c: char) -> Option<u8> {
     match c {
         'ā' => Some(1),
@@ -411,22 +608,37 @@ fn tone_number(c: char) -> Option<u8> {
         'ǘ' => Some(2),
         'ǚ' => Some(3),
         'ǜ' => Some(4),
+        // Consonant tone marks (e.g., 嗯 → ń, ňg)
+        'ń' | 'ḿ' => Some(2),
+        'ň' => Some(3),
+        'ǹ' => Some(4),
+        // Combining diacritical marks (for sequences like ê̄, m̀, m̄)
+        '\u{0304}' => Some(1), // combining macron
+        '\u{0301}' => Some(2), // combining acute accent
+        '\u{030C}' => Some(3), // combining caron
+        '\u{0300}' => Some(4), // combining grave accent
         'ê' => None,
         _ => None,
     }
 }
 
-/// Strip the tone diacritic from a vowel, returning the base letter.
-fn strip_tone(c: char) -> char {
+/// Strip the tone diacritic from a letter, returning the base letter.
+/// For combining diacritical marks (U+0300-U+030C), returns `None` to
+/// indicate the character should be dropped entirely.
+fn strip_tone(c: char) -> Option<char> {
     match c {
-        'ā' | 'á' | 'ǎ' | 'à' => 'a',
-        'ē' | 'é' | 'ě' | 'è' => 'e',
-        'ī' | 'í' | 'ǐ' | 'ì' => 'i',
-        'ō' | 'ó' | 'ǒ' | 'ò' => 'o',
-        'ū' | 'ú' | 'ǔ' | 'ù' => 'u',
-        'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => 'ü',
-        'ê' => 'ê',
-        _ => c,
+        'ā' | 'á' | 'ǎ' | 'à' => Some('a'),
+        'ē' | 'é' | 'ě' | 'è' => Some('e'),
+        'ī' | 'í' | 'ǐ' | 'ì' => Some('i'),
+        'ō' | 'ó' | 'ǒ' | 'ò' => Some('o'),
+        'ū' | 'ú' | 'ǔ' | 'ù' => Some('u'),
+        'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => Some('ü'),
+        'ń' | 'ň' | 'ǹ' => Some('n'),
+        'ḿ' => Some('m'),
+        'ê' => Some('ê'),
+        // Combining diacritical marks: drop entirely
+        '\u{0300}' | '\u{0301}' | '\u{0304}' | '\u{030C}' => None,
+        _ => Some(c),
     }
 }
 
@@ -450,6 +662,7 @@ fn extract_initial(syllable: &str) -> &str {
 /// Format a syllable string according to the given `PinyinStyle`.
 ///
 /// The input `syllable` is expected to be in tone-mark form (e.g., "zhōng").
+/// Handles both precomposed diacritics and combining diacritical marks.
 pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
     match style {
         PinyinStyle::ToneMark => syllable.to_owned(),
@@ -460,30 +673,48 @@ pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
             for c in syllable.chars() {
                 if let Some(t) = tone_number(c) {
                     detected_tone = t;
-                    result.push(strip_tone(c));
+                    if let Some(base) = strip_tone(c) {
+                        // In ToneNumber style, ü is conventionally written as v.
+                        if base == 'ü' {
+                            result.push('v');
+                        } else {
+                            result.push(base);
+                        }
+                    }
+                    // Combining marks: strip_tone returns None, so skip them.
+                } else if c == 'ü' {
+                    result.push('v');
                 } else {
                     result.push(c);
                 }
             }
             result.push(char::from(b'0' + detected_tone));
             result
-        }
+        },
 
         PinyinStyle::Plain => {
             let mut s = String::with_capacity(syllable.len());
             for c in syllable.chars() {
-                s.push(strip_tone(c));
+                if let Some(base) = strip_tone(c) {
+                    s.push(base);
+                }
+                // Combining marks: strip_tone returns None, so skip them.
             }
             s
-        }
+        },
 
         PinyinStyle::Initial => extract_initial(syllable).to_owned(),
 
         PinyinStyle::FirstLetter => syllable
             .chars()
             .next()
-            .map(|c| strip_tone(c).to_string())
+            .and_then(|c| strip_tone(c).map(|base| base.to_string()))
             .unwrap_or_default(),
+
+        PinyinStyle::Final => {
+            let initial = extract_initial(syllable);
+            syllable[initial.len()..].to_owned()
+        },
     }
 }
 
@@ -516,8 +747,9 @@ mod tests {
             PinyinStyle::Plain,
             PinyinStyle::Initial,
             PinyinStyle::FirstLetter,
+            PinyinStyle::Final,
         ];
-        assert_eq!(styles.len(), 5);
+        assert_eq!(styles.len(), 6);
     }
 
     #[test]
@@ -780,30 +1012,46 @@ mod tests {
         assert_eq!(tone_number('ê'), None);
     }
 
+    #[test]
+    fn tone_number_combining_marks() {
+        assert_eq!(tone_number('\u{0304}'), Some(1)); // combining macron
+        assert_eq!(tone_number('\u{0301}'), Some(2)); // combining acute
+        assert_eq!(tone_number('\u{030C}'), Some(3)); // combining caron
+        assert_eq!(tone_number('\u{0300}'), Some(4)); // combining grave
+    }
+
     // ── strip_tone tests ─────────────────────────────────────────
 
     #[test]
     fn strip_tone_a() {
-        assert_eq!(strip_tone('ā'), 'a');
-        assert_eq!(strip_tone('á'), 'a');
-        assert_eq!(strip_tone('ǎ'), 'a');
-        assert_eq!(strip_tone('à'), 'a');
-        assert_eq!(strip_tone('a'), 'a');
+        assert_eq!(strip_tone('ā'), Some('a'));
+        assert_eq!(strip_tone('á'), Some('a'));
+        assert_eq!(strip_tone('ǎ'), Some('a'));
+        assert_eq!(strip_tone('à'), Some('a'));
+        assert_eq!(strip_tone('a'), Some('a'));
     }
 
     #[test]
     fn strip_tone_u_umlaut() {
-        assert_eq!(strip_tone('ǖ'), 'ü');
-        assert_eq!(strip_tone('ǘ'), 'ü');
-        assert_eq!(strip_tone('ǚ'), 'ü');
-        assert_eq!(strip_tone('ǜ'), 'ü');
-        assert_eq!(strip_tone('ü'), 'ü');
+        assert_eq!(strip_tone('ǖ'), Some('ü'));
+        assert_eq!(strip_tone('ǘ'), Some('ü'));
+        assert_eq!(strip_tone('ǚ'), Some('ü'));
+        assert_eq!(strip_tone('ǜ'), Some('ü'));
+        assert_eq!(strip_tone('ü'), Some('ü'));
     }
 
     #[test]
     fn strip_tone_ascii_unchanged() {
-        assert_eq!(strip_tone('z'), 'z');
-        assert_eq!(strip_tone('h'), 'h');
+        assert_eq!(strip_tone('z'), Some('z'));
+        assert_eq!(strip_tone('h'), Some('h'));
+    }
+
+    #[test]
+    fn strip_tone_combining_marks() {
+        assert_eq!(strip_tone('\u{0300}'), None); // combining grave
+        assert_eq!(strip_tone('\u{0301}'), None); // combining acute
+        assert_eq!(strip_tone('\u{0304}'), None); // combining macron
+        assert_eq!(strip_tone('\u{030C}'), None); // combining caron
     }
 
     // ── format_syllable tests ────────────────────────────────────
@@ -862,8 +1110,44 @@ mod tests {
     }
 
     #[test]
+    fn format_final_consonant_initial() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::Final), "ōng");
+        assert_eq!(format_syllable("shì", PinyinStyle::Final), "ì");
+        assert_eq!(format_syllable("chī", PinyinStyle::Final), "ī");
+        assert_eq!(format_syllable("bā", PinyinStyle::Final), "ā");
+        assert_eq!(format_syllable("rén", PinyinStyle::Final), "én");
+        assert_eq!(format_syllable("guó", PinyinStyle::Final), "uó");
+    }
+
+    #[test]
+    fn format_final_vowel_initial() {
+        // Vowel-initial syllables: initial is empty, so Final == full syllable.
+        assert_eq!(format_syllable("ān", PinyinStyle::Final), "ān");
+        assert_eq!(format_syllable("ér", PinyinStyle::Final), "ér");
+    }
+
+    #[test]
     fn format_u_umlaut_tone_number() {
-        assert_eq!(format_syllable("lǜ", PinyinStyle::ToneNumber), "lü4");
+        // In ToneNumber style, ü is conventionally written as v.
+        assert_eq!(format_syllable("lǜ", PinyinStyle::ToneNumber), "lv4");
+        assert_eq!(format_syllable("nǚ", PinyinStyle::ToneNumber), "nv3");
+    }
+
+    #[test]
+    fn format_combining_marks_tone_number() {
+        // ê̄ = ê + U+0304 (combining macron) → tone 1
+        assert_eq!(format_syllable("ê\u{0304}", PinyinStyle::ToneNumber), "ê1");
+        // m̀ = m + U+0300 (combining grave) → tone 4
+        assert_eq!(format_syllable("m\u{0300}", PinyinStyle::ToneNumber), "m4");
+        // m̄ = m + U+0304 (combining macron) → tone 1
+        assert_eq!(format_syllable("m\u{0304}", PinyinStyle::ToneNumber), "m1");
+    }
+
+    #[test]
+    fn format_combining_marks_plain() {
+        // Combining marks should be stripped entirely in Plain style.
+        assert_eq!(format_syllable("ê\u{0304}", PinyinStyle::Plain), "ê");
+        assert_eq!(format_syllable("m\u{0300}", PinyinStyle::Plain), "m");
     }
 
     #[test]
@@ -873,6 +1157,7 @@ mod tests {
         assert_eq!(format_syllable("", PinyinStyle::Plain), "");
         assert_eq!(format_syllable("", PinyinStyle::Initial), "");
         assert_eq!(format_syllable("", PinyinStyle::FirstLetter), "");
+        assert_eq!(format_syllable("", PinyinStyle::Final), "");
     }
 
     // ── extract_initial tests ────────────────────────────────────
