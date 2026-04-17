@@ -1588,3 +1588,24 @@ fn format_syllable_empty_for_all_styles() {
         );
     }
 }
+
+#[test]
+fn tone_number_inline_double_insert_guard() {
+    // Malformed input that mixes a precomposed tone vowel (ǒ, U+01D2)
+    // with a stray loose combining mark (U+0300 combining grave). The
+    // formatter must emit exactly one tone digit per syllable — the
+    // precomposed-vowel branch and the combining-mark branch must not
+    // double-insert.
+    use judou_core::pinyin::format_syllable;
+    // "zh" + "ǒ" (precomposed caron, tone 3) + combining grave + "ng"
+    let malformed = "zh\u{01D2}\u{0300}ng";
+    let out = format_syllable(malformed, PinyinStyle::ToneNumberInline);
+    let digits: String = out.chars().filter(|c| c.is_ascii_digit()).collect();
+    assert_eq!(
+        digits.len(),
+        1,
+        "expected exactly one tone digit, got {:?} (output {:?})",
+        digits,
+        out
+    );
+}

@@ -160,6 +160,34 @@ impl<'a> PinyinConverter<'a> {
     /// characters are mapped to their pinyin reading; non-CJK characters
     /// are passed through as-is.
     pub fn convert(&self, input: &str, style: PinyinStyle) -> Vec<String> {
+        let (tone_mark_result, has_pinyin) = self.convert_raw(input);
+
+        // Format to the requested style. Only format entries with pinyin
+        // readings; passthrough entries are kept as-is.
+        if style == PinyinStyle::ToneMark {
+            tone_mark_result
+        } else {
+            tone_mark_result
+                .iter()
+                .zip(has_pinyin.iter())
+                .map(|(s, &is_pinyin)| {
+                    if is_pinyin {
+                        format_syllable(s, style)
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Core conversion pass. Produces tone-mark syllables (with sandhi
+    /// applied) plus a parallel `Vec<bool>` where `true` marks entries
+    /// that came from a CJK pinyin reading and `false` marks passthrough
+    /// characters. Used by both [`Self::convert`] and
+    /// [`Self::convert_with`] to avoid a second O(n) scan for
+    /// classification.
+    fn convert_raw(&self, input: &str) -> (Vec<String>, Vec<bool>) {
         let bytes = input.as_bytes();
         let len = bytes.len();
         let mut pos: usize = 0;
@@ -268,23 +296,7 @@ impl<'a> PinyinConverter<'a> {
         // Apply tone sandhi rules (不/一).
         apply_tone_sandhi(&mut tone_mark_result, &input_chars);
 
-        // Format to the requested style. Only format entries with pinyin
-        // readings; passthrough entries are kept as-is.
-        if style == PinyinStyle::ToneMark {
-            tone_mark_result
-        } else {
-            tone_mark_result
-                .iter()
-                .zip(has_pinyin.iter())
-                .map(|(s, &is_pinyin)| {
-                    if is_pinyin {
-                        format_syllable(s, style)
-                    } else {
-                        s.clone()
-                    }
-                })
-                .collect()
-        }
+        (tone_mark_result, has_pinyin)
     }
 
     /// Convert input text to pinyin using the given [`PinyinOptions`].
@@ -293,13 +305,10 @@ impl<'a> PinyinConverter<'a> {
     /// but honours `v_to_u`, `neutral_tone_with_five`, and
     /// `strict_initial` pypinyin-compat flags.
     pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<String> {
-        // Reuse the tone-mark pass from `convert`, then format per opts.
-        // We go through `convert` with ToneMark to get the raw tone-mark
-        // syllables with sandhi applied, then format each.
-        let tone_mark_result = self.convert(input, PinyinStyle::ToneMark);
-        // We need to know which entries are pinyin vs passthrough to
-        // apply formatting selectively. Recompute that by re-scanning.
-        let has_pinyin = classify_pinyin_entries(input, &tone_mark_result);
+        // Single-pass: grab tone-mark syllables and the parallel
+        // is-pinyin-reading flags directly from `convert_raw`, then
+        // format per opts.
+        let (tone_mark_result, has_pinyin) = self.convert_raw(input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             return tone_mark_result;
         }
@@ -849,8 +858,14 @@ pub fn format_syllable_with(syllable: &str, opts: &PinyinOptions) -> String {
                     tone = t;
                     if let Some(base) = strip_tone(c) {
                         push_vowel_numstyle(&mut result, base, opts);
-                        result.push(char::from(b'0' + t));
-                        inserted = true;
+                        // Precomposed tone vowel carries the tone; only
+                        // emit the digit if we haven't already, guarding
+                        // against malformed input that mixes a
+                        // precomposed vowel with a stray combining mark.
+                        if !inserted {
+                            result.push(char::from(b'0' + t));
+                            inserted = true;
+                        }
                     } else {
                         // Combining mark — previous char is the vowel.
                         if !inserted {
@@ -1026,44 +1041,6 @@ fn replace_umlaut_with_colon(syllable: &str) -> String {
 /// pypinyin-strict treats as having no initial).
 fn syllable_is_semivowel_initial(syllable: &str) -> bool {
     matches!(syllable.chars().next(), Some('y' | 'w'))
-}
-
-/// Classify each entry of a `convert`-style output as pinyin (true) or
-/// passthrough (false), used by `convert_with` to selectively format.
-fn classify_pinyin_entries(input: &str, entries: &[String]) -> Vec<bool> {
-    let mut flags: Vec<bool> = Vec::with_capacity(entries.len());
-    let mut input_chars = input.chars();
-    let mut i = 0;
-    while i < entries.len() {
-        match input_chars.next() {
-            Some(ch) => {
-                let cp = ch as u32;
-                let is_cjk = (CJK_BASE..CJK_LIMIT).contains(&cp);
-                let is_ext = (0x3400..0x4DC0).contains(&cp)
-                    || (0x20000..0x30000).contains(&cp)
-                    || cp == 0x3007;
-                if is_cjk || is_ext {
-                    // Phrase matches can produce >1 entry per input char;
-                    // we approximate by flagging the current entry and
-                    // peeking ahead. If entries[i] is a multi-char phrase
-                    // reading, we don't know length here — accept false
-                    // positives as pinyin (they are syllables).
-                    flags.push(true);
-                } else {
-                    flags.push(false);
-                }
-                i += 1;
-            },
-            None => {
-                // Ran out of input chars but still have entries: these
-                // must be continuation entries from a phrase match — treat
-                // as pinyin.
-                flags.push(true);
-                i += 1;
-            },
-        }
-    }
-    flags
 }
 
 // ---------------------------------------------------------------------------
