@@ -73,11 +73,10 @@ impl<'a> Converter<'a> {
     }
 
     /// Fast-path-only conversion. Handles all characters whose flat-table
-    /// entry is not `PHRASE_DEPENDENT`. Phrase-dependent characters are
-    /// written unchanged (to be resolved by the slow path in Task 14).
-    ///
-    /// Returns `true` if every character was resolved by the fast path
-    /// (i.e., no phrase-dependent characters were encountered).
+    /// entry is not phrase-dependent and copies phrase-dependent characters
+    /// unchanged. Returns `true` if every character resolved on the fast
+    /// path. For full phrase-aware conversion use [`Self::convert`] or
+    /// [`Self::convert_into`].
     pub fn convert_fast_path(&self, input: &str, output: &mut String) -> bool {
         convert_fast_path(input, self.flat_table, output)
     }
@@ -533,6 +532,25 @@ pub fn to_traditional(dict: &DictData, input: &str) -> String {
     Converter::new(dict, ConvertDirection::ToTraditional).convert(input)
 }
 
+impl<'a> chain::ConvertStep<'a> {
+    /// Build a step for the given direction against the provided `DictData`.
+    pub fn for_direction(dict: &'a DictData, direction: ConvertDirection) -> Self {
+        let (flat_table, phrase_trie, string_table) = match direction {
+            ConvertDirection::ToSimplified => (
+                dict.ts_char_table(),
+                dict.ts_phrase_trie(),
+                dict.ts_string_table,
+            ),
+            ConvertDirection::ToTraditional => (
+                dict.st_char_table(),
+                dict.st_phrase_trie(),
+                dict.st_string_table,
+            ),
+        };
+        Self::new(flat_table, phrase_trie, string_table)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,5 +878,32 @@ mod tests {
         let result = conv.convert("中國人民");
         // At minimum, 國 should be mapped to 国
         assert!(result.contains('国'));
+    }
+
+    // -- ConvertStep::for_direction tests --------------------------------------
+
+    #[test]
+    fn convert_step_for_direction_t2s() {
+        use crate::convert::chain::{ConvertChain, ConvertStep};
+
+        let dd = DictData::global();
+        let mut chain = ConvertChain::new();
+        chain.push(ConvertStep::for_direction(dd, ConvertDirection::ToSimplified));
+        assert_eq!(chain.convert("國"), "国");
+    }
+
+    #[test]
+    fn convert_step_for_direction_s2t() {
+        use crate::convert::chain::{ConvertChain, ConvertStep};
+
+        let dd = DictData::global();
+        let mut chain = ConvertChain::new();
+        chain.push(ConvertStep::for_direction(
+            dd,
+            ConvertDirection::ToTraditional,
+        ));
+        let result = chain.convert("国");
+        // The S->T table should produce a non-empty conversion for 国.
+        assert!(!result.is_empty());
     }
 }

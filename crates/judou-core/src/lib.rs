@@ -20,7 +20,7 @@ pub mod segment;
 pub mod simd;
 pub mod trie;
 
-pub use convert::ConvertDirection;
+pub use convert::{ConvertDirection, chain::{ConvertChain, ConvertStep}};
 pub use pinyin::{PinyinOptions, PinyinStyle};
 pub use pipeline::{PipelineBuilder, PipelineResult};
 pub use segment::SegmentMode;
@@ -102,6 +102,20 @@ impl Judou {
     /// Start building a fused pipeline.
     pub fn pipeline<'a>(&'a self, input: &'a str) -> PipelineBuilder<'a> {
         PipelineBuilder::new(self.dict, input)
+    }
+
+    /// Build a fresh [`ConvertChain`] of conversion steps over the loaded
+    /// dictionary. Callers push [`ConvertStep::for_direction`] values and
+    /// then call `.convert(input)`.
+    pub fn convert_chain(&self) -> ConvertChain<'_> {
+        ConvertChain::new()
+    }
+
+    /// Build a single-step [`ConvertStep`] for the given direction over the
+    /// loaded dictionary. Use this with [`Self::convert_chain`] to compose
+    /// multi-step conversions.
+    pub fn convert_step(&self, direction: ConvertDirection) -> ConvertStep<'_> {
+        ConvertStep::for_direction(self.dict, direction)
     }
 }
 
