@@ -21,7 +21,7 @@ pub mod simd;
 pub mod trie;
 
 pub use convert::ConvertDirection;
-pub use pinyin::PinyinStyle;
+pub use pinyin::{PinyinOptions, PinyinStyle};
 pub use pipeline::{PipelineBuilder, PipelineResult};
 pub use segment::SegmentMode;
 
@@ -82,10 +82,21 @@ impl Judou {
         PinyinConverter::new(self.dict).convert(input, style)
     }
 
+    /// Convert Chinese text to pinyin using the given [`PinyinOptions`].
+    pub fn pinyin_with(&self, input: &str, opts: &PinyinOptions) -> Vec<String> {
+        PinyinConverter::new(self.dict).convert_with(input, opts)
+    }
+
     /// Convert Chinese text to pinyin, returning all possible readings
-    /// for polyphonic characters.
+    /// for polyphonic characters. Always returns ToneMark-style readings;
+    /// use [`Self::pinyin_heteronym_with`] to honour a [`PinyinOptions`].
     pub fn pinyin_heteronym(&self, input: &str) -> Vec<Vec<String>> {
         PinyinConverter::new(self.dict).convert_heteronym(input)
+    }
+
+    /// Heteronym mode honouring [`PinyinOptions`] (notably `opts.style`).
+    pub fn pinyin_heteronym_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Vec<String>> {
+        PinyinConverter::new(self.dict).convert_heteronym_with(input, opts)
     }
 
     /// Start building a fused pipeline.

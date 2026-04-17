@@ -1345,3 +1345,246 @@ fn mixed_whitespace_cjk() {
     let result = ju.pinyin("中 国", PinyinStyle::ToneMark);
     assert_eq!(result, vec!["zhōng", " ", "guó"]);
 }
+
+// ===========================================================================
+// New style variants (ToneNumberInline / FinalPlain / FinalToneNumber /
+// Bopomofo / BopomofoFirst) and PinyinOptions
+// ===========================================================================
+
+use judou_core::PinyinOptions;
+
+// ---- ToneNumberInline (pypinyin TONE2) ------------------------------------
+
+#[test]
+fn tone_number_inline_zhongguo() {
+    let ju = Judou::new();
+    let result = ju.pinyin("中国", PinyinStyle::ToneNumberInline);
+    assert_eq!(result, vec!["zho1ng", "guo2"]);
+}
+
+#[test]
+fn tone_number_inline_nv() {
+    // Default: ü → v.
+    let ju = Judou::new();
+    let result = ju.pinyin("女", PinyinStyle::ToneNumberInline);
+    assert_eq!(result, vec!["nv3"]);
+}
+
+#[test]
+fn tone_number_inline_lve() {
+    let ju = Judou::new();
+    let result = ju.pinyin("略", PinyinStyle::ToneNumberInline);
+    assert_eq!(result, vec!["lve4"]);
+}
+
+#[test]
+fn tone_number_inline_neutral_has_no_digit() {
+    // Neutral tone: no digit inserted at all for TONE2.
+    let ju = Judou::new();
+    // 的 has neutral tone in default dict reading ("de").
+    let result = ju.pinyin("的", PinyinStyle::ToneNumberInline);
+    assert_eq!(result.len(), 1);
+    // Should not contain any ASCII digit.
+    assert!(
+        !result[0].chars().any(|c| c.is_ascii_digit()),
+        "neutral tone in TONE2 should have no digit, got {:?}",
+        result[0]
+    );
+}
+
+// ---- FinalPlain (pypinyin FINALS) -----------------------------------------
+
+#[test]
+fn final_plain_zhong() {
+    let ju = Judou::new();
+    let result = ju.pinyin("中", PinyinStyle::FinalPlain);
+    assert_eq!(result, vec!["ong"]);
+}
+
+#[test]
+fn final_plain_xue() {
+    let ju = Judou::new();
+    let result = ju.pinyin("学", PinyinStyle::FinalPlain);
+    assert_eq!(result, vec!["ue"]);
+}
+
+#[test]
+fn final_plain_bei() {
+    let ju = Judou::new();
+    let result = ju.pinyin("北", PinyinStyle::FinalPlain);
+    assert_eq!(result, vec!["ei"]);
+}
+
+// ---- FinalToneNumber (pypinyin FINALS_TONE3) ------------------------------
+
+#[test]
+fn final_tone_number_zhong() {
+    let ju = Judou::new();
+    let result = ju.pinyin("中", PinyinStyle::FinalToneNumber);
+    assert_eq!(result, vec!["ong1"]);
+}
+
+#[test]
+fn final_tone_number_xue() {
+    let ju = Judou::new();
+    let result = ju.pinyin("学", PinyinStyle::FinalToneNumber);
+    assert_eq!(result, vec!["ue2"]);
+}
+
+// ---- Bopomofo -------------------------------------------------------------
+
+#[test]
+fn bopomofo_zhongguo() {
+    let ju = Judou::new();
+    let result = ju.pinyin("中国", PinyinStyle::Bopomofo);
+    assert_eq!(result, vec!["ㄓㄨㄥ", "ㄍㄨㄛˊ"]);
+}
+
+#[test]
+fn bopomofo_nihao() {
+    let ju = Judou::new();
+    let result = ju.pinyin("你好", PinyinStyle::Bopomofo);
+    assert_eq!(result, vec!["ㄋㄧˇ", "ㄏㄠˇ"]);
+}
+
+#[test]
+fn bopomofo_chifan() {
+    let ju = Judou::new();
+    let result = ju.pinyin("吃饭", PinyinStyle::Bopomofo);
+    assert_eq!(result, vec!["ㄔ", "ㄈㄢˋ"]);
+}
+
+#[test]
+fn bopomofo_first_zhongguoren() {
+    let ju = Judou::new();
+    let result = ju.pinyin("中国人", PinyinStyle::BopomofoFirst);
+    assert_eq!(result, vec!["ㄓ", "ㄍ", "ㄖ"]);
+}
+
+// ---- pinyin_with: strict_initial ------------------------------------------
+
+#[test]
+fn pinyin_with_strict_initial_yiyuan() {
+    let ju = Judou::new();
+    let opts = PinyinOptions {
+        style: PinyinStyle::Initial,
+        strict_initial: true,
+        ..Default::default()
+    };
+    // 医院 → yī yuàn: y-initial syllables → "".
+    let result = ju.pinyin_with("医院", &opts);
+    assert_eq!(result, vec!["", ""]);
+}
+
+#[test]
+fn pinyin_with_non_strict_initial_yiyuan() {
+    let ju = Judou::new();
+    let opts = PinyinOptions {
+        style: PinyinStyle::Initial,
+        strict_initial: false,
+        ..Default::default()
+    };
+    let result = ju.pinyin_with("医院", &opts);
+    assert_eq!(result, vec!["y", "y"]);
+}
+
+// ---- pinyin_with: v_to_u --------------------------------------------------
+
+#[test]
+fn pinyin_with_v_to_u_plain() {
+    let ju = Judou::new();
+    let opts = PinyinOptions {
+        style: PinyinStyle::Plain,
+        v_to_u: true,
+        ..Default::default()
+    };
+    let result = ju.pinyin_with("女", &opts);
+    assert_eq!(result, vec!["nu:"]);
+}
+
+#[test]
+fn pinyin_with_v_to_u_tone_number() {
+    let ju = Judou::new();
+    let opts = PinyinOptions {
+        style: PinyinStyle::ToneNumber,
+        v_to_u: true,
+        ..Default::default()
+    };
+    let result = ju.pinyin_with("女", &opts);
+    assert_eq!(result, vec!["nu:3"]);
+}
+
+// ---- pinyin_with: neutral_tone_with_five ---------------------------------
+
+#[test]
+fn pinyin_with_neutral_tone_without_five() {
+    let ju = Judou::new();
+    let opts = PinyinOptions {
+        style: PinyinStyle::ToneNumber,
+        neutral_tone_with_five: false,
+        ..Default::default()
+    };
+    // 的 has neutral-tone reading "de".
+    let result = ju.pinyin_with("的", &opts);
+    assert_eq!(result, vec!["de"]);
+}
+
+#[test]
+fn pinyin_with_neutral_tone_with_five_default() {
+    let ju = Judou::new();
+    let opts = PinyinOptions::with_style(PinyinStyle::ToneNumber);
+    let result = ju.pinyin_with("的", &opts);
+    assert_eq!(result, vec!["de5"]);
+}
+
+// ---- pinyin_heteronym_with: honors style ---------------------------------
+
+#[test]
+fn pinyin_heteronym_with_tone_number_has_digits() {
+    let ju = Judou::new();
+    let opts = PinyinOptions::with_style(PinyinStyle::ToneNumber);
+    let result = ju.pinyin_heteronym_with("重", &opts);
+    assert_eq!(result.len(), 1);
+    let readings = &result[0];
+    assert!(
+        readings.len() > 1,
+        "重 should have multiple readings, got {:?}",
+        readings
+    );
+    for r in readings {
+        let last = r.chars().last().unwrap_or(' ');
+        assert!(
+            last.is_ascii_digit(),
+            "each ToneNumber reading should end with a digit, got {:?}",
+            r
+        );
+    }
+}
+
+// ---- format_syllable: empty input returns empty for every style ----------
+
+#[test]
+fn format_syllable_empty_for_all_styles() {
+    use judou_core::pinyin::format_syllable;
+    let styles = [
+        PinyinStyle::ToneMark,
+        PinyinStyle::ToneNumber,
+        PinyinStyle::ToneNumberInline,
+        PinyinStyle::Plain,
+        PinyinStyle::Initial,
+        PinyinStyle::FirstLetter,
+        PinyinStyle::Final,
+        PinyinStyle::FinalPlain,
+        PinyinStyle::FinalToneNumber,
+        PinyinStyle::Bopomofo,
+        PinyinStyle::BopomofoFirst,
+    ];
+    for s in styles {
+        assert_eq!(
+            format_syllable("", s),
+            "",
+            "style {:?} should map empty to empty",
+            s
+        );
+    }
+}
