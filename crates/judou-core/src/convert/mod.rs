@@ -888,7 +888,10 @@ mod tests {
 
         let dd = DictData::global();
         let mut chain = ConvertChain::new();
-        chain.push(ConvertStep::for_direction(dd, ConvertDirection::ToSimplified));
+        chain.push(ConvertStep::for_direction(
+            dd,
+            ConvertDirection::ToSimplified,
+        ));
         assert_eq!(chain.convert("國"), "国");
     }
 

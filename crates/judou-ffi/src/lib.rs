@@ -31,6 +31,11 @@ pub struct JudouPinyin {
     syllables: Vec<CString>,
 }
 
+/// Opaque handle holding pinyin heteronym results (all readings per character).
+pub struct JudouPinyinHeteronym {
+    readings: Vec<Vec<CString>>,
+}
+
 // ---------------------------------------------------------------------------
 // Enum conversion helpers
 // ---------------------------------------------------------------------------
@@ -352,6 +357,133 @@ pub unsafe extern "C" fn judou_pinyin_free(py: *mut JudouPinyin) {
 }
 
 // ---------------------------------------------------------------------------
+// Pinyin heteronym
+// ---------------------------------------------------------------------------
+
+/// Return all possible pinyin readings for each character in `input`.
+///
+/// Returns null if any argument is null or the input is not valid UTF-8.
+/// The caller owns the returned pointer and **must** free it with
+/// `judou_pinyin_heteronym_free`.
+///
+/// # Safety
+///
+/// - `ju` must be a valid pointer returned by [`judou_new`], or null.
+/// - `input` must be a valid null-terminated C string, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn judou_pinyin_heteronym(
+    ju: *const Judou,
+    input: *const c_char,
+) -> *mut JudouPinyinHeteronym {
+    if ju.is_null() || input.is_null() {
+        return ptr::null_mut();
+    }
+    let result = catch_unwind(|| {
+        let ju = unsafe { &*ju };
+        let c_str = unsafe { CStr::from_ptr(input) };
+        let input_str = c_str.to_str().ok()?;
+        let readings: Vec<Vec<CString>> = ju
+            .pinyin_heteronym(input_str)
+            .into_iter()
+            .map(|alts| {
+                alts.into_iter()
+                    .filter_map(|s| CString::new(s).ok())
+                    .collect()
+            })
+            .collect();
+        Some(Box::new(JudouPinyinHeteronym { readings }))
+    });
+    match result {
+        Ok(Some(boxed)) => Box::into_raw(boxed),
+        _ => ptr::null_mut(),
+    }
+}
+
+/// Return the number of characters (outer dimension).
+///
+/// # Safety
+///
+/// `het` must be a valid pointer returned by [`judou_pinyin_heteronym`], or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn judou_pinyin_heteronym_len(het: *const JudouPinyinHeteronym) -> usize {
+    if het.is_null() {
+        return 0;
+    }
+    catch_unwind(|| unsafe { (*het).readings.len() }).unwrap_or_default()
+}
+
+/// Return the number of readings for the character at `index`.
+///
+/// Returns 0 if `het` is null or `index` is out of bounds.
+///
+/// # Safety
+///
+/// `het` must be a valid pointer returned by [`judou_pinyin_heteronym`], or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn judou_pinyin_heteronym_readings_len(
+    het: *const JudouPinyinHeteronym,
+    index: usize,
+) -> usize {
+    if het.is_null() {
+        return 0;
+    }
+    match catch_unwind(|| {
+        let het = unsafe { &*het };
+        het.readings.get(index).map(|v| v.len())
+    }) {
+        Ok(Some(n)) => n,
+        _ => 0,
+    }
+}
+
+/// Return a pointer to the reading at `(char_index, reading_index)`.
+///
+/// The returned `*const c_char` is valid until `judou_pinyin_heteronym_free`
+/// is called. Returns null if `het` is null or either index is out of bounds.
+///
+/// # Safety
+///
+/// - `het` must be a valid pointer returned by [`judou_pinyin_heteronym`], or null.
+/// - The returned pointer is only valid while `het` is alive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn judou_pinyin_heteronym_get(
+    het: *const JudouPinyinHeteronym,
+    char_index: usize,
+    reading_index: usize,
+) -> *const c_char {
+    if het.is_null() {
+        return ptr::null();
+    }
+    match catch_unwind(|| {
+        let het = unsafe { &*het };
+        het.readings
+            .get(char_index)
+            .and_then(|alts| alts.get(reading_index))
+            .map(|cs| cs.as_ptr())
+    }) {
+        Ok(Some(p)) => p,
+        _ => ptr::null(),
+    }
+}
+
+/// Free a `JudouPinyinHeteronym` handle.
+///
+/// Passing a null pointer is a safe no-op.
+///
+/// # Safety
+///
+/// `het` must be a pointer returned by [`judou_pinyin_heteronym`], or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn judou_pinyin_heteronym_free(het: *mut JudouPinyinHeteronym) {
+    if het.is_null() {
+        return;
+    }
+    let _ = catch_unwind(|| {
+        drop(unsafe { Box::from_raw(het) });
+    });
+}
+
+// ---------------------------------------------------------------------------
 // String deallocation
 // ---------------------------------------------------------------------------
 
@@ -532,6 +664,47 @@ mod tests {
         assert!(py.is_null());
 
         unsafe {
+            judou_free(ju);
+        }
+    }
+
+    #[test]
+    fn pinyin_heteronym_round_trip() {
+        let ju = judou_new();
+        assert!(!ju.is_null());
+
+        let input = CString::new("行").unwrap();
+        let het = unsafe { judou_pinyin_heteronym(ju, input.as_ptr()) };
+        assert!(!het.is_null());
+
+        // "行" is a single character, so len should be 1.
+        let len = unsafe { judou_pinyin_heteronym_len(het) };
+        assert_eq!(len, 1, "expected 1 character entry for '行'");
+
+        // It is polyphonic, so there should be at least 1 reading.
+        let readings_len = unsafe { judou_pinyin_heteronym_readings_len(het, 0) };
+        assert!(
+            readings_len >= 1,
+            "expected at least 1 reading for '行', got {readings_len}"
+        );
+
+        // The first reading should be non-null and non-empty.
+        let first = unsafe { judou_pinyin_heteronym_get(het, 0, 0) };
+        assert!(!first.is_null(), "first reading should not be null");
+        let first_str = unsafe { CStr::from_ptr(first) };
+        assert!(
+            !first_str.to_bytes().is_empty(),
+            "first reading should not be empty"
+        );
+
+        // Out-of-bounds access returns null.
+        let oob = unsafe { judou_pinyin_heteronym_get(het, 0, readings_len) };
+        assert!(oob.is_null());
+        let oob2 = unsafe { judou_pinyin_heteronym_get(het, len, 0) };
+        assert!(oob2.is_null());
+
+        unsafe {
+            judou_pinyin_heteronym_free(het);
             judou_free(ju);
         }
     }

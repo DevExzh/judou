@@ -20,7 +20,10 @@ pub mod segment;
 pub mod simd;
 pub mod trie;
 
-pub use convert::{ConvertDirection, chain::{ConvertChain, ConvertStep}};
+pub use convert::{
+    ConvertDirection,
+    chain::{ConvertChain, ConvertStep},
+};
 pub use pinyin::{PinyinOptions, PinyinStyle};
 pub use pipeline::{PipelineBuilder, PipelineResult};
 pub use segment::{SegmentMode, SegmentOptions, Token};
@@ -45,11 +48,16 @@ pub struct Judou {
     segmenter: Mutex<Segmenter<'static>>,
 }
 
-// Judou contains &'static references and Mutex<Segmenter<'static>>.
-// Mutex<T> is Send+Sync when T: Send, and Segmenter<'static> is Send
-// because it only contains Vecs and &'static refs.
-unsafe impl Send for Judou {}
-unsafe impl Sync for Judou {}
+// Judou is auto Send+Sync: &'static DictData is Sync (all fields are
+// immutable slices/arrays), and Mutex<Segmenter<'static>> is Send+Sync
+// when Segmenter is Send (it only contains Vecs and &'static refs).
+// We static-assert this rather than using `unsafe impl`.
+const _: () = {
+    fn _assert_send_sync<T: Send + Sync>() {}
+    fn _check() {
+        _assert_send_sync::<Judou>();
+    }
+};
 
 impl Judou {
     /// Creates a new `Judou` instance.
@@ -63,14 +71,14 @@ impl Judou {
 
     /// Segment `input` into words and return string slices.
     pub fn segment<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<&'a str> {
-        let mut segmenter = self.segmenter.lock().unwrap();
+        let mut segmenter = self.segmenter.lock().unwrap_or_else(|e| e.into_inner());
         segmenter.segment_str(input, mode)
     }
 
     /// Segment `input` honouring the given [`SegmentOptions`], returning
     /// string slices into the original input.
     pub fn segment_with<'a>(&self, input: &'a str, opts: &SegmentOptions) -> Vec<&'a str> {
-        let mut segmenter = self.segmenter.lock().unwrap();
+        let mut segmenter = self.segmenter.lock().unwrap_or_else(|e| e.into_inner());
         segmenter.segment_str_with(input, opts)
     }
 
@@ -87,7 +95,7 @@ impl Judou {
     /// Segment `input` honouring [`SegmentOptions`] and return [`Token`]s
     /// with byte offsets into the original input.
     pub fn tokenize_with<'a>(&self, input: &'a str, opts: &SegmentOptions) -> Vec<Token<'a>> {
-        let mut segmenter = self.segmenter.lock().unwrap();
+        let mut segmenter = self.segmenter.lock().unwrap_or_else(|e| e.into_inner());
         segmenter
             .segment_with(input, opts)
             .iter()
@@ -133,7 +141,7 @@ impl Judou {
 
     /// Start building a fused pipeline.
     pub fn pipeline<'a>(&'a self, input: &'a str) -> PipelineBuilder<'a> {
-        PipelineBuilder::new(self.dict, input)
+        PipelineBuilder::new(self.dict, input).with_segmenter(&self.segmenter)
     }
 
     /// Build a fresh [`ConvertChain`] of conversion steps over the loaded

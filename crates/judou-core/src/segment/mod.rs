@@ -104,6 +104,8 @@ pub struct Segmenter<'a> {
     dag: Dag,
     route: Vec<(u32, f64)>,
     ranges: Vec<Range<usize>>,
+    /// Scratch buffer for DAG route walk (avoids per-call allocation).
+    raw_ranges: Vec<Range<usize>>,
     // Pre-computed HMM parallel arrays bridging HmmData -> HmmModel.
     hmm_keys: [Vec<u32>; NUM_STATES],
     hmm_values: [Vec<f64>; NUM_STATES],
@@ -162,6 +164,7 @@ impl<'a> Segmenter<'a> {
             dag: Dag::new(),
             route: Vec::new(),
             ranges: Vec::new(),
+            raw_ranges: Vec::new(),
             hmm_keys,
             hmm_values,
             viterbi_scratch: ViterbiScratch::new(),
@@ -225,11 +228,7 @@ impl<'a> Segmenter<'a> {
 
     /// Convenience wrapper: segment `input` honouring `opts` and return
     /// string slices.
-    pub fn segment_str_with<'s>(
-        &mut self,
-        input: &'s str,
-        opts: &SegmentOptions,
-    ) -> Vec<&'s str> {
+    pub fn segment_str_with<'s>(&mut self, input: &'s str, opts: &SegmentOptions) -> Vec<&'s str> {
         self.segment_with(input, opts);
         self.ranges.iter().map(|r| &input[r.start..r.end]).collect()
     }
@@ -247,20 +246,20 @@ impl<'a> Segmenter<'a> {
         let num_chars = self.dag.num_chars();
 
         // Walk route to collect raw word ranges.
-        let mut raw_ranges: Vec<Range<usize>> = Vec::new();
+        self.raw_ranges.clear();
         let mut char_idx: usize = 0;
         let mut byte_pos: usize = 0;
 
         while char_idx < num_chars {
             let end_byte = self.route[char_idx].0 as usize;
-            raw_ranges.push(byte_pos..end_byte);
+            self.raw_ranges.push(byte_pos..end_byte);
             char_idx = byte_to_char[end_byte] as usize;
             byte_pos = end_byte;
         }
 
         // Fast path: HMM disabled -> just copy raw ranges.
         if !use_hmm {
-            self.ranges.extend(raw_ranges.iter().cloned());
+            self.ranges.extend(self.raw_ranges.iter().cloned());
             return;
         }
 
@@ -293,22 +292,22 @@ impl<'a> Segmenter<'a> {
 
         // HMM pass: merge consecutive single-unknown-CJK ranges.
         let mut i = 0;
-        while i < raw_ranges.len() {
-            let range = &raw_ranges[i];
+        while i < self.raw_ranges.len() {
+            let range = &self.raw_ranges[i];
 
             if is_single_unknown_cjk(bytes, range) {
                 // Start of a potential OOV run.
                 let run_start = i;
                 let mut run_end = i + 1;
-                while run_end < raw_ranges.len()
-                    && is_single_unknown_cjk(bytes, &raw_ranges[run_end])
+                while run_end < self.raw_ranges.len()
+                    && is_single_unknown_cjk(bytes, &self.raw_ranges[run_end])
                 {
                     run_end += 1;
                 }
                 if run_end - run_start > 1 {
                     // Multi-char OOV run: apply Viterbi.
-                    let oov_start = raw_ranges[run_start].start;
-                    let oov_end = raw_ranges[run_end - 1].end;
+                    let oov_start = self.raw_ranges[run_start].start;
+                    let oov_end = self.raw_ranges[run_end - 1].end;
                     let oov_chars: Vec<char> = input[oov_start..oov_end].chars().collect();
                     viterbi(
                         &hmm_model,

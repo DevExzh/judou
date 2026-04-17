@@ -6,6 +6,7 @@
 //! single builder pattern. Each operation is optional.
 
 use core::ops::Range;
+use std::sync::Mutex;
 
 use crate::convert::{ConvertDirection, Converter};
 use crate::dict::DictData;
@@ -115,10 +116,13 @@ struct PipelineConfig {
 }
 
 /// Builder for composing multiple operations into a single pipeline.
+#[must_use = "a PipelineBuilder does nothing until .run() is called"]
 pub struct PipelineBuilder<'a> {
     dict: &'a DictData,
     input: &'a str,
     config: PipelineConfig,
+    /// Optional cached segmenter from Judou to avoid 640 KB HMM allocation.
+    cached_segmenter: Option<&'a Mutex<Segmenter<'static>>>,
 }
 
 impl<'a> PipelineBuilder<'a> {
@@ -132,7 +136,15 @@ impl<'a> PipelineBuilder<'a> {
                 to_traditional: false,
                 pinyin: None,
             },
+            cached_segmenter: None,
         }
+    }
+
+    /// Attach a cached `Segmenter` (behind a `Mutex`) so that the pipeline
+    /// reuses it instead of allocating a fresh one (~640 KB for HMM tables).
+    pub(crate) fn with_segmenter(mut self, seg: &'a Mutex<Segmenter<'static>>) -> Self {
+        self.cached_segmenter = Some(seg);
+        self
     }
 
     /// Enable segmentation with the given mode.
@@ -194,10 +206,15 @@ impl<'a> PipelineBuilder<'a> {
             None
         };
 
-        // Phase 1: Segmentation (still uses its own DAG pipeline).
+        // Phase 1: Segmentation — reuse cached Segmenter when available.
         let segments: Option<Vec<Range<usize>>> = config.segment.map(|mode| {
-            let mut segmenter = Segmenter::new(dict);
-            segmenter.segment(input, mode).to_vec()
+            if let Some(mutex) = self.cached_segmenter {
+                let mut seg = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                seg.segment(input, mode).to_vec()
+            } else {
+                let mut seg = Segmenter::new(dict);
+                seg.segment(input, mode).to_vec()
+            }
         });
 
         // Phase 2: Conversion (using pre-scanned chunks).
@@ -243,6 +260,7 @@ impl<'a> PipelineBuilder<'a> {
 ///
 /// Each field is `Some` only if the corresponding operation was requested.
 #[derive(Clone, Debug)]
+#[must_use = "PipelineResult contains the output; read it with .segments(), .converted(), or .pinyin()"]
 pub struct PipelineResult<'a> {
     input: &'a str,
     segments: Option<Vec<Range<usize>>>,

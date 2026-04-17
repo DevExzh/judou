@@ -14,6 +14,11 @@
 typedef struct JudouPinyin JudouPinyin;
 
 /**
+ * Opaque handle holding pinyin heteronym results (all readings per character).
+ */
+typedef struct JudouPinyinHeteronym JudouPinyinHeteronym;
+
+/**
  * Opaque handle holding segmentation results.
  */
 typedef struct JudouSegments JudouSegments;
@@ -161,6 +166,67 @@ const char *judou_pinyin_get(const struct JudouPinyin *py, uintptr_t index);
  * `py` must be a pointer returned by [`judou_pinyin`], or null.
  */
 void judou_pinyin_free(struct JudouPinyin *py);
+
+/**
+ * Return all possible pinyin readings for each character in `input`.
+ *
+ * Returns null if any argument is null or the input is not valid UTF-8.
+ * The caller owns the returned pointer and **must** free it with
+ * `judou_pinyin_heteronym_free`.
+ *
+ * # Safety
+ *
+ * - `ju` must be a valid pointer returned by [`judou_new`], or null.
+ * - `input` must be a valid null-terminated C string, or null.
+ */
+struct JudouPinyinHeteronym *judou_pinyin_heteronym(const Judou *ju, const char *input);
+
+/**
+ * Return the number of characters (outer dimension).
+ *
+ * # Safety
+ *
+ * `het` must be a valid pointer returned by [`judou_pinyin_heteronym`], or null.
+ */
+uintptr_t judou_pinyin_heteronym_len(const struct JudouPinyinHeteronym *het);
+
+/**
+ * Return the number of readings for the character at `index`.
+ *
+ * Returns 0 if `het` is null or `index` is out of bounds.
+ *
+ * # Safety
+ *
+ * `het` must be a valid pointer returned by [`judou_pinyin_heteronym`], or null.
+ */
+uintptr_t judou_pinyin_heteronym_readings_len(const struct JudouPinyinHeteronym *het,
+                                              uintptr_t index);
+
+/**
+ * Return a pointer to the reading at `(char_index, reading_index)`.
+ *
+ * The returned `*const c_char` is valid until `judou_pinyin_heteronym_free`
+ * is called. Returns null if `het` is null or either index is out of bounds.
+ *
+ * # Safety
+ *
+ * - `het` must be a valid pointer returned by [`judou_pinyin_heteronym`], or null.
+ * - The returned pointer is only valid while `het` is alive.
+ */
+const char *judou_pinyin_heteronym_get(const struct JudouPinyinHeteronym *het,
+                                       uintptr_t char_index,
+                                       uintptr_t reading_index);
+
+/**
+ * Free a `JudouPinyinHeteronym` handle.
+ *
+ * Passing a null pointer is a safe no-op.
+ *
+ * # Safety
+ *
+ * `het` must be a pointer returned by [`judou_pinyin_heteronym`], or null.
+ */
+void judou_pinyin_heteronym_free(struct JudouPinyinHeteronym *het);
 
 /**
  * Free a C string previously returned by `judou_to_simplified` or

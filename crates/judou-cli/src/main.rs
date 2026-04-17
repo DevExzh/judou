@@ -54,6 +54,10 @@ enum Commands {
         #[arg(long, default_value = "tone-mark")]
         style: PinyinStyleArg,
 
+        /// Show all possible readings for polyphonic characters
+        #[arg(long)]
+        heteronym: bool,
+
         #[command(flatten)]
         io: IoArgs,
     },
@@ -233,11 +237,25 @@ fn main() -> io::Result<()> {
             process_lines(reader, writer, |line| ju.to_traditional(line))?;
         },
 
-        Commands::Pinyin { style, io: io_args } => {
+        Commands::Pinyin {
+            style,
+            heteronym,
+            io: io_args,
+        } => {
             let reader = open_input(&io_args.input)?;
             let writer = open_output(&io_args.output)?;
-            let py_style = style.to_style();
-            process_lines(reader, writer, |line| ju.pinyin(line, py_style).join(" "))?;
+            if heteronym {
+                process_lines(reader, writer, |line| {
+                    ju.pinyin_heteronym(line)
+                        .into_iter()
+                        .map(|alts| alts.join(","))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })?;
+            } else {
+                let py_style = style.to_style();
+                process_lines(reader, writer, |line| ju.pinyin(line, py_style).join(" "))?;
+            }
         },
 
         Commands::Pipeline {
