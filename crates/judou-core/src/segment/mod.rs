@@ -14,7 +14,7 @@ pub mod mmseg;
 use core::ops::Range;
 
 use crate::dict::DictData;
-use dag::{Dag, build_dag, dp_route};
+use dag::{Dag, build_dag, dp_route, unpack_entry};
 use hmm::{
     CJK_BASE, CJK_TABLE_LEN, HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES,
     UNSEEN_EMISSION_PENALTY, ViterbiScratch, viterbi,
@@ -43,6 +43,54 @@ pub enum SegmentMode {
     /// the full word. Produces overlapping ranges, matching jieba's
     /// `cut_for_search` behavior.
     CutForSearch,
+    /// Emits every dictionary word match at every start position (jieba cut_all mode).
+    Full,
+}
+
+// ---------------------------------------------------------------------------
+// SegmentOptions
+// ---------------------------------------------------------------------------
+
+/// Options for segmentation, honoured by [`Segmenter::segment_with`]
+/// and [`crate::Judou::segment_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentOptions {
+    pub mode: SegmentMode,
+    /// When `false`, skip the HMM OOV-merge pass in `Dag` / `CutForSearch`
+    /// modes. Equivalent to jieba's `HMM=False`. Ignored by other modes.
+    pub use_hmm: bool,
+}
+
+impl Default for SegmentOptions {
+    fn default() -> Self {
+        Self {
+            mode: SegmentMode::Dag,
+            use_hmm: true,
+        }
+    }
+}
+
+impl SegmentOptions {
+    pub fn with_mode(mut self, mode: SegmentMode) -> Self {
+        self.mode = mode;
+        self
+    }
+    pub fn with_hmm(mut self, use_hmm: bool) -> Self {
+        self.use_hmm = use_hmm;
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token
+// ---------------------------------------------------------------------------
+
+/// A segmented token with its byte offsets into the original input.
+#[derive(Debug, Clone, Copy)]
+pub struct Token<'a> {
+    pub text: &'a str,
+    pub start: usize,
+    pub end: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +175,16 @@ impl<'a> Segmenter<'a> {
     /// The returned slice is valid until the next call to `segment` or
     /// `segment_str`.
     pub fn segment(&mut self, input: &str, mode: SegmentMode) -> &[Range<usize>] {
+        let opts = SegmentOptions {
+            mode,
+            use_hmm: true,
+        };
+        self.segment_with(input, &opts)
+    }
+
+    /// Segment `input` honouring `opts`, returning byte ranges into the
+    /// original string. See [`SegmentOptions`].
+    pub fn segment_with(&mut self, input: &str, opts: &SegmentOptions) -> &[Range<usize>] {
         self.ranges.clear();
 
         if input.is_empty() {
@@ -135,11 +193,14 @@ impl<'a> Segmenter<'a> {
 
         let bytes = input.as_bytes();
 
-        match mode {
-            SegmentMode::Dag => self.segment_dag(input, bytes),
+        match opts.mode {
+            SegmentMode::Dag => self.segment_dag(input, bytes, opts.use_hmm),
             SegmentMode::CutForSearch => {
-                self.segment_dag(input, bytes);
+                self.segment_dag(input, bytes, opts.use_hmm);
                 self.expand_for_search(input, bytes);
+            },
+            SegmentMode::Full => {
+                self.segment_full(bytes);
             },
             SegmentMode::Forward => {
                 forward_max_match(bytes, self.dict.seg_trie(), &mut self.ranges);
@@ -162,9 +223,20 @@ impl<'a> Segmenter<'a> {
         self.ranges.iter().map(|r| &input[r.start..r.end]).collect()
     }
 
+    /// Convenience wrapper: segment `input` honouring `opts` and return
+    /// string slices.
+    pub fn segment_str_with<'s>(
+        &mut self,
+        input: &'s str,
+        opts: &SegmentOptions,
+    ) -> Vec<&'s str> {
+        self.segment_with(input, opts);
+        self.ranges.iter().map(|r| &input[r.start..r.end]).collect()
+    }
+
     // -- DAG + DP + HMM pipeline ---------------------------------------------
 
-    fn segment_dag(&mut self, input: &str, bytes: &[u8]) {
+    fn segment_dag(&mut self, input: &str, bytes: &[u8], use_hmm: bool) {
         let trie = self.dict.seg_trie();
         let total_freq = self.dict.total_freq() as f64;
 
@@ -184,6 +256,12 @@ impl<'a> Segmenter<'a> {
             raw_ranges.push(byte_pos..end_byte);
             char_idx = byte_to_char[end_byte] as usize;
             byte_pos = end_byte;
+        }
+
+        // Fast path: HMM disabled -> just copy raw ranges.
+        if !use_hmm {
+            self.ranges.extend(raw_ranges.iter().cloned());
+            return;
         }
 
         // Build HMM model referencing pre-computed parallel arrays.
@@ -299,6 +377,36 @@ impl<'a> Segmenter<'a> {
 
             // Always emit the original word.
             self.ranges.push(range.clone());
+        }
+    }
+
+    // -- Full (cut_all) mode -------------------------------------------------
+
+    /// Emit every DAG edge as a range, matching jieba's `cut_all=True`.
+    ///
+    /// For each character position, emits every dictionary match starting
+    /// there. Positions with no dictionary match still emit their
+    /// single-character fallback edge so every character is represented.
+    fn segment_full(&mut self, bytes: &[u8]) {
+        build_dag(bytes, self.dict.seg_trie(), &mut self.dag);
+
+        let num_chars = self.dag.num_chars();
+        let byte_to_char = &self.dag.byte_to_char;
+
+        let mut byte_pos: usize = 0;
+        for ci in 0..num_chars {
+            for &packed in self.dag.edges(ci) {
+                let (end_byte, _freq) = unpack_entry(packed);
+                self.ranges.push(byte_pos..end_byte as usize);
+            }
+            // Advance byte_pos to the start of the next character.
+            // The next character start is the smallest byte offset > byte_pos
+            // whose char index is ci + 1. Walk the byte_to_char map.
+            let mut next_pos = byte_pos + 1;
+            while next_pos < byte_to_char.len() && byte_to_char[next_pos] as usize == ci {
+                next_pos += 1;
+            }
+            byte_pos = next_pos;
         }
     }
 }
@@ -680,6 +788,153 @@ mod tests {
             assert!(!slice.is_empty(), "empty segment at {:?}", r);
             // Ensure valid UTF-8 (would panic on bad slice if not).
             let _ = slice.len();
+        }
+    }
+
+    // -- Full (cut_all) mode ---------------------------------------------------
+
+    #[test]
+    fn segment_full_emits_overlaps() {
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let input = "中国人民";
+
+        let dag_count = seg.segment(input, SegmentMode::Dag).len();
+        let full_ranges: Vec<Range<usize>> = seg.segment(input, SegmentMode::Full).to_vec();
+
+        assert!(
+            full_ranges.len() > dag_count,
+            "Full mode ({}) should emit more ranges than Dag ({})",
+            full_ranges.len(),
+            dag_count
+        );
+        for r in &full_ranges {
+            let slice = &input[r.start..r.end];
+            assert!(!slice.is_empty(), "empty range {:?}", r);
+            // valid UTF-8 by virtue of not panicking.
+            let _ = slice.len();
+        }
+    }
+
+    #[test]
+    fn segment_full_every_range_valid() {
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let input = "中华人民共和国";
+        let ranges = seg.segment(input, SegmentMode::Full);
+        for r in ranges {
+            assert!(r.end > r.start, "non-empty range: {:?}", r);
+            // Slicing must not panic; result must be valid UTF-8.
+            let slice = &input[r.start..r.end];
+            assert!(!slice.is_empty());
+        }
+    }
+
+    // -- HMM toggle -----------------------------------------------------------
+
+    #[test]
+    fn segment_with_hmm_off_preserves_singletons() {
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+
+        // Try several inputs where HMM merging may or may not produce
+        // a different result. At minimum we require the invariant that
+        // `use_hmm=false` never yields *more* ranges than `use_hmm=true`.
+        let inputs = ["甲乙丙丁", "他叫小明", "李小明说", "韩冰冰去上海"];
+        let mut saw_difference = false;
+        for input in inputs {
+            let with_hmm = seg
+                .segment_with(
+                    input,
+                    &SegmentOptions {
+                        mode: SegmentMode::Dag,
+                        use_hmm: true,
+                    },
+                )
+                .len();
+            let without_hmm = seg
+                .segment_with(
+                    input,
+                    &SegmentOptions {
+                        mode: SegmentMode::Dag,
+                        use_hmm: false,
+                    },
+                )
+                .len();
+            // Without HMM can never merge, so must never emit fewer ranges
+            // than with HMM. i.e. without_hmm >= with_hmm.
+            assert!(
+                without_hmm >= with_hmm,
+                "use_hmm=false produced fewer ranges than use_hmm=true on {:?}: {} < {}",
+                input,
+                without_hmm,
+                with_hmm
+            );
+            if without_hmm != with_hmm {
+                saw_difference = true;
+            }
+        }
+        assert!(
+            saw_difference,
+            "expected at least one input to differ between HMM on and off"
+        );
+    }
+
+    #[test]
+    fn segment_options_default_equals_dag() {
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let input = "我们喜欢";
+
+        let default_ranges: Vec<Range<usize>> =
+            seg.segment_with(input, &SegmentOptions::default()).to_vec();
+        let dag_ranges: Vec<Range<usize>> = seg.segment(input, SegmentMode::Dag).to_vec();
+
+        assert_eq!(default_ranges, dag_ranges);
+    }
+
+    // -- Tokenize / byte offsets ----------------------------------------------
+
+    #[test]
+    fn tokenize_byte_offsets_consistent() {
+        use crate::Judou;
+        let ju = Judou::new();
+        let input = "我们喜欢北京烤鸭";
+        let tokens = ju.tokenize(input, SegmentMode::Dag);
+
+        assert!(!tokens.is_empty());
+        let mut last_start = 0usize;
+        for t in &tokens {
+            assert_eq!(&input[t.start..t.end], t.text);
+            assert!(t.end > t.start, "token must be non-empty: {:?}", t);
+            assert!(
+                t.start >= last_start,
+                "offsets must be non-decreasing: {} < {}",
+                t.start,
+                last_start
+            );
+            last_start = t.start;
+        }
+    }
+
+    #[test]
+    fn tokenize_with_honors_options() {
+        use crate::Judou;
+        let ju = Judou::new();
+        let input = "我们喜欢北京烤鸭";
+
+        let opts = SegmentOptions {
+            mode: SegmentMode::CutForSearch,
+            use_hmm: true,
+        };
+
+        let tokens = ju.tokenize_with(input, &opts);
+        let words = ju.segment_with(input, &opts);
+
+        assert_eq!(tokens.len(), words.len());
+        for (t, w) in tokens.iter().zip(words.iter()) {
+            assert_eq!(t.text, *w);
+            assert_eq!(&input[t.start..t.end], *w);
         }
     }
 }

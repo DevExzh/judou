@@ -23,7 +23,7 @@ pub mod trie;
 pub use convert::ConvertDirection;
 pub use pinyin::{PinyinOptions, PinyinStyle};
 pub use pipeline::{PipelineBuilder, PipelineResult};
-pub use segment::SegmentMode;
+pub use segment::{SegmentMode, SegmentOptions, Token};
 
 use convert::Converter;
 use dict::DictData;
@@ -65,6 +65,38 @@ impl Judou {
     pub fn segment<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<&'a str> {
         let mut segmenter = self.segmenter.lock().unwrap();
         segmenter.segment_str(input, mode)
+    }
+
+    /// Segment `input` honouring the given [`SegmentOptions`], returning
+    /// string slices into the original input.
+    pub fn segment_with<'a>(&self, input: &'a str, opts: &SegmentOptions) -> Vec<&'a str> {
+        let mut segmenter = self.segmenter.lock().unwrap();
+        segmenter.segment_str_with(input, opts)
+    }
+
+    /// Segment `input` and return [`Token`]s with byte offsets into the
+    /// original input.
+    pub fn tokenize<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<Token<'a>> {
+        let opts = SegmentOptions {
+            mode,
+            use_hmm: true,
+        };
+        self.tokenize_with(input, &opts)
+    }
+
+    /// Segment `input` honouring [`SegmentOptions`] and return [`Token`]s
+    /// with byte offsets into the original input.
+    pub fn tokenize_with<'a>(&self, input: &'a str, opts: &SegmentOptions) -> Vec<Token<'a>> {
+        let mut segmenter = self.segmenter.lock().unwrap();
+        segmenter
+            .segment_with(input, opts)
+            .iter()
+            .map(|r| Token {
+                text: &input[r.start..r.end],
+                start: r.start,
+                end: r.end,
+            })
+            .collect()
     }
 
     /// Convert Traditional Chinese text to Simplified Chinese.
