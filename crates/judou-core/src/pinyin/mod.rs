@@ -13,6 +13,9 @@
 //!    value `0xFFFF`) are disambiguated by context using a longest-prefix
 //!    match on the pinyin phrase trie.
 
+pub mod syllable;
+pub use syllable::PinyinSyllable;
+
 use crate::dict::DictData;
 use crate::trie::DATrie;
 

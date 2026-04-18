@@ -24,7 +24,7 @@ pub use convert::{
     ConvertDirection,
     chain::{ConvertChain, ConvertStep},
 };
-pub use pinyin::{PinyinOptions, PinyinStyle};
+pub use pinyin::{PinyinOptions, PinyinStyle, PinyinSyllable};
 pub use pipeline::{PipelineBuilder, PipelineResult};
 pub use segment::{SegmentMode, SegmentOptions, Token};
 
