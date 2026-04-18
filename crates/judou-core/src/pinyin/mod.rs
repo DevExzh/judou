@@ -526,11 +526,8 @@ impl<'a> PinyinConverter<'a> {
         let static_syllables: &'static [String] = DictData::global().syllables();
         let syl_static = |idx: u16| -> &'static str {
             let i = idx as usize;
-            if i < static_syllables.len() {
-                &static_syllables[i]
-            } else {
-                "?"
-            }
+            debug_assert!(i < static_syllables.len(), "syllable idx OOB");
+            static_syllables[i].as_str()
         };
 
         let bytes = input.as_bytes();
@@ -607,21 +604,23 @@ impl<'a> PinyinConverter<'a> {
                 if syllable_idx == POLYPHONIC {
                     let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
                     let consumed_chars: Vec<char> = input[pos..pos + consumed].chars().collect();
-                    for (i, syl) in syllables.iter().enumerate() {
+                    for (i, syl) in syllables.into_iter().enumerate() {
                         // `disambiguate_phrase` returns owned Strings
                         // carved from the syllable table. Try to re-find
                         // the source `&'static str` so we can borrow.
+                        let found = static_syllables
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| t.as_str() == syl.as_str());
                         let (borrowed_view, idx_opt): (PinyinSyllable<'static>, Option<u16>) =
-                            static_syllables
-                                .iter()
-                                .enumerate()
-                                .find(|(_, t)| t.as_str() == syl.as_str())
-                                .map(|(ti, t)| {
+                            match found {
+                                Some((ti, t)) => {
                                     (PinyinSyllable::borrowed(t.as_str()), Some(ti as u16))
-                                })
-                                .unwrap_or_else(|| (PinyinSyllable::owned(syl.clone()), None));
+                                },
+                                None => (PinyinSyllable::owned(syl.clone()), None),
+                            };
                         result.push(borrowed_view);
-                        shadow.push(syl.clone());
+                        shadow.push(syl);
                         input_chars.push(if i < consumed_chars.len() {
                             consumed_chars[i]
                         } else {
@@ -659,6 +658,8 @@ impl<'a> PinyinConverter<'a> {
         }
 
         // Apply sandhi on the shadow buffer.
+        debug_assert_eq!(result.len(), shadow.len());
+        debug_assert_eq!(shadow.len(), natural_idx.len());
         apply_tone_sandhi(&mut shadow, &input_chars);
 
         // Merge: any slot where sandhi changed the string must be owned.
@@ -681,6 +682,8 @@ impl<'a> PinyinConverter<'a> {
                 },
             }
         }
+        debug_assert_eq!(result.len(), shadow.len());
+        debug_assert_eq!(shadow.len(), natural_idx.len());
 
         result
     }
@@ -694,15 +697,10 @@ impl<'a> PinyinConverter<'a> {
         input: &str,
     ) -> Vec<Vec<PinyinSyllable<'static>>> {
         let static_syllables: &'static [String] = DictData::global().syllables();
-        let static_syllable_refs: Vec<&'static str> =
-            static_syllables.iter().map(|s| s.as_str()).collect();
         let syl_static = |idx: u16| -> &'static str {
             let i = idx as usize;
-            if i < static_syllables.len() {
-                &static_syllables[i]
-            } else {
-                "?"
-            }
+            debug_assert!(i < static_syllables.len(), "syllable idx OOB");
+            static_syllables[i].as_str()
         };
 
         let bytes = input.as_bytes();
@@ -735,7 +733,7 @@ impl<'a> PinyinConverter<'a> {
                 if syllable_idx == POLYPHONIC {
                     if let Some(readings) = self
                         .char_trie
-                        .all_readings_for_char(ch, &static_syllable_refs)
+                        .all_readings_for_char(ch, &self.syllable_refs)
                     {
                         // `readings` are owned Strings carved from the
                         // syllable table entries; we convert them by
@@ -745,10 +743,10 @@ impl<'a> PinyinConverter<'a> {
                         let row: Vec<PinyinSyllable<'static>> = readings
                             .into_iter()
                             .map(|s| {
-                                static_syllable_refs
+                                static_syllables
                                     .iter()
-                                    .find(|t| **t == s.as_str())
-                                    .map(|t| PinyinSyllable::borrowed(*t))
+                                    .find(|t| t.as_str() == s.as_str())
+                                    .map(|t| PinyinSyllable::borrowed(t.as_str()))
                                     .unwrap_or_else(|| PinyinSyllable::owned(s))
                             })
                             .collect();
@@ -756,10 +754,10 @@ impl<'a> PinyinConverter<'a> {
                     } else {
                         let resolved = self.disambiguate(input, pos, ch);
                         // Try to borrow if it matches a stored syllable.
-                        let sy = static_syllable_refs
+                        let sy = static_syllables
                             .iter()
-                            .find(|t| **t == resolved.as_str())
-                            .map(|t| PinyinSyllable::borrowed(*t))
+                            .find(|t| t.as_str() == resolved.as_str())
+                            .map(|t| PinyinSyllable::borrowed(t.as_str()))
                             .unwrap_or_else(|| PinyinSyllable::owned(resolved));
                         result.push(vec![sy]);
                     }
@@ -769,15 +767,15 @@ impl<'a> PinyinConverter<'a> {
             } else {
                 if let Some(readings) = self
                     .char_trie
-                    .all_readings_for_char(ch, &static_syllable_refs)
+                    .all_readings_for_char(ch, &self.syllable_refs)
                 {
                     let row: Vec<PinyinSyllable<'static>> = readings
                         .into_iter()
                         .map(|s| {
-                            static_syllable_refs
+                            static_syllables
                                 .iter()
-                                .find(|t| **t == s.as_str())
-                                .map(|t| PinyinSyllable::borrowed(*t))
+                                .find(|t| t.as_str() == s.as_str())
+                                .map(|t| PinyinSyllable::borrowed(t.as_str()))
                                 .unwrap_or_else(|| PinyinSyllable::owned(s))
                         })
                         .collect();
@@ -1661,7 +1659,7 @@ mod ref_tests {
         let conv = PinyinConverter::new(DictData::global());
         let out = conv.convert_ref("好", PinyinStyle::ToneMark);
         assert_eq!(out.len(), 1);
-        assert!(matches!(out[0].clone().into_cow(), std::borrow::Cow::Borrowed(_)));
+        assert!(out[0].is_borrowed());
         assert_eq!(out[0].as_str(), "hǎo");
     }
 }
