@@ -250,6 +250,55 @@ fn bench_simd(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
+//  v0.2 pinyin_ref vs pinyin owned
+// ---------------------------------------------------------------------------
+
+fn bench_pinyin_vs_pinyin_ref(c: &mut Criterion) {
+    let ju = Judou::new();
+    let input = "中国人民银行".repeat(1024);
+    let mut g = c.benchmark_group("pinyin_tonemark");
+    g.bench_function("pinyin_owned", |b| {
+        b.iter(|| ju.pinyin(&input, PinyinStyle::ToneMark))
+    });
+    g.bench_function("pinyin_ref", |b| {
+        b.iter(|| ju.pinyin_ref(&input, PinyinStyle::ToneMark))
+    });
+    g.finish();
+}
+
+// ---------------------------------------------------------------------------
+//  v0.2 threaded segmentation scaling
+// ---------------------------------------------------------------------------
+
+fn bench_segment_threaded(c: &mut Criterion) {
+    use std::sync::Arc;
+    use std::thread;
+    let ju = Arc::new(Judou::new());
+    let input: &'static str = "中国人民银行中国人民银行中国人民银行";
+    let mut g = c.benchmark_group("segment_threaded");
+    for threads in [1usize, 2, 4, 8] {
+        g.bench_function(format!("threads_{threads}"), |b| {
+            b.iter(|| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        let j = Arc::clone(&ju);
+                        thread::spawn(move || {
+                            for _ in 0..64 {
+                                let _ = j.segment(input, SegmentMode::Dag);
+                            }
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap();
+                }
+            })
+        });
+    }
+    g.finish();
+}
+
+// ---------------------------------------------------------------------------
 //  Criterion harness
 // ---------------------------------------------------------------------------
 
@@ -260,5 +309,7 @@ criterion_group!(
     bench_pinyin,
     bench_pipeline,
     bench_simd,
+    bench_pinyin_vs_pinyin_ref,
+    bench_segment_threaded,
 );
 criterion_main!(benches);

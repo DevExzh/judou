@@ -254,7 +254,13 @@ fn main() -> io::Result<()> {
                 })?;
             } else {
                 let py_style = style.to_style();
-                process_lines(reader, writer, |line| ju.pinyin(line, py_style).join(" "))?;
+                process_lines(reader, writer, |line| {
+                    ju.pinyin_ref(line, py_style)
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })?;
             }
         },
 

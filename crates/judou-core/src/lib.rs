@@ -7,9 +7,19 @@
 //!
 //! let ju = Judou::new();
 //!
+//! // Eager APIs (v0.1-compatible)
 //! let words = ju.segment("我们喜欢北京烤鸭", SegmentMode::Dag);
-//! let simplified = ju.to_simplified("記憶體容量");
 //! let pinyin = ju.pinyin("中国人", PinyinStyle::ToneMark);
+//!
+//! // New in v0.2: streaming + zero-alloc pinyin
+//! let first_two: Vec<&str> = ju
+//!     .segment_iter("我们喜欢北京烤鸭", SegmentMode::Dag)
+//!     .take(2)
+//!     .collect();
+//!
+//! // ToneMark syllables borrow from the embedded dictionary.
+//! let syls = ju.pinyin_ref("中国人", PinyinStyle::ToneMark);
+//! assert_eq!(syls[0].as_str(), "zhōng");
 //! ```
 
 pub mod convert;
