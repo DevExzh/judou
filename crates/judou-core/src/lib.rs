@@ -103,6 +103,62 @@ impl Judou {
             .collect()
     }
 
+    /// Segment `input` lazily, returning a streaming iterator of string
+    /// slices. The iterator holds a pooled segmenter guard which is
+    /// returned to the pool when the iterator is dropped. Supports
+    /// early termination via `.take(n)`.
+    pub fn segment_iter<'a>(
+        &'a self,
+        input: &'a str,
+        mode: SegmentMode,
+    ) -> crate::segment::iter::SegmentIter<'a> {
+        let mut guard = self.pool.acquire();
+        let opts = SegmentOptions { mode, ..Default::default() };
+        guard.segment_with(input, &opts);
+        let ranges = guard.take_ranges();
+        crate::segment::iter::SegmentIter::new(guard, input, ranges)
+    }
+
+    /// Like [`Self::segment_iter`] but honours a full [`SegmentOptions`].
+    pub fn segment_iter_with<'a>(
+        &'a self,
+        input: &'a str,
+        opts: &SegmentOptions,
+    ) -> crate::segment::iter::SegmentIter<'a> {
+        let mut guard = self.pool.acquire();
+        guard.segment_with(input, opts);
+        let ranges = guard.take_ranges();
+        crate::segment::iter::SegmentIter::new(guard, input, ranges)
+    }
+
+    /// Tokenize `input` lazily, returning a streaming iterator of
+    /// [`Token`]s with byte offsets. The iterator holds a pooled
+    /// segmenter guard which is returned to the pool when the iterator
+    /// is dropped. Supports early termination via `.take(n)`.
+    pub fn tokenize_iter<'a>(
+        &'a self,
+        input: &'a str,
+        mode: SegmentMode,
+    ) -> crate::segment::iter::TokenIter<'a> {
+        let mut guard = self.pool.acquire();
+        let opts = SegmentOptions { mode, ..Default::default() };
+        guard.segment_with(input, &opts);
+        let ranges = guard.take_ranges();
+        crate::segment::iter::TokenIter::new(guard, input, ranges)
+    }
+
+    /// Like [`Self::tokenize_iter`] but honours a full [`SegmentOptions`].
+    pub fn tokenize_iter_with<'a>(
+        &'a self,
+        input: &'a str,
+        opts: &SegmentOptions,
+    ) -> crate::segment::iter::TokenIter<'a> {
+        let mut guard = self.pool.acquire();
+        guard.segment_with(input, opts);
+        let ranges = guard.take_ranges();
+        crate::segment::iter::TokenIter::new(guard, input, ranges)
+    }
+
     /// Convert Traditional Chinese text to Simplified Chinese.
     pub fn to_simplified(&self, input: &str) -> String {
         Converter::new(self.dict, ConvertDirection::ToSimplified).convert(input)

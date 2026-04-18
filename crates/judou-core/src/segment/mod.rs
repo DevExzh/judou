@@ -9,6 +9,7 @@
 
 pub mod dag;
 pub mod hmm;
+pub(crate) mod iter;
 pub mod mmseg;
 pub(crate) mod pool;
 
@@ -232,6 +233,12 @@ impl<'a> Segmenter<'a> {
     pub fn segment_str_with<'s>(&mut self, input: &'s str, opts: &SegmentOptions) -> Vec<&'s str> {
         self.segment_with(input, opts);
         self.ranges.iter().map(|r| &input[r.start..r.end]).collect()
+    }
+
+    /// Move out the internal `ranges` buffer. The segmenter retains an
+    /// empty `Vec` in its place. Called by streaming iterators.
+    pub(crate) fn take_ranges(&mut self) -> Vec<core::ops::Range<usize>> {
+        core::mem::take(&mut self.ranges)
     }
 
     // -- DAG + DP + HMM pipeline ---------------------------------------------
