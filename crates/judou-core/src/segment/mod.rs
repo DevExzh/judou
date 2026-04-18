@@ -29,6 +29,7 @@ use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
 
 /// Selects the segmentation algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SegmentMode {
     /// DAG + dynamic programming + HMM for OOV runs (jieba-style).
     Dag,
@@ -56,6 +57,7 @@ pub enum SegmentMode {
 /// Options for segmentation, honoured by [`Segmenter::segment_with`]
 /// and [`crate::Judou::segment_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SegmentOptions {
     pub mode: SegmentMode,
     /// When `false`, skip the HMM OOV-merge pass in `Dag` / `CutForSearch`
@@ -89,7 +91,9 @@ impl SegmentOptions {
 
 /// A segmented token with its byte offsets into the original input.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Token<'a> {
+    #[cfg_attr(feature = "serde", serde(borrow))]
     pub text: &'a str,
     pub start: usize,
     pub end: usize,

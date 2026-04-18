@@ -38,6 +38,7 @@ const POLYPHONIC: u16 = 0xFFFF;
 
 /// The output style for pinyin syllables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PinyinStyle {
     /// Unicode tone marks on vowels (e.g., "zhong1" -> "zhōng").
     ToneMark,
@@ -72,6 +73,7 @@ pub enum PinyinStyle {
 /// neutral-tone suffixing, strict initials (pypinyin-compat), and
 /// heteronym expansion. See [`PinyinConverter::convert_with`].
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PinyinOptions {
     /// Output style for each syllable. Default: [`PinyinStyle::ToneMark`].
     pub style: PinyinStyle,
