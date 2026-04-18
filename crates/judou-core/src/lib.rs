@@ -123,7 +123,10 @@ impl Judou {
         mode: SegmentMode,
     ) -> crate::segment::iter::SegmentIter<'a> {
         let mut guard = self.pool.acquire();
-        let opts = SegmentOptions { mode, ..Default::default() };
+        let opts = SegmentOptions {
+            mode,
+            ..Default::default()
+        };
         guard.segment_with(input, &opts);
         let ranges = guard.take_ranges();
         crate::segment::iter::SegmentIter::new(guard, input, ranges)
@@ -151,7 +154,10 @@ impl Judou {
         mode: SegmentMode,
     ) -> crate::segment::iter::TokenIter<'a> {
         let mut guard = self.pool.acquire();
-        let opts = SegmentOptions { mode, ..Default::default() };
+        let opts = SegmentOptions {
+            mode,
+            ..Default::default()
+        };
         guard.segment_with(input, &opts);
         let ranges = guard.take_ranges();
         crate::segment::iter::TokenIter::new(guard, input, ranges)

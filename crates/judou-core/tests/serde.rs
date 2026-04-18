@@ -22,7 +22,11 @@ fn enums_use_external_tag_names() {
 
 #[test]
 fn token_and_options_roundtrip() {
-    let t = Token { text: "hi", start: 0, end: 2 };
+    let t = Token {
+        text: "hi",
+        start: 0,
+        end: 2,
+    };
     let j = serde_json::to_string(&t).unwrap();
     assert!(j.contains("\"text\":\"hi\""));
     let back: Token<'_> = serde_json::from_str(&j).unwrap();

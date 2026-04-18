@@ -6,8 +6,10 @@ fn tonemark_syllables_are_borrowed() {
     let out: Vec<PinyinSyllable<'static>> = ju.pinyin_ref("中国人", PinyinStyle::ToneMark);
     assert_eq!(out.len(), 3);
     for s in &out {
-        assert!(matches!(s.clone().into_cow(), std::borrow::Cow::Borrowed(_)),
-                "ToneMark should borrow for {s}");
+        assert!(
+            matches!(s.clone().into_cow(), std::borrow::Cow::Borrowed(_)),
+            "ToneMark should borrow for {s}"
+        );
     }
     let flat: Vec<String> = out.iter().map(|s| s.to_string()).collect();
     assert_eq!(flat, vec!["zhōng", "guó", "rén"]);
@@ -18,8 +20,10 @@ fn plain_syllables_are_owned() {
     let ju = Judou::new();
     let out = ju.pinyin_ref("中国", PinyinStyle::Plain);
     for s in &out {
-        assert!(matches!(s.clone().into_cow(), std::borrow::Cow::Owned(_)),
-                "Plain must own (tone-stripped)");
+        assert!(
+            matches!(s.clone().into_cow(), std::borrow::Cow::Owned(_)),
+            "Plain must own (tone-stripped)"
+        );
     }
 }
 

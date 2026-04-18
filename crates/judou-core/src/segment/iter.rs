@@ -27,7 +27,12 @@ impl<'a> SegmentIter<'a> {
         input: &'a str,
         ranges: Vec<Range<usize>>,
     ) -> Self {
-        Self { _guard: guard, input, ranges, idx: 0 }
+        Self {
+            _guard: guard,
+            input,
+            ranges,
+            idx: 0,
+        }
     }
 }
 
@@ -69,7 +74,12 @@ impl<'a> TokenIter<'a> {
         input: &'a str,
         ranges: Vec<Range<usize>>,
     ) -> Self {
-        Self { _guard: guard, input, ranges, idx: 0 }
+        Self {
+            _guard: guard,
+            input,
+            ranges,
+            idx: 0,
+        }
     }
 }
 

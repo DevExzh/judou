@@ -74,10 +74,7 @@ fn threaded_parity() {
             let exp = expected.clone();
             thread::spawn(move || {
                 for _ in 0..200 {
-                    assert_eq!(
-                        j.segment("中国人民银行中国人民银行", SegmentMode::Dag),
-                        exp
-                    );
+                    assert_eq!(j.segment("中国人民银行中国人民银行", SegmentMode::Dag), exp);
                 }
             })
         })

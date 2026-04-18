@@ -26,6 +26,9 @@ fn tokenize_iter_matches_tokenize() {
 #[test]
 fn segment_iter_is_lazy_take() {
     let ju = Judou::new();
-    let v: Vec<&str> = ju.segment_iter("我们喜欢北京烤鸭", SegmentMode::Dag).take(2).collect();
+    let v: Vec<&str> = ju
+        .segment_iter("我们喜欢北京烤鸭", SegmentMode::Dag)
+        .take(2)
+        .collect();
     assert_eq!(v.len(), 2);
 }

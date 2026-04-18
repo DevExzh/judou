@@ -494,7 +494,7 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
     // The trie values region already has num_values * 4 bytes of offset values.
     // We need to adjust each offset by adding num_values * 4 (the size of the
     // offset table that precedes the actual data in vals).
-    let offset_base = trie_data.num_values as u32 * 4;
+    let offset_base = trie_data.num_values * 4;
     // Fix up the stored offsets.
     for i in 0..trie_data.num_values as usize {
         let start = i * 4;
@@ -571,7 +571,7 @@ fn build_pinyin_phrases(
 
     // Same approach as pinyin chars: embed phrase_data in trie's vals region.
     let mut trie_data = build_datrie(&entries);
-    let offset_base = trie_data.num_values as u32 * 4;
+    let offset_base = trie_data.num_values * 4;
     for i in 0..trie_data.num_values as usize {
         let start = i * 4;
         let old_offset = u32::from_le_bytes([

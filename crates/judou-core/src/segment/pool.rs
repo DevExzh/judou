@@ -19,18 +19,31 @@ impl SegmenterPool {
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(2, 32);
-        Self { queue: ArrayQueue::new(cap), dict }
+        Self {
+            queue: ArrayQueue::new(cap),
+            dict,
+        }
     }
 
     pub(crate) fn acquire(&self) -> PooledSegmenter<'_> {
-        let seg = self.queue.pop().unwrap_or_else(|| Segmenter::new(self.dict));
-        PooledSegmenter { inner: ManuallyDrop::new(seg), home: self }
+        let seg = self
+            .queue
+            .pop()
+            .unwrap_or_else(|| Segmenter::new(self.dict));
+        PooledSegmenter {
+            inner: ManuallyDrop::new(seg),
+            home: self,
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize { self.queue.len() }
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
     #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize { self.queue.capacity() }
+    pub(crate) fn capacity(&self) -> usize {
+        self.queue.capacity()
+    }
 }
 
 pub(crate) struct PooledSegmenter<'a> {
@@ -40,11 +53,15 @@ pub(crate) struct PooledSegmenter<'a> {
 
 impl<'a> Deref for PooledSegmenter<'a> {
     type Target = Segmenter<'static>;
-    fn deref(&self) -> &Self::Target { &self.inner }
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl<'a> DerefMut for PooledSegmenter<'a> {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.inner }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
 }
 
 impl<'a> Drop for PooledSegmenter<'a> {
