@@ -6,11 +6,11 @@
 //! single builder pattern. Each operation is optional.
 
 use core::ops::Range;
-use std::sync::Mutex;
 
 use crate::convert::{ConvertDirection, Converter};
 use crate::dict::DictData;
 use crate::pinyin::{PinyinConverter, PinyinStyle};
+use crate::segment::pool::SegmenterPool;
 use crate::segment::{SegmentMode, Segmenter};
 
 // ---------------------------------------------------------------------------
@@ -121,8 +121,10 @@ pub struct PipelineBuilder<'a> {
     dict: &'a DictData,
     input: &'a str,
     config: PipelineConfig,
-    /// Optional cached segmenter from Judou to avoid 640 KB HMM allocation.
-    cached_segmenter: Option<&'a Mutex<Segmenter<'static>>>,
+    /// Optional cached segmenter pool from Judou to avoid 640 KB HMM
+    /// allocation. When `None`, we fall back to constructing a fresh
+    /// `Segmenter` (preserves standalone `PipelineBuilder::new` behaviour).
+    cached_pool: Option<&'a SegmenterPool>,
 }
 
 impl<'a> PipelineBuilder<'a> {
@@ -136,14 +138,15 @@ impl<'a> PipelineBuilder<'a> {
                 to_traditional: false,
                 pinyin: None,
             },
-            cached_segmenter: None,
+            cached_pool: None,
         }
     }
 
-    /// Attach a cached `Segmenter` (behind a `Mutex`) so that the pipeline
-    /// reuses it instead of allocating a fresh one (~640 KB for HMM tables).
-    pub(crate) fn with_segmenter(mut self, seg: &'a Mutex<Segmenter<'static>>) -> Self {
-        self.cached_segmenter = Some(seg);
+    /// Attach a cached `SegmenterPool` so that the pipeline reuses a
+    /// pooled segmenter instead of allocating a fresh one (~640 KB for
+    /// HMM tables).
+    pub(crate) fn with_pool(mut self, pool: &'a SegmenterPool) -> Self {
+        self.cached_pool = Some(pool);
         self
     }
 
@@ -206,10 +209,10 @@ impl<'a> PipelineBuilder<'a> {
             None
         };
 
-        // Phase 1: Segmentation — reuse cached Segmenter when available.
+        // Phase 1: Segmentation — reuse pooled Segmenter when available.
         let segments: Option<Vec<Range<usize>>> = config.segment.map(|mode| {
-            if let Some(mutex) = self.cached_segmenter {
-                let mut seg = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pool) = self.cached_pool {
+                let mut seg = pool.acquire();
                 seg.segment(input, mode).to_vec()
             } else {
                 let mut seg = Segmenter::new(dict);

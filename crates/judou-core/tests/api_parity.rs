@@ -60,3 +60,29 @@ fn pinyin_parity() {
         assert_eq!(a, b, "non-determinism for style {:?}", s);
     }
 }
+
+use std::sync::Arc;
+use std::thread;
+
+#[test]
+fn threaded_parity() {
+    let ju = Arc::new(Judou::new());
+    let expected = ju.segment("中国人民银行中国人民银行", SegmentMode::Dag);
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let j = Arc::clone(&ju);
+            let exp = expected.clone();
+            thread::spawn(move || {
+                for _ in 0..200 {
+                    assert_eq!(
+                        j.segment("中国人民银行中国人民银行", SegmentMode::Dag),
+                        exp
+                    );
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
