@@ -6,9 +6,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+serde_json = "1"
+
+[features]
+default = []
+serde = ["dep:serde"]
 
 [[bench]]
 name = "throughput"
