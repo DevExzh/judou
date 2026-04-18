@@ -445,6 +445,356 @@ impl<'a> PinyinConverter<'a> {
             .collect()
     }
 
+    // -----------------------------------------------------------------------
+    // Borrowed (`PinyinSyllable`) conversion surface
+    //
+    // These methods mirror `convert` / `convert_with` / `convert_heteronym*`
+    // but return `Vec<PinyinSyllable<'static>>` instead of `Vec<String>`.
+    // For `PinyinStyle::ToneMark` they borrow syllable strings directly from
+    // the global dictionary (`DictData::global().syllables()`), giving a
+    // zero-copy fast path for the common case. For every other style the
+    // output is allocation-identical to the legacy path: we route through
+    // the existing owned-String implementation and wrap in `Cow::Owned`.
+    //
+    // The `'static` return lifetime is sound because the syllable store
+    // lives in `OnceLock`-cached, `include_bytes!`-backed memory for the
+    // life of the process (see `DictData::global`). All `Judou` / pipeline
+    // call sites construct `PinyinConverter` from that same global, so the
+    // borrowed strings outlive any reasonable caller.
+    // -----------------------------------------------------------------------
+
+    /// Convert input to pinyin as borrowed syllables.
+    ///
+    /// For [`PinyinStyle::ToneMark`] the returned syllables borrow from the
+    /// process-global syllable table and allocate nothing beyond the outer
+    /// `Vec`. For all other styles the output is owned.
+    pub fn convert_ref(&self, input: &str, style: PinyinStyle) -> Vec<PinyinSyllable<'static>> {
+        let opts = PinyinOptions {
+            style,
+            ..PinyinOptions::default()
+        };
+        self.convert_ref_with(input, &opts)
+    }
+
+    /// Convert input to pinyin as borrowed syllables, honouring options.
+    ///
+    /// See [`Self::convert_ref`] for borrow-vs-own semantics.
+    pub fn convert_ref_with(
+        &self,
+        input: &str,
+        opts: &PinyinOptions,
+    ) -> Vec<PinyinSyllable<'static>> {
+        if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
+            self.convert_tonemark_borrowed(input)
+        } else {
+            self.convert_with(input, opts)
+                .into_iter()
+                .map(PinyinSyllable::owned)
+                .collect()
+        }
+    }
+
+    /// Heteronym mode returning borrowed syllables. The implicit style is
+    /// `ToneMark`, so this takes the borrowed fast path.
+    pub fn convert_heteronym_ref(&self, input: &str) -> Vec<Vec<PinyinSyllable<'static>>> {
+        self.convert_heteronym_tonemark_borrowed(input)
+    }
+
+    /// Heteronym mode with options. ToneMark takes the borrowed fast path;
+    /// other styles are owned.
+    pub fn convert_heteronym_ref_with(
+        &self,
+        input: &str,
+        opts: &PinyinOptions,
+    ) -> Vec<Vec<PinyinSyllable<'static>>> {
+        if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
+            self.convert_heteronym_tonemark_borrowed(input)
+        } else {
+            self.convert_heteronym_with(input, opts)
+                .into_iter()
+                .map(|row| row.into_iter().map(PinyinSyllable::owned).collect())
+                .collect()
+        }
+    }
+
+    /// ToneMark borrowed hot loop. Mirrors [`Self::convert_raw`] but emits
+    /// `PinyinSyllable<'static>` borrowing from `DictData::global()` when
+    /// the output slot is byte-identical to a stored syllable. Slots
+    /// mutated by tone sandhi (不/一) are owned.
+    fn convert_tonemark_borrowed(&self, input: &str) -> Vec<PinyinSyllable<'static>> {
+        // Source of `'static` syllable strings.
+        let static_syllables: &'static [String] = DictData::global().syllables();
+        let syl_static = |idx: u16| -> &'static str {
+            let i = idx as usize;
+            if i < static_syllables.len() {
+                &static_syllables[i]
+            } else {
+                "?"
+            }
+        };
+
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut pos: usize = 0;
+
+        // Parallel buffers: result (borrowed/owned Cow) and shadow (owned
+        // String) to feed `apply_tone_sandhi`. We keep `natural_idx`
+        // telling us the syllable index (if any) each slot was borrowed
+        // from, so after sandhi we can detect which slots got mutated and
+        // swap only those to owned.
+        let mut result: Vec<PinyinSyllable<'static>> = Vec::with_capacity(input.len() / 2);
+        let mut shadow: Vec<String> = Vec::with_capacity(input.len() / 2);
+        let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
+        // Some(idx) = slot borrows syllable #idx from the global table;
+        // None   = passthrough slot (never touched by sandhi, always owned).
+        let mut natural_idx: Vec<Option<u16>> = Vec::with_capacity(input.len() / 2);
+
+        while pos < len {
+            // --- ASCII fast lane ---
+            let skip = crate::simd::ascii_skip(&bytes[pos..]);
+            if skip > 0 {
+                for i in 0..skip {
+                    let s = &input[pos + i..pos + i + 1];
+                    result.push(PinyinSyllable::owned(s.to_owned()));
+                    shadow.push(s.to_owned());
+                    input_chars.push(bytes[pos + i] as char);
+                    natural_idx.push(None);
+                }
+                pos += skip;
+                continue;
+            }
+
+            let ch = match input[pos..].chars().next() {
+                Some(c) => c,
+                None => break,
+            };
+            let ch_len = ch.len_utf8();
+            let cp = ch as u32;
+
+            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                // Multi-char phrase match at this position.
+                let tail = &bytes[pos..];
+                if let Some((matched_len, value_bytes)) =
+                    self.phrase_trie.longest_prefix_match(tail)
+                    && matched_len > ch_len
+                {
+                    let char_count = input[pos..pos + matched_len].chars().count();
+                    let indices = self
+                        .phrase_trie
+                        .get_phrase_pinyin_indices(value_bytes, char_count);
+                    if !indices.is_empty() {
+                        let consumed_chars: Vec<char> =
+                            input[pos..pos + matched_len].chars().collect();
+                        for (i, &idx) in indices.iter().enumerate() {
+                            let s_static = syl_static(idx);
+                            result.push(PinyinSyllable::borrowed(s_static));
+                            shadow.push(s_static.to_owned());
+                            input_chars.push(if i < consumed_chars.len() {
+                                consumed_chars[i]
+                            } else {
+                                ch
+                            });
+                            natural_idx.push(Some(idx));
+                        }
+                        pos += matched_len;
+                        continue;
+                    }
+                }
+
+                let tbl_idx = (cp - CJK_BASE) as usize;
+                let syllable_idx = self.flat_table[tbl_idx];
+
+                if syllable_idx == POLYPHONIC {
+                    let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
+                    let consumed_chars: Vec<char> = input[pos..pos + consumed].chars().collect();
+                    for (i, syl) in syllables.iter().enumerate() {
+                        // `disambiguate_phrase` returns owned Strings
+                        // carved from the syllable table. Try to re-find
+                        // the source `&'static str` so we can borrow.
+                        let (borrowed_view, idx_opt): (PinyinSyllable<'static>, Option<u16>) =
+                            static_syllables
+                                .iter()
+                                .enumerate()
+                                .find(|(_, t)| t.as_str() == syl.as_str())
+                                .map(|(ti, t)| {
+                                    (PinyinSyllable::borrowed(t.as_str()), Some(ti as u16))
+                                })
+                                .unwrap_or_else(|| (PinyinSyllable::owned(syl.clone()), None));
+                        result.push(borrowed_view);
+                        shadow.push(syl.clone());
+                        input_chars.push(if i < consumed_chars.len() {
+                            consumed_chars[i]
+                        } else {
+                            ch
+                        });
+                        natural_idx.push(idx_opt);
+                    }
+                    pos += consumed;
+                    continue;
+                } else {
+                    let s_static = syl_static(syllable_idx);
+                    result.push(PinyinSyllable::borrowed(s_static));
+                    shadow.push(s_static.to_owned());
+                    input_chars.push(ch);
+                    natural_idx.push(Some(syllable_idx));
+                }
+            } else {
+                // CJK Extension A/B and special characters.
+                if let Some(reading_idx) = self.char_trie.default_reading(ch) {
+                    let s_static = syl_static(reading_idx);
+                    result.push(PinyinSyllable::borrowed(s_static));
+                    shadow.push(s_static.to_owned());
+                    input_chars.push(ch);
+                    natural_idx.push(Some(reading_idx));
+                } else {
+                    let s = ch.to_string();
+                    result.push(PinyinSyllable::owned(s.clone()));
+                    shadow.push(s);
+                    input_chars.push(ch);
+                    natural_idx.push(None);
+                }
+            }
+
+            pos += ch_len;
+        }
+
+        // Apply sandhi on the shadow buffer.
+        apply_tone_sandhi(&mut shadow, &input_chars);
+
+        // Merge: any slot where sandhi changed the string must be owned.
+        for i in 0..result.len() {
+            let was_borrowed_from = natural_idx[i];
+            let shadow_str: &str = &shadow[i];
+            match was_borrowed_from {
+                Some(idx) => {
+                    let natural = syl_static(idx);
+                    if shadow_str != natural {
+                        // Sandhi mutated this slot — switch to owned.
+                        result[i] = PinyinSyllable::owned(shadow[i].clone());
+                    }
+                    // else: borrowed view is correct, keep it.
+                },
+                None => {
+                    // Already owned; nothing to do (shadow == stored value
+                    // for passthrough slots since sandhi only targets CJK
+                    // pinyin readings).
+                },
+            }
+        }
+
+        result
+    }
+
+    /// Heteronym borrowed hot loop. Mirrors [`Self::convert_heteronym`]
+    /// but emits `PinyinSyllable<'static>` borrowed from the global
+    /// syllable table. Heteronym mode doesn't run sandhi, so no shadow
+    /// merge is needed.
+    fn convert_heteronym_tonemark_borrowed(
+        &self,
+        input: &str,
+    ) -> Vec<Vec<PinyinSyllable<'static>>> {
+        let static_syllables: &'static [String] = DictData::global().syllables();
+        let static_syllable_refs: Vec<&'static str> =
+            static_syllables.iter().map(|s| s.as_str()).collect();
+        let syl_static = |idx: u16| -> &'static str {
+            let i = idx as usize;
+            if i < static_syllables.len() {
+                &static_syllables[i]
+            } else {
+                "?"
+            }
+        };
+
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut pos: usize = 0;
+        let mut result: Vec<Vec<PinyinSyllable<'static>>> = Vec::with_capacity(input.len() / 2);
+
+        while pos < len {
+            let skip = crate::simd::ascii_skip(&bytes[pos..]);
+            if skip > 0 {
+                for i in 0..skip {
+                    let s = input[pos + i..pos + i + 1].to_owned();
+                    result.push(vec![PinyinSyllable::owned(s)]);
+                }
+                pos += skip;
+                continue;
+            }
+
+            let ch = match input[pos..].chars().next() {
+                Some(c) => c,
+                None => break,
+            };
+            let ch_len = ch.len_utf8();
+            let cp = ch as u32;
+
+            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                let tbl_idx = (cp - CJK_BASE) as usize;
+                let syllable_idx = self.flat_table[tbl_idx];
+
+                if syllable_idx == POLYPHONIC {
+                    if let Some(readings) = self
+                        .char_trie
+                        .all_readings_for_char(ch, &static_syllable_refs)
+                    {
+                        // `readings` are owned Strings carved from the
+                        // syllable table entries; we convert them by
+                        // searching the static table. For the common case
+                        // the strings ARE the table entries — attempt an
+                        // O(N) linear match; fall back to owned.
+                        let row: Vec<PinyinSyllable<'static>> = readings
+                            .into_iter()
+                            .map(|s| {
+                                static_syllable_refs
+                                    .iter()
+                                    .find(|t| **t == s.as_str())
+                                    .map(|t| PinyinSyllable::borrowed(*t))
+                                    .unwrap_or_else(|| PinyinSyllable::owned(s))
+                            })
+                            .collect();
+                        result.push(row);
+                    } else {
+                        let resolved = self.disambiguate(input, pos, ch);
+                        // Try to borrow if it matches a stored syllable.
+                        let sy = static_syllable_refs
+                            .iter()
+                            .find(|t| **t == resolved.as_str())
+                            .map(|t| PinyinSyllable::borrowed(*t))
+                            .unwrap_or_else(|| PinyinSyllable::owned(resolved));
+                        result.push(vec![sy]);
+                    }
+                } else {
+                    result.push(vec![PinyinSyllable::borrowed(syl_static(syllable_idx))]);
+                }
+            } else {
+                if let Some(readings) = self
+                    .char_trie
+                    .all_readings_for_char(ch, &static_syllable_refs)
+                {
+                    let row: Vec<PinyinSyllable<'static>> = readings
+                        .into_iter()
+                        .map(|s| {
+                            static_syllable_refs
+                                .iter()
+                                .find(|t| **t == s.as_str())
+                                .map(|t| PinyinSyllable::borrowed(*t))
+                                .unwrap_or_else(|| PinyinSyllable::owned(s))
+                        })
+                        .collect();
+                    result.push(row);
+                } else if let Some(reading_idx) = self.char_trie.default_reading(ch) {
+                    result.push(vec![PinyinSyllable::borrowed(syl_static(reading_idx))]);
+                } else {
+                    result.push(vec![PinyinSyllable::owned(ch.to_string())]);
+                }
+            }
+
+            pos += ch_len;
+        }
+
+        result
+    }
+
     /// Convert using pre-scanned chunks (pipeline fusion path).
     ///
     /// Avoids re-scanning for ASCII/CJK boundaries by consuming the
@@ -1300,6 +1650,21 @@ pub fn to_pinyin(dict: &DictData, input: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod ref_tests {
+    use super::*;
+    use crate::dict::DictData;
+
+    #[test]
+    fn tonemark_is_borrowed_direct() {
+        let conv = PinyinConverter::new(DictData::global());
+        let out = conv.convert_ref("好", PinyinStyle::ToneMark);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].clone().into_cow(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(out[0].as_str(), "hǎo");
+    }
+}
 
 #[cfg(test)]
 mod tests {
