@@ -10,6 +10,7 @@
 pub mod dag;
 pub mod hmm;
 pub mod mmseg;
+pub(crate) mod pool;
 
 use core::ops::Range;
 
