@@ -119,24 +119,68 @@ impl Judou {
 
     /// Convert Chinese text to pinyin with the given style.
     pub fn pinyin(&self, input: &str, style: PinyinStyle) -> Vec<String> {
-        PinyinConverter::new(self.dict).convert(input, style)
+        self.pinyin_ref(input, style)
+            .into_iter()
+            .map(PinyinSyllable::into_owned)
+            .collect()
     }
 
     /// Convert Chinese text to pinyin using the given [`PinyinOptions`].
     pub fn pinyin_with(&self, input: &str, opts: &PinyinOptions) -> Vec<String> {
-        PinyinConverter::new(self.dict).convert_with(input, opts)
+        self.pinyin_ref_with(input, opts)
+            .into_iter()
+            .map(PinyinSyllable::into_owned)
+            .collect()
     }
 
     /// Convert Chinese text to pinyin, returning all possible readings
     /// for polyphonic characters. Always returns ToneMark-style readings;
     /// use [`Self::pinyin_heteronym_with`] to honour a [`PinyinOptions`].
     pub fn pinyin_heteronym(&self, input: &str) -> Vec<Vec<String>> {
-        PinyinConverter::new(self.dict).convert_heteronym(input)
+        self.pinyin_heteronym_ref(input)
+            .into_iter()
+            .map(|row| row.into_iter().map(PinyinSyllable::into_owned).collect())
+            .collect()
     }
 
     /// Heteronym mode honouring [`PinyinOptions`] (notably `opts.style`).
     pub fn pinyin_heteronym_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Vec<String>> {
-        PinyinConverter::new(self.dict).convert_heteronym_with(input, opts)
+        self.pinyin_heteronym_ref_with(input, opts)
+            .into_iter()
+            .map(|row| row.into_iter().map(PinyinSyllable::into_owned).collect())
+            .collect()
+    }
+
+    /// Convert Chinese text to pinyin, borrowing syllable strings from
+    /// the embedded dictionary for `ToneMark` style (zero allocation
+    /// per syllable in the common case).
+    pub fn pinyin_ref(&self, input: &str, style: PinyinStyle) -> Vec<PinyinSyllable<'static>> {
+        PinyinConverter::new(self.dict).convert_ref(input, style)
+    }
+
+    /// Convert Chinese text to pinyin honouring [`PinyinOptions`],
+    /// borrowing from the embedded dictionary when possible.
+    pub fn pinyin_ref_with(
+        &self,
+        input: &str,
+        opts: &PinyinOptions,
+    ) -> Vec<PinyinSyllable<'static>> {
+        PinyinConverter::new(self.dict).convert_ref_with(input, opts)
+    }
+
+    /// Heteronym mode returning borrowed syllables where possible.
+    pub fn pinyin_heteronym_ref(&self, input: &str) -> Vec<Vec<PinyinSyllable<'static>>> {
+        PinyinConverter::new(self.dict).convert_heteronym_ref(input)
+    }
+
+    /// Heteronym mode honouring [`PinyinOptions`], borrowing syllables
+    /// from the embedded dictionary when possible.
+    pub fn pinyin_heteronym_ref_with(
+        &self,
+        input: &str,
+        opts: &PinyinOptions,
+    ) -> Vec<Vec<PinyinSyllable<'static>>> {
+        PinyinConverter::new(self.dict).convert_heteronym_ref_with(input, opts)
     }
 
     /// Start building a fused pipeline.
