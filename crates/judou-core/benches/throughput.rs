@@ -257,6 +257,7 @@ fn bench_pinyin_vs_pinyin_ref(c: &mut Criterion) {
     let ju = Judou::new();
     let input = "中国人民银行".repeat(1024);
     let mut g = c.benchmark_group("pinyin_tonemark");
+    g.throughput(Throughput::Bytes(input.len() as u64));
     g.bench_function("pinyin_owned", |b| {
         b.iter(|| ju.pinyin(&input, PinyinStyle::ToneMark))
     });
