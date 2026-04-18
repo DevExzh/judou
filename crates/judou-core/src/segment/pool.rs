@@ -1,9 +1,5 @@
 // crates/judou-core/src/segment/pool.rs
 
-// Task 5 introduces the pool in isolation; Task 6 wires it into `Judou`.
-// Until then the pool is unused from non-test code, so silence dead_code.
-#![allow(dead_code)]
-
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 

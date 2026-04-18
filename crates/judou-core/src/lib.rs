@@ -41,9 +41,8 @@ use segment::pool::SegmenterPool;
 /// and can be shared freely across threads.
 pub struct Judou {
     dict: &'static DictData,
-    /// Lock-free pool of cached segmenters. Replaces the previous
-    /// `Mutex<Segmenter>` to allow true parallel segmentation across
-    /// threads without contention.
+    /// Lock-free pool of cached segmenters; scales segmentation
+    /// near-linearly up to pool capacity.
     pool: SegmenterPool,
 }
 
