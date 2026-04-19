@@ -38,7 +38,6 @@ use super::{
 /// the per-call decode/sandhi buffers that used to be fresh `Vec`s.
 /// Callers are responsible for `clear()`ing each buffer before use.
 #[derive(Default)]
-#[allow(dead_code)]
 pub(crate) struct Scratch {
     pub codepoints: Vec<u32>,
     pub indices: Vec<u16>,
