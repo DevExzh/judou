@@ -18,6 +18,8 @@ pub use syllable::PinyinSyllable;
 
 pub(crate) mod tables;
 
+pub(crate) mod gather;
+
 use crate::dict::DictData;
 use crate::trie::DATrie;
 
