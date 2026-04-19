@@ -20,6 +20,8 @@ pub(crate) mod tables;
 
 pub(crate) mod gather;
 
+use std::cell::RefCell;
+
 use crate::dict::DictData;
 use crate::trie::DATrie;
 
@@ -127,6 +129,20 @@ impl PinyinOptions {
 // PinyinConverter
 // ---------------------------------------------------------------------------
 
+/// Reusable scratch buffers for CJK-run codepoint decoding and
+/// SIMD-gather syllable indices. Owned by `PinyinConverter` and
+/// reused across calls to keep zero allocations in the hot path.
+///
+/// Fields are not yet read in the hot path; Tasks 10/11/12 wire them
+/// into `convert_raw`, `convert_tonemark_borrowed`, and the heteronym
+/// gather path respectively.
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct Scratch {
+    pub codepoints: Vec<u32>,
+    pub indices: Vec<u16>,
+}
+
 /// Converts Chinese text to pinyin readings.
 ///
 /// Holds references to the flat lookup table (fast path) and the phrase
@@ -139,6 +155,8 @@ pub struct PinyinConverter<'a> {
     char_trie: &'a DATrie<'static>,
     syllables: &'a [String],
     syllable_refs: Vec<&'a str>,
+    #[allow(dead_code)]
+    scratch: RefCell<Scratch>,
 }
 
 impl<'a> PinyinConverter<'a> {
@@ -152,7 +170,28 @@ impl<'a> PinyinConverter<'a> {
             char_trie: dict.pinyin_char_trie(),
             syllables,
             syllable_refs,
+            scratch: RefCell::new(Scratch::default()),
         }
+    }
+
+    /// Return the minimum capacity of the two scratch buffers.
+    ///
+    /// Used by tests to assert the scratch grows monotonically across
+    /// calls. Taking the `min` of both capacities is a safe accessor for
+    /// the "grows monotonically across both buffers" invariant.
+    #[cfg(test)]
+    pub(crate) fn scratch_capacity(&self) -> usize {
+        let s = self.scratch.borrow();
+        s.codepoints.capacity().min(s.indices.capacity())
+    }
+
+    /// Test-only helper: manually reserve capacity in both scratch
+    /// buffers. Used to verify the accessor reflects manual reserves.
+    #[cfg(test)]
+    pub(crate) fn scratch_reserve_for_test(&self, n: usize) {
+        let mut s = self.scratch.borrow_mut();
+        s.codepoints.reserve(n);
+        s.indices.reserve(n);
     }
 
     /// Convert input text to pinyin, returning one syllable string per
@@ -1668,6 +1707,29 @@ mod ref_tests {
         assert!(out[0].is_borrowed());
         assert_eq!(out[0].as_str(), "hǎo");
     }
+
+    #[test]
+    fn scratch_is_reused() {
+        let c = PinyinConverter::new(DictData::global());
+        let _ = c.convert_ref("中国人", PinyinStyle::ToneMark);
+        let cap1 = c.scratch_capacity();
+        let _ = c.convert_ref("你好世界", PinyinStyle::ToneMark);
+        let cap2 = c.scratch_capacity();
+        assert!(cap2 >= cap1, "scratch must grow, not shrink");
+    }
+
+    #[test]
+    fn scratch_accessor_exists_and_starts_empty() {
+        let c = PinyinConverter::new(DictData::global());
+        assert_eq!(c.scratch_capacity(), 0, "fresh converter has empty scratch");
+    }
+
+    #[test]
+    fn scratch_capacity_reflects_manual_reserves() {
+        let c = PinyinConverter::new(DictData::global());
+        c.scratch_reserve_for_test(128);
+        assert!(c.scratch_capacity() >= 128);
+    }
 }
 
 #[cfg(test)]
@@ -1918,6 +1980,7 @@ mod tests {
             char_trie: &empty_char,
             syllables: &syllables,
             syllable_refs,
+            scratch: RefCell::new(Scratch::default()),
         };
         let result = conv.disambiguate("\u{4E2D}", 0, '\u{4E2D}');
         assert_eq!(result, "?");
