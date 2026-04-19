@@ -919,7 +919,13 @@ impl<'a> PinyinConverter<'a> {
         let mut pos: usize = 0;
         let mut result: Vec<Vec<PinyinSyllable<'static>>> = Vec::with_capacity(input.len() / 2);
 
+        // Per-run byte offsets within `input` for each codepoint collected
+        // into the scratch buffer. Cleared & reused across runs. Lives
+        // outside the loop so its allocation is amortized across the call.
+        let mut run_byte_offsets: Vec<usize> = Vec::new();
+
         while pos < len {
+            // --- ASCII fast lane ---
             let skip = crate::simd::ascii_skip(&bytes[pos..]);
             if skip > 0 {
                 for i in 0..skip {
@@ -930,27 +936,98 @@ impl<'a> PinyinConverter<'a> {
                 continue;
             }
 
-            let ch = match input[pos..].chars().next() {
-                Some(c) => c,
-                None => break,
-            };
-            let ch_len = ch.len_utf8();
-            let cp = ch as u32;
+            // --- Collect a non-ASCII run and SIMD-gather syllable indices
+            // in one batch. The run runs from `pos` until the next ASCII byte
+            // (or end of input). Polyphonic resolution and out-of-range
+            // fallback remain per-position.
+            let run_start = pos;
+            run_byte_offsets.clear();
+            {
+                let mut scratch = self.scratch.borrow_mut();
+                let Scratch {
+                    codepoints,
+                    indices,
+                } = &mut *scratch;
+                codepoints.clear();
+                let mut scan = pos;
+                while scan < len {
+                    let b = bytes[scan];
+                    if b < 0x80 {
+                        break;
+                    }
+                    // SAFETY: `input` is valid UTF-8, so any non-ASCII byte
+                    // begins a valid multi-byte sequence.
+                    let ch = input[scan..].chars().next().unwrap();
+                    run_byte_offsets.push(scan);
+                    codepoints.push(ch as u32);
+                    scan += ch.len_utf8();
+                }
+                gather::gather_cjk_run(codepoints, &self.flat_table[..], indices);
+            }
 
-            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
-                let tbl_idx = (cp - CJK_BASE) as usize;
-                let syllable_idx = self.flat_table[tbl_idx];
+            let run_len = run_byte_offsets.len();
+            let mut i = 0;
+            while i < run_len {
+                debug_assert_eq!(pos, run_byte_offsets[i]);
+                let cp = {
+                    let scratch = self.scratch.borrow();
+                    scratch.codepoints[i]
+                };
+                // SAFETY: cp was decoded from valid UTF-8 above.
+                let ch = unsafe { char::from_u32_unchecked(cp) };
+                let ch_len = ch.len_utf8();
 
-                if syllable_idx == POLYPHONIC {
+                if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                    // Use the SIMD-gathered syllable index for the monophonic
+                    // fast path. Polyphonic path stays scalar (Task 19 will
+                    // replace it with a precomputed heteronym index).
+                    let syllable_idx = {
+                        let scratch = self.scratch.borrow();
+                        scratch.indices[i]
+                    };
+
+                    if syllable_idx == POLYPHONIC {
+                        if let Some(readings) = self
+                            .char_trie
+                            .all_readings_for_char(ch, &self.syllable_refs)
+                        {
+                            // `readings` are owned Strings carved from the
+                            // syllable table entries; we convert them by
+                            // searching the static table. For the common case
+                            // the strings ARE the table entries — attempt an
+                            // O(N) linear match; fall back to owned.
+                            let row: Vec<PinyinSyllable<'static>> = readings
+                                .into_iter()
+                                .map(|s| {
+                                    static_syllables
+                                        .iter()
+                                        .find(|t| t.as_str() == s.as_str())
+                                        .map(|t| PinyinSyllable::borrowed(t.as_str()))
+                                        .unwrap_or_else(|| PinyinSyllable::owned(s))
+                                })
+                                .collect();
+                            result.push(row);
+                        } else {
+                            let resolved = self.disambiguate(input, pos, ch);
+                            // Try to borrow if it matches a stored syllable.
+                            let sy = static_syllables
+                                .iter()
+                                .find(|t| t.as_str() == resolved.as_str())
+                                .map(|t| PinyinSyllable::borrowed(t.as_str()))
+                                .unwrap_or_else(|| PinyinSyllable::owned(resolved));
+                            result.push(vec![sy]);
+                        }
+                    } else {
+                        result.push(vec![PinyinSyllable::borrowed(syl_static(syllable_idx))]);
+                    }
+                } else {
+                    // CJK Extension A/B and special characters. The SIMD
+                    // gather wrote 0 here (out-of-range sentinel); fall back
+                    // to the scalar non-CJK-range path.
                     if let Some(readings) = self
                         .char_trie
                         .all_readings_for_char(ch, &self.syllable_refs)
                     {
-                        // `readings` are owned Strings carved from the
-                        // syllable table entries; we convert them by
-                        // searching the static table. For the common case
-                        // the strings ARE the table entries — attempt an
-                        // O(N) linear match; fall back to owned.
                         let row: Vec<PinyinSyllable<'static>> = readings
                             .into_iter()
                             .map(|s| {
@@ -962,43 +1039,25 @@ impl<'a> PinyinConverter<'a> {
                             })
                             .collect();
                         result.push(row);
+                    } else if let Some(reading_idx) = self.char_trie.default_reading(ch) {
+                        result.push(vec![PinyinSyllable::borrowed(syl_static(reading_idx))]);
                     } else {
-                        let resolved = self.disambiguate(input, pos, ch);
-                        // Try to borrow if it matches a stored syllable.
-                        let sy = static_syllables
-                            .iter()
-                            .find(|t| t.as_str() == resolved.as_str())
-                            .map(|t| PinyinSyllable::borrowed(t.as_str()))
-                            .unwrap_or_else(|| PinyinSyllable::owned(resolved));
-                        result.push(vec![sy]);
+                        result.push(vec![PinyinSyllable::owned(ch.to_string())]);
                     }
-                } else {
-                    result.push(vec![PinyinSyllable::borrowed(syl_static(syllable_idx))]);
                 }
-            } else {
-                if let Some(readings) = self
-                    .char_trie
-                    .all_readings_for_char(ch, &self.syllable_refs)
-                {
-                    let row: Vec<PinyinSyllable<'static>> = readings
-                        .into_iter()
-                        .map(|s| {
-                            static_syllables
-                                .iter()
-                                .find(|t| t.as_str() == s.as_str())
-                                .map(|t| PinyinSyllable::borrowed(t.as_str()))
-                                .unwrap_or_else(|| PinyinSyllable::owned(s))
-                        })
-                        .collect();
-                    result.push(row);
-                } else if let Some(reading_idx) = self.char_trie.default_reading(ch) {
-                    result.push(vec![PinyinSyllable::borrowed(syl_static(reading_idx))]);
-                } else {
-                    result.push(vec![PinyinSyllable::owned(ch.to_string())]);
-                }
+
+                pos += ch_len;
+                i += 1;
             }
 
-            pos += ch_len;
+            // Sanity: the run must have advanced `pos` past `run_start`,
+            // otherwise the outer loop would spin forever.
+            debug_assert!(pos > run_start || run_len == 0);
+            // If the run was empty (pos was already at EOF or produced no
+            // codepoints), bail to avoid an infinite loop.
+            if run_len == 0 {
+                break;
+            }
         }
 
         result
@@ -1919,6 +1978,24 @@ mod ref_tests {
         // per letter. This test pins that full per-char layout as the
         // regression gate for the SIMD-gather rewrite of `convert_raw`.
         assert_eq!(got.join(" "), "wo men xi huan   B e i j i n g   kao ya");
+    }
+
+    #[test]
+    fn heteronym_monophonic_matches_monomorphic() {
+        let ju = crate::Judou::new();
+        let mono = ju.pinyin("你好世界", PinyinStyle::ToneMark);
+        let het: Vec<String> = ju
+            .pinyin_heteronym_with(
+                "你好世界",
+                &PinyinOptions {
+                    heteronym: true,
+                    ..Default::default()
+                },
+            )
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect();
+        assert_eq!(mono, het);
     }
 }
 
