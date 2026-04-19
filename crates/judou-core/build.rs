@@ -434,6 +434,16 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
 struct PinyinCharsResult {
     char_table: Vec<u8>,      // CJK_TABLE_LEN * 2 bytes (u16 LE per entry)
     char_trie_bytes: Vec<u8>, // single-char trie for heteronym lookup
+    /// Sorted-ascending codepoints that have one or more pinyin readings in
+    /// `chars.txt`. Parallel to `heteronym_offsets`. Used by Task 18's
+    /// `DictData::heteronym_indices` for O(log N) polyphonic lookup.
+    heteronym_codepoints: Vec<u32>,
+    /// Length `heteronym_codepoints.len() + 1`. `heteronym_indices[offsets[k]
+    /// ..offsets[k+1]]` gives every syllable index for codepoint `k`.
+    heteronym_offsets: Vec<u32>,
+    /// Flat concatenation of all per-codepoint syllable-index lists in
+    /// `heteronym_codepoints` order.
+    heteronym_indices: Vec<u16>,
 }
 
 fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> PinyinCharsResult {
@@ -445,6 +455,13 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
     let mut trie_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     // We'll also store phrase-style data for chars with multiple readings.
     let mut phrase_data: Vec<u8> = Vec::new();
+
+    // Task 18: collect per-codepoint reading index lists for the
+    // build-time `heteronym_*` tables. BTreeMap gives us the ascending-
+    // codepoint order required by `DictData::heteronym_indices` binary
+    // search without an extra sort pass.
+    let mut het_map: std::collections::BTreeMap<u32, Vec<u16>> =
+        std::collections::BTreeMap::new();
 
     for line in content.lines() {
         let line = line.trim();
@@ -476,6 +493,31 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
             && ((cp - CJK_BASE) as usize) < CJK_TABLE_LEN
         {
             char_table[(cp - CJK_BASE) as usize] = default_idx;
+        }
+
+        // Task 18: record every reading's syllable index under `cp`. Readings
+        // whose syllable is unknown (shouldn't happen with a clean dict, but
+        // we match the trie code path's 0xFFFF fallback) are skipped so the
+        // table always yields a valid syllable index on lookup.
+        //
+        // Only polyphonic characters (`readings.len() > 1`) are indexed:
+        // monophonic chars are already handled by `pinyin_char_table`'s
+        // direct-index flat array (see the `readings.len() == 1` branch
+        // above). Skipping them keeps the build-time table under the
+        // 400 KiB pinyin blob budget (see `PINYIN_BLOB_BUDGET`).
+        if readings.len() > 1 {
+            let mut idx_list: Vec<u16> = Vec::with_capacity(readings.len());
+            for reading in &readings {
+                if let Some(&si) = syllable_map.get(*reading) {
+                    idx_list.push(si);
+                }
+            }
+            if !idx_list.is_empty() {
+                // Multiple lines for the same codepoint would lose data
+                // under `insert`; use `entry().or_default()` and extend so
+                // the input file's line order is preserved per reading.
+                het_map.entry(cp).or_default().extend(idx_list);
+            }
         }
 
         // Trie entry: char -> phrase-data offset.
@@ -524,9 +566,56 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
         char_table_bytes.extend_from_slice(&si.to_le_bytes());
     }
 
+    // -- Task 18: flatten heteronym map into parallel arrays ------------------
+    //
+    // `heteronym_codepoints` is sorted ascending by BTreeMap iteration order.
+    // `heteronym_offsets` has length N+1 with `offsets[0] = 0` and
+    // `offsets[N] = heteronym_indices.len()`; the list for codepoint at
+    // position `k` is `heteronym_indices[offsets[k]..offsets[k+1]]`.
+    let n_cps = het_map.len();
+    let mut heteronym_codepoints: Vec<u32> = Vec::with_capacity(n_cps);
+    let mut heteronym_offsets: Vec<u32> = Vec::with_capacity(n_cps + 1);
+    let mut heteronym_indices: Vec<u16> = Vec::new();
+    heteronym_offsets.push(0);
+    for (cp, idxs) in &het_map {
+        heteronym_codepoints.push(*cp);
+        heteronym_indices.extend_from_slice(idxs);
+        heteronym_offsets.push(heteronym_indices.len() as u32);
+    }
+
+    // Build-time invariants: codepoints strictly ascending, offsets
+    // monotonically non-decreasing, last offset == indices.len().
+    for w in heteronym_codepoints.windows(2) {
+        assert!(
+            w[0] < w[1],
+            "heteronym_codepoints must be strictly ascending ({:#X} vs {:#X})",
+            w[0],
+            w[1]
+        );
+    }
+    for w in heteronym_offsets.windows(2) {
+        assert!(
+            w[0] <= w[1],
+            "heteronym_offsets must be monotonically non-decreasing"
+        );
+    }
+    assert_eq!(
+        heteronym_offsets.last().copied().unwrap_or(0) as usize,
+        heteronym_indices.len(),
+        "heteronym terminator offset must equal indices.len()"
+    );
+    assert_eq!(
+        heteronym_offsets.len(),
+        heteronym_codepoints.len() + 1,
+        "heteronym_offsets length must be codepoints.len() + 1"
+    );
+
     PinyinCharsResult {
         char_table: char_table_bytes,
         char_trie_bytes,
+        heteronym_codepoints,
+        heteronym_offsets,
+        heteronym_indices,
     }
 }
 
@@ -1302,6 +1391,29 @@ fn generate_dict_data_rs(
     write_bin("pinyin_phrase_data.bin", &pinyin_phrases.phrase_data);
     write_bin("hmm.bin", hmm_blob);
 
+    // -- Task 18: heteronym codepoint → syllable-index lookup tables ---------
+    //
+    // Three parallel blobs enable O(log N) polyphonic lookup at runtime
+    // (replacing the O(N) `syllables.iter().find(...)` scan that was in the
+    // convert_raw / convert_tonemark_borrowed hot paths).
+    //
+    //   * `heteronym_codepoints.bin` — `[u32]`, length N, sorted ascending.
+    //   * `heteronym_offsets.bin`    — `[u32]`, length N+1, offset into
+    //                                   `heteronym_indices`. `offsets[0] = 0`
+    //                                   and `offsets[N] = indices.len()`.
+    //   * `heteronym_indices.bin`    — `[u16]`, flat concatenation of every
+    //                                   codepoint's syllable-index list in
+    //                                   `heteronym_codepoints` order.
+    //
+    // Lookup: binary-search `codepoints` for `cp`; on hit at slot `k`, return
+    // `indices[offsets[k]..offsets[k+1]]`. Miss returns `&[]`.
+    write_u32_blob(out_dir, "heteronym_codepoints", &pinyin_chars.heteronym_codepoints)
+        .expect("cannot write heteronym_codepoints blob");
+    write_u32_blob(out_dir, "heteronym_offsets", &pinyin_chars.heteronym_offsets)
+        .expect("cannot write heteronym_offsets blob");
+    write_u16_blob(out_dir, "heteronym_indices", &pinyin_chars.heteronym_indices)
+        .expect("cannot write heteronym_indices blob");
+
     // -- Task 3 + Task 4: plain + tones + 9 other style tables ---------------
     //
     // Derive parallel arrays from `syllables`:
@@ -1627,6 +1739,10 @@ const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
     "syllables_tone_number_neutral5_bytes.bin",
     "syllables_tone_number_inline_neutral5_offsets.bin",
     "syllables_tone_number_inline_neutral5_bytes.bin",
+    // -- Task 18: heteronym codepoint → indices table ------------------------
+    "heteronym_codepoints.bin",
+    "heteronym_offsets.bin",
+    "heteronym_indices.bin",
 ];
 
 /// Non-pinyin-style output files covered by `verify_output` (pre-existing dict

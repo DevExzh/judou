@@ -436,6 +436,54 @@ impl DictData {
         let si = self.pinyin_char_table[idx];
         if si == 0xFFFF { None } else { Some(si) }
     }
+
+    /// Look up every pinyin syllable-index reading for a polyphonic codepoint.
+    ///
+    /// Returns `&[]` if the codepoint is monophonic (a single reading —
+    /// served by the faster direct-index [`Self::pinyin_index`]) or has no
+    /// pinyin entry at all. Otherwise returns an ordered list of indices
+    /// into [`Self::syllables`] — one entry per reading in the order they
+    /// appear in `data/pinyin/chars.txt`.
+    ///
+    /// Backed by three build-time blobs
+    /// (`heteronym_codepoints.bin`, `heteronym_offsets.bin`,
+    /// `heteronym_indices.bin`) — see the module-level comment above the
+    /// static declarations for the wire format. Lookup is a binary search
+    /// into the codepoint array, so the cost is `O(log N)` in the number
+    /// of distinct polyphonic codepoints (~2k entries).
+    pub fn heteronym_indices(&self, cp: u32) -> &'static [u16] {
+        let codepoints = HETERONYM_CODEPOINTS_DECODED
+            .get_or_init(|| decode_heteronym_codepoints(HETERONYM_CODEPOINTS_BYTES));
+        let offsets = HETERONYM_OFFSETS_DECODED
+            .get_or_init(|| decode_heteronym_offsets(HETERONYM_OFFSETS_BYTES));
+        let indices = HETERONYM_INDICES_DECODED
+            .get_or_init(|| decode_heteronym_indices(HETERONYM_INDICES_BYTES));
+
+        debug_assert_eq!(
+            codepoints.len() + 1,
+            offsets.len(),
+            "heteronym offsets length must be codepoints.len() + 1"
+        );
+
+        match codepoints.binary_search(&cp) {
+            Ok(k) => {
+                let lo = offsets[k] as usize;
+                let hi = offsets[k + 1] as usize;
+                &indices[lo..hi]
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// Test-only accessor exposing the decoded codepoint key array so the
+    /// ascending-order invariant can be asserted at runtime. Not part of
+    /// the public API — Task 18 tests only.
+    #[cfg(test)]
+    pub(crate) fn heteronym_codepoints_for_test(&self) -> &'static [u32] {
+        HETERONYM_CODEPOINTS_DECODED
+            .get_or_init(|| decode_heteronym_codepoints(HETERONYM_CODEPOINTS_BYTES))
+            .as_slice()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -590,6 +638,30 @@ static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_BYTES: &[u8] = include_bytes!(conca
     "/syllables_tone_number_inline_neutral5_bytes.bin"
 ));
 
+// -- Task 18: heteronym codepoint → syllable-index lookup blobs --------------
+//
+// Three parallel arrays (LE on disk, decoded once on first access):
+//
+//   * `heteronym_codepoints` — `[u32]`, length N, sorted ascending.
+//   * `heteronym_offsets`    — `[u32]`, length N+1; `offsets[0] = 0` and
+//                              `offsets[N] = indices.len()`. The reading
+//                              list for the codepoint at slot `k` is
+//                              `indices[offsets[k]..offsets[k+1]]`.
+//   * `heteronym_indices`    — `[u16]`, flat syllable-index concatenation.
+//
+// Built from `data/pinyin/chars.txt` by `build.rs::build_pinyin_chars`. Only
+// polyphonic entries (2+ readings) are indexed here — monophonic chars are
+// already served by the direct-index `pinyin_char_table` flat array, and
+// keeping them out keeps this blob set comfortably inside the 400 KiB
+// dict-size budget.
+
+static HETERONYM_CODEPOINTS_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_codepoints.bin"));
+static HETERONYM_OFFSETS_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_offsets.bin"));
+static HETERONYM_INDICES_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_indices.bin"));
+
 static SYLLABLES_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_INITIAL_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_FIRST_LETTER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -606,6 +678,16 @@ static SYLLABLES_INITIAL_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock:
 static SYLLABLES_FIRST_LETTER_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_TONE_NUMBER_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+// -- Task 18 decoded caches --
+// All three arrays are decoded from their LE-on-disk `include_bytes!` blobs
+// into owned `Vec`s on first access and then served as `&'static` slices.
+// Decoding into typed `Vec`s (rather than reinterpreting the unaligned byte
+// blob in place) keeps lookups branch-free and gives the decoder a natural
+// place to hoist the invariant `debug_assert!`s.
+static HETERONYM_CODEPOINTS_DECODED: OnceLock<Vec<u32>> = OnceLock::new();
+static HETERONYM_OFFSETS_DECODED: OnceLock<Vec<u32>> = OnceLock::new();
+static HETERONYM_INDICES_DECODED: OnceLock<Vec<u16>> = OnceLock::new();
 
 /// Decode a `(offsets, bytes)` blob pair into a `Vec<&'static str>`.
 ///
@@ -637,6 +719,75 @@ fn decode_offset_blob(offsets_bytes: &'static [u8], data: &'static [u8]) -> Vec<
         let b = read_off(i + 1);
         let slice = &data[a..b];
         out.push(std::str::from_utf8(slice).expect("syllable style blob must be valid UTF-8"));
+    }
+    out
+}
+
+/// Decode the `heteronym_codepoints.bin` LE-u32 blob into an owned `Vec<u32>`
+/// and verify the strict-ascending invariant baked in at build time. The
+/// returned slice is used as the key array for binary-search lookup by
+/// [`DictData::heteronym_indices`].
+fn decode_heteronym_codepoints(data: &'static [u8]) -> Vec<u32> {
+    assert!(
+        data.len().is_multiple_of(4),
+        "heteronym_codepoints blob size must be a multiple of 4"
+    );
+    let n = data.len() / 4;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = i * 4;
+        out.push(u32::from_le_bytes([
+            data[base],
+            data[base + 1],
+            data[base + 2],
+            data[base + 3],
+        ]));
+    }
+    debug_assert!(
+        out.windows(2).all(|w| w[0] < w[1]),
+        "heteronym_codepoints must be strictly ascending"
+    );
+    out
+}
+
+/// Decode the `heteronym_offsets.bin` LE-u32 blob into an owned `Vec<u32>`.
+/// Parallel (by index) to [`decode_heteronym_codepoints`]; length is
+/// `codepoints.len() + 1`.
+fn decode_heteronym_offsets(data: &'static [u8]) -> Vec<u32> {
+    assert!(
+        data.len().is_multiple_of(4),
+        "heteronym_offsets blob size must be a multiple of 4"
+    );
+    let n = data.len() / 4;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = i * 4;
+        out.push(u32::from_le_bytes([
+            data[base],
+            data[base + 1],
+            data[base + 2],
+            data[base + 3],
+        ]));
+    }
+    debug_assert!(
+        out.windows(2).all(|w| w[0] <= w[1]),
+        "heteronym_offsets must be monotonically non-decreasing"
+    );
+    out
+}
+
+/// Decode the `heteronym_indices.bin` LE-u16 blob into an owned `Vec<u16>`.
+/// Each element is an index into [`DictData::syllables`].
+fn decode_heteronym_indices(data: &'static [u8]) -> Vec<u16> {
+    assert!(
+        data.len().is_multiple_of(2),
+        "heteronym_indices blob size must be a multiple of 2"
+    );
+    let n = data.len() / 2;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = i * 2;
+        out.push(u16::from_le_bytes([data[base], data[base + 1]]));
     }
     out
 }
@@ -942,6 +1093,61 @@ mod tests {
             assert!(
                 d.syllables_tone_number()[idx].ends_with('5'),
                 "default tone_number table must keep the 5"
+            );
+        }
+    }
+
+    // -- 4.3d Tests (Task 18: heteronym codepoint → indices table) ------------
+
+    #[test]
+    fn heteronym_lookup_for_重() {
+        let dd = DictData::global();
+        let list = dd.heteronym_indices(0x91CD /* 重 */);
+        let syls = dd.syllables();
+        let words: Vec<&str> = list.iter().map(|&i| syls[i as usize].as_str()).collect();
+        assert!(
+            words.contains(&"zhòng"),
+            "重 heteronym list missing 'zhòng'; got {:?}",
+            words
+        );
+        assert!(
+            words.contains(&"chóng"),
+            "重 heteronym list missing 'chóng'; got {:?}",
+            words
+        );
+        assert!(
+            words.contains(&"tóng"),
+            "重 heteronym list missing 'tóng'; got {:?}",
+            words
+        );
+    }
+
+    #[test]
+    fn heteronym_lookup_non_polyphonic_returns_empty() {
+        let dd = DictData::global();
+        // 'a' (U+0061) is not a CJK char, must return empty.
+        assert!(dd.heteronym_indices(0x0061).is_empty());
+        // '我' (U+6211) is monophonic — only one reading — the table either
+        // omits it or lists it with a single-entry row. Either way must not
+        // contain multiple conflicting readings.
+        let wo = dd.heteronym_indices(0x6211);
+        assert!(
+            wo.len() <= 1,
+            "monophonic '我' should have <= 1 heteronym entry, got {}",
+            wo.len()
+        );
+    }
+
+    #[test]
+    fn heteronym_codepoints_are_sorted_ascending() {
+        let dd = DictData::global();
+        let cps = dd.heteronym_codepoints_for_test();
+        for w in cps.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "codepoints must be strictly ascending: {:#X} !< {:#X}",
+                w[0],
+                w[1]
             );
         }
     }

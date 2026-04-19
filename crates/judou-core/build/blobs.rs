@@ -66,6 +66,38 @@ fn write_u8_blob(
     f.sync_all()
 }
 
+/// Write a flat `u32` blob (LE) to `{name}.bin` inside `out_dir`. Used by
+/// Task 18's `heteronym_codepoints` + `heteronym_offsets` tables.
+#[allow(dead_code)]
+fn write_u32_blob(
+    out_dir: &std::path::Path,
+    name: &str,
+    values: &[u32],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(out_dir.join(format!("{name}.bin")))?;
+    for v in values {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    f.sync_all()
+}
+
+/// Write a flat `u16` blob (LE) to `{name}.bin` inside `out_dir`. Used by
+/// Task 18's `heteronym_indices` table (each entry is a syllable index).
+#[allow(dead_code)]
+fn write_u16_blob(
+    out_dir: &std::path::Path,
+    name: &str,
+    values: &[u16],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(out_dir.join(format!("{name}.bin")))?;
+    for v in values {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    f.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
