@@ -16,13 +16,19 @@ fn tonemark_syllables_are_borrowed() {
 }
 
 #[test]
-fn plain_syllables_are_owned() {
+fn plain_syllables_borrow_from_baked_table() {
+    // Post-Task-G: the Plain style is covered by a pre-baked blob
+    // (`syllables_plain`), so `pinyin_ref` for it can borrow from the
+    // static dictionary instead of allocating. This reverses the
+    // pre-Task-G invariant ("Plain must own (tone-stripped)") without
+    // breaking any public-API contract: `PinyinSyllable::is_borrowed`
+    // is documented as an opportunistic optimisation, not a guarantee.
     let ju = Judou::new();
     let out = ju.pinyin_ref("中国", PinyinStyle::Plain);
     for s in &out {
         assert!(
-            matches!(s.clone().into_cow(), std::borrow::Cow::Owned(_)),
-            "Plain must own (tone-stripped)"
+            matches!(s.clone().into_cow(), std::borrow::Cow::Borrowed(_)),
+            "Plain should now borrow from the baked syllables_plain blob for {s}"
         );
     }
 }

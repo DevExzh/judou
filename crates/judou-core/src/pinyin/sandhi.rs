@@ -232,11 +232,21 @@ pub(crate) fn apply_neutral_sandhi_syllables(
     }
 }
 
-/// Like [`apply_neutral_sandhi_strings`] but for a `Cow<'static, str>`
+/// Like [`apply_neutral_sandhi_syllables`] but for a `Cow<'static, str>`
 /// slice; rewritten slots become `Cow::Borrowed("bu")` / `Cow::Borrowed("yi")`
 /// (no allocation — the two strings are interned into the static blob by
 /// virtue of being string literals).
-pub(crate) fn apply_neutral_sandhi_cows(input_chars: &[char], out: &mut [Cow<'static, str>]) {
+///
+/// If `indices` is `Some`, the matching slot in the parallel sandhi-index
+/// buffer is overwritten with [`ASCII_SENTINEL`] to signal to downstream
+/// table-based formatters (e.g. `pick_table` in `convert_with`) that the
+/// canonical dict-indexed syllable no longer matches the Cow string and
+/// the runtime formatter must be invoked for that slot instead.
+pub(crate) fn apply_neutral_sandhi_cows(
+    input_chars: &[char],
+    out: &mut [Cow<'static, str>],
+    mut indices: Option<&mut [u16]>,
+) {
     let n = out.len();
     if n < 3 {
         return;
@@ -249,6 +259,9 @@ pub(crate) fn apply_neutral_sandhi_cows(input_chars: &[char], out: &mut [Cow<'st
         if input_chars[i - 1] == input_chars[i + 1] {
             let s: &'static str = if ch == '不' { "bu" } else { "yi" };
             out[i] = Cow::Borrowed(s);
+            if let Some(ref mut idx_buf) = indices {
+                idx_buf[i] = ASCII_SENTINEL;
+            }
         }
     }
 }

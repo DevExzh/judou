@@ -345,7 +345,11 @@ pub(super) fn convert_raw(
             }
         }
     }
-    sandhi::apply_neutral_sandhi_cows(&input_chars, &mut tone_mark_result);
+    sandhi::apply_neutral_sandhi_cows(
+        &input_chars,
+        &mut tone_mark_result,
+        Some(&mut sandhi_indices),
+    );
 
     (tone_mark_result, has_pinyin, sandhi_indices)
 }
@@ -526,7 +530,11 @@ pub(crate) fn convert_prescan(
             }
         }
     }
-    sandhi::apply_neutral_sandhi_cows(&input_chars, &mut tone_mark_result);
+    sandhi::apply_neutral_sandhi_cows(
+        &input_chars,
+        &mut tone_mark_result,
+        Some(&mut sandhi_indices),
+    );
 
     if style == PinyinStyle::ToneMark {
         tone_mark_result

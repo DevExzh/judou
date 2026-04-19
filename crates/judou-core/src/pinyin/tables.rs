@@ -44,6 +44,41 @@ pub(crate) fn pick_table(opts: &PinyinOptions) -> &'static [&'static str] {
     }
 }
 
+/// Like [`pick_table`] but returns `None` when `opts` has a flag
+/// combination that the baked blobs don't encode, so the caller knows
+/// it must fall back to the runtime `format_syllable_with`.
+///
+/// The baked matrix covers `(style × default-flags)` plus these
+/// explicit variants:
+///
+/// * `(Plain, v_to_u=true)` via `syllables_plain_vtou`
+/// * `(Initial, strict_initial=true)` via `syllables_initial_strict`
+/// * `(FirstLetter, strict_initial=true)` via `syllables_first_letter_strict`
+/// * `(ToneNumber, neutral_tone_with_five=false)` via `syllables_tone_number_neutral5`
+/// * `(ToneNumberInline, neutral_tone_with_five=false)` via `syllables_tone_number_inline_neutral5`
+///
+/// Anything else (e.g. `ToneNumberInline + v_to_u`, `Bopomofo + v_to_u`)
+/// has no baked blob and must route through the runtime formatter.
+pub(crate) fn pick_table_if_baked(opts: &PinyinOptions) -> Option<&'static [&'static str]> {
+    use PinyinStyle::*;
+    let baked = match opts.style {
+        // v_to_u is baked for Plain only; other styles ignore it in
+        // `pick_table`, so a caller passing `v_to_u=true` would receive
+        // a silently-wrong blob.
+        Plain => !opts.strict_initial && opts.neutral_tone_with_five,
+        // strict_initial is baked for Initial / FirstLetter only.
+        Initial | FirstLetter => !opts.v_to_u && opts.neutral_tone_with_five,
+        // neutral_tone_with_five=false is baked for the two ToneNumber
+        // styles only.
+        ToneNumber | ToneNumberInline => !opts.v_to_u && !opts.strict_initial,
+        // Remaining styles have exactly one baked blob each (defaults).
+        ToneMark | Final | FinalPlain | FinalToneNumber | Bopomofo | BopomofoFirst => {
+            !opts.v_to_u && !opts.strict_initial && opts.neutral_tone_with_five
+        },
+    };
+    if baked { Some(pick_table(opts)) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

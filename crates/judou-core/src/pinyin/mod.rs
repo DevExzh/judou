@@ -210,21 +210,45 @@ impl<'a> PinyinConverter<'a> {
     /// Same return-type note as [`Self::convert`]: CJK syllables are
     /// `Cow::Borrowed` from the static blob.
     pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
-        let (tone_mark_result, has_pinyin, _sandhi_indices) = gather::convert_raw(self, input);
+        let (tone_mark_result, has_pinyin, sandhi_indices) = gather::convert_raw(self, input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             return tone_mark_result;
         }
-        tone_mark_result
-            .iter()
-            .zip(has_pinyin.iter())
-            .map(|(s, &is_pinyin)| -> Cow<'static, str> {
-                if is_pinyin {
-                    Cow::Owned(format_syllable_with(s, opts))
-                } else {
-                    s.clone()
-                }
-            })
-            .collect()
+        // Task G: wire `pick_table_if_baked` into the options-aware
+        // owned path so every style (including Bopomofo/BopomofoFirst)
+        // with a pre-baked blob hits a single `&'static [&'static str]`
+        // lookup instead of the runtime `format_syllable_with`. For
+        // option combinations that are not baked (e.g.
+        // `ToneNumberInline + v_to_u=true`) we keep the runtime
+        // formatter for correctness.
+        if let Some(table) = tables::pick_table_if_baked(opts) {
+            tone_mark_result
+                .iter()
+                .zip(has_pinyin.iter())
+                .zip(sandhi_indices.iter())
+                .map(|((s, &is_pinyin), &idx)| -> Cow<'static, str> {
+                    if is_pinyin && idx != SANDHI_SENTINEL {
+                        Cow::Borrowed(table[idx as usize])
+                    } else if is_pinyin {
+                        Cow::Owned(format_syllable_with(s, opts))
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect()
+        } else {
+            tone_mark_result
+                .iter()
+                .zip(has_pinyin.iter())
+                .map(|(s, &is_pinyin)| -> Cow<'static, str> {
+                    if is_pinyin {
+                        Cow::Owned(format_syllable_with(s, opts))
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect()
+        }
     }
 
     /// Convert input text to pinyin, returning all possible readings for
