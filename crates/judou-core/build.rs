@@ -664,6 +664,370 @@ fn syllable_tone(s: &str) -> u8 {
     5
 }
 
+// -- Task 4: per-style transforms -------------------------------------------
+//
+// Pure functions, one per non-ToneMark style, mirroring the runtime helpers
+// in `src/pinyin/mod.rs` under default `PinyinOptions` (`v_to_u = false`,
+// `neutral_tone_with_five = true`, `strict_initial = false`). Flag variants
+// are Task 5's job. Per the plan these live under `mod style_transforms`
+// so Task 23 (runtime cleanup) can delete them as a single block once all
+// call sites have migrated to the precomputed tables.
+mod style_transforms {
+    use super::{build_strip_tone, build_tone_number};
+
+    // -- Initial / final extraction ------------------------------------------
+
+    /// Known initial consonants, ordered longest-first so "zh", "ch", "sh"
+    /// are matched before "z", "c", "s". Verbatim from
+    /// `src/pinyin/mod.rs::INITIALS`.
+    const INITIALS: &[&str] = &[
+        "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
+        "r", "z", "c", "s", "y", "w",
+    ];
+
+    /// Extract the initial consonant(s) from a ToneMark syllable.
+    fn extract_initial(syllable: &str) -> &str {
+        for initial in INITIALS {
+            if syllable.starts_with(initial) {
+                return initial;
+            }
+        }
+        ""
+    }
+
+    // -- Plain-like stripping -------------------------------------------------
+
+    /// Strip tone marks, preserve `ü` as `ü`. Matches `strip_to_plain_keep_umlaut`
+    /// under default options.
+    fn strip_plain_keep_umlaut(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if build_tone_number(c).is_some() {
+                if let Some(base) = build_strip_tone(c) {
+                    out.push(base);
+                }
+            } else if c == 'ü' {
+                out.push('ü');
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Number-style strip: ü→v, returns (plain, tone). Matches
+    /// `strip_to_plain_and_tone_numstyle` under default options.
+    fn strip_plain_and_tone_numstyle(s: &str) -> (String, u8) {
+        let mut out = String::with_capacity(s.len());
+        let mut tone: u8 = 5;
+        for c in s.chars() {
+            if let Some(t) = build_tone_number(c) {
+                tone = t;
+                if let Some(base) = build_strip_tone(c) {
+                    if base == 'ü' {
+                        out.push('v');
+                    } else {
+                        out.push(base);
+                    }
+                }
+            } else if c == 'ü' {
+                out.push('v');
+            } else {
+                out.push(c);
+            }
+        }
+        (out, tone)
+    }
+
+    // -- Public per-style transforms -----------------------------------------
+
+    pub fn to_initial(syl: &str) -> String {
+        extract_initial(syl).to_owned()
+    }
+
+    pub fn to_first_letter(syl: &str) -> String {
+        syl.chars()
+            .next()
+            .and_then(|c| build_strip_tone(c).map(|base| base.to_string()))
+            .unwrap_or_default()
+    }
+
+    pub fn to_final(syl: &str) -> String {
+        let initial = extract_initial(syl);
+        syl[initial.len()..].to_owned()
+    }
+
+    pub fn to_final_plain(syl: &str) -> String {
+        let initial = extract_initial(syl);
+        strip_plain_keep_umlaut(&syl[initial.len()..])
+    }
+
+    pub fn to_final_tone_number(syl: &str) -> String {
+        let initial = extract_initial(syl);
+        let final_part = &syl[initial.len()..];
+        let (plain, tone) = strip_plain_and_tone_numstyle(final_part);
+        let mut result = plain;
+        // Default neutral_tone_with_five = true.
+        result.push(char::from(b'0' + tone));
+        result
+    }
+
+    pub fn to_tone_number(syl: &str) -> String {
+        let (plain, tone) = strip_plain_and_tone_numstyle(syl);
+        let mut result = plain;
+        result.push(char::from(b'0' + tone));
+        result
+    }
+
+    pub fn to_tone_number_inline(syl: &str) -> String {
+        // Matches the ToneNumberInline branch of `format_syllable_with`
+        // under default options.
+        let mut result = String::with_capacity(syl.len() + 1);
+        let mut inserted = false;
+        for c in syl.chars() {
+            if let Some(t) = build_tone_number(c) {
+                if let Some(base) = build_strip_tone(c) {
+                    // default options: ü → v
+                    if base == 'ü' {
+                        result.push('v');
+                    } else {
+                        result.push(base);
+                    }
+                    if !inserted {
+                        result.push(char::from(b'0' + t));
+                        inserted = true;
+                    }
+                } else {
+                    // Combining mark — previous char is the vowel.
+                    if !inserted {
+                        result.push(char::from(b'0' + t));
+                        inserted = true;
+                    }
+                }
+            } else if c == 'ü' {
+                result.push('v');
+            } else {
+                result.push(c);
+            }
+        }
+        // Neutral tone → no digit (matches pypinyin TONE2).
+        result
+    }
+
+    // -- Bopomofo tables (verbatim from src/pinyin/mod.rs) --------------------
+
+    fn initial_to_bopomofo(initial: &str) -> &'static str {
+        match initial {
+            "b" => "ㄅ",
+            "p" => "ㄆ",
+            "m" => "ㄇ",
+            "f" => "ㄈ",
+            "d" => "ㄉ",
+            "t" => "ㄊ",
+            "n" => "ㄋ",
+            "l" => "ㄌ",
+            "g" => "ㄍ",
+            "k" => "ㄎ",
+            "h" => "ㄏ",
+            "j" => "ㄐ",
+            "q" => "ㄑ",
+            "x" => "ㄒ",
+            "zh" => "ㄓ",
+            "ch" => "ㄔ",
+            "sh" => "ㄕ",
+            "r" => "ㄖ",
+            "z" => "ㄗ",
+            "c" => "ㄘ",
+            "s" => "ㄙ",
+            _ => "",
+        }
+    }
+
+    fn final_to_bopomofo(final_part: &str) -> &'static str {
+        match final_part {
+            "a" => "ㄚ",
+            "o" => "ㄛ",
+            "e" => "ㄜ",
+            "ê" => "ㄝ",
+            "ai" => "ㄞ",
+            "ei" => "ㄟ",
+            "ao" => "ㄠ",
+            "ou" => "ㄡ",
+            "an" => "ㄢ",
+            "en" => "ㄣ",
+            "ang" => "ㄤ",
+            "eng" => "ㄥ",
+            "er" => "ㄦ",
+            "i" => "ㄧ",
+            "u" => "ㄨ",
+            "ü" => "ㄩ",
+            "ia" => "ㄧㄚ",
+            "ie" => "ㄧㄝ",
+            "iao" => "ㄧㄠ",
+            "iu" => "ㄧㄡ",
+            "iou" => "ㄧㄡ",
+            "ian" => "ㄧㄢ",
+            "in" => "ㄧㄣ",
+            "iang" => "ㄧㄤ",
+            "ing" => "ㄧㄥ",
+            "ua" => "ㄨㄚ",
+            "uo" => "ㄨㄛ",
+            "uai" => "ㄨㄞ",
+            "ui" => "ㄨㄟ",
+            "uei" => "ㄨㄟ",
+            "uan" => "ㄨㄢ",
+            "un" => "ㄨㄣ",
+            "uen" => "ㄨㄣ",
+            "uang" => "ㄨㄤ",
+            "ueng" => "ㄨㄥ",
+            "ong" => "ㄨㄥ",
+            "üe" => "ㄩㄝ",
+            "üan" => "ㄩㄢ",
+            "ün" => "ㄩㄣ",
+            "iong" => "ㄩㄥ",
+            _ => "",
+        }
+    }
+
+    fn tone_to_bopomofo_suffix(tone: u8) -> &'static str {
+        match tone {
+            1 => "",
+            2 => "ˊ",
+            3 => "ˇ",
+            4 => "ˋ",
+            _ => "",
+        }
+    }
+
+    fn apply_bopomofo_tone(body: &str, tone: u8) -> String {
+        if tone == 5 {
+            let mut s = String::with_capacity(body.len() + 3);
+            s.push('˙');
+            s.push_str(body);
+            s
+        } else {
+            let mut s = String::with_capacity(body.len() + 2);
+            s.push_str(body);
+            s.push_str(tone_to_bopomofo_suffix(tone));
+            s
+        }
+    }
+
+    fn normalise_yw(s: &str) -> String {
+        match s {
+            "yi" => "i".into(),
+            "ya" => "ia".into(),
+            "ye" => "ie".into(),
+            "yao" => "iao".into(),
+            "you" => "iu".into(),
+            "yan" => "ian".into(),
+            "yin" => "in".into(),
+            "yang" => "iang".into(),
+            "ying" => "ing".into(),
+            "yong" => "iong".into(),
+            "yu" => "ü".into(),
+            "yue" => "üe".into(),
+            "yuan" => "üan".into(),
+            "yun" => "ün".into(),
+            "wu" => "u".into(),
+            "wa" => "ua".into(),
+            "wo" => "uo".into(),
+            "wai" => "uai".into(),
+            "wei" => "ui".into(),
+            "wan" => "uan".into(),
+            "wen" => "un".into(),
+            "wang" => "uang".into(),
+            "weng" => "ueng".into(),
+            _ => s.to_string(),
+        }
+    }
+
+    fn split_initial_final(s: &str) -> (&str, &str) {
+        let initial = extract_initial(s);
+        (initial, &s[initial.len()..])
+    }
+
+    fn promote_u_to_umlaut(final_part: &str) -> String {
+        let mut chars = final_part.chars();
+        let mut out = String::with_capacity(final_part.len() + 2);
+        if let Some(first) = chars.next() {
+            if first == 'u' {
+                out.push('ü');
+            } else {
+                out.push(first);
+            }
+        }
+        for c in chars {
+            out.push(c);
+        }
+        out
+    }
+
+    pub fn to_bopomofo(syllable: &str) -> String {
+        if syllable.is_empty() {
+            return String::new();
+        }
+        let (plain_syllable, tone) = strip_plain_and_tone_numstyle(syllable);
+        // plain_syllable has ü rendered as 'v' (numstyle default). Re-normalise
+        // back to 'ü' for the bopomofo lookup tables.
+        let plain_syllable: String = plain_syllable
+            .chars()
+            .map(|c| if c == 'v' { 'ü' } else { c })
+            .collect();
+
+        // Apical cases: map directly to the initial bopomofo symbol.
+        match plain_syllable.as_str() {
+            "zhi" => return apply_bopomofo_tone("ㄓ", tone),
+            "chi" => return apply_bopomofo_tone("ㄔ", tone),
+            "shi" => return apply_bopomofo_tone("ㄕ", tone),
+            "ri" => return apply_bopomofo_tone("ㄖ", tone),
+            "zi" => return apply_bopomofo_tone("ㄗ", tone),
+            "ci" => return apply_bopomofo_tone("ㄘ", tone),
+            "si" => return apply_bopomofo_tone("ㄙ", tone),
+            "er" => return apply_bopomofo_tone("ㄦ", tone),
+            _ => {},
+        }
+
+        let normalised = normalise_yw(&plain_syllable);
+        let (initial_part, final_part) = split_initial_final(&normalised);
+
+        let initial_bpm = if initial_part.is_empty() {
+            ""
+        } else {
+            initial_to_bopomofo(initial_part)
+        };
+
+        let final_part_adjusted: String = if matches!(initial_part, "j" | "q" | "x") {
+            promote_u_to_umlaut(final_part)
+        } else {
+            final_part.to_string()
+        };
+
+        let final_bpm = final_to_bopomofo(&final_part_adjusted);
+
+        if (!initial_part.is_empty() && initial_bpm.is_empty())
+            || (!final_part_adjusted.is_empty() && final_bpm.is_empty())
+        {
+            return syllable.to_owned();
+        }
+
+        let mut body = String::with_capacity(initial_bpm.len() + final_bpm.len() + 2);
+        body.push_str(initial_bpm);
+        body.push_str(final_bpm);
+        apply_bopomofo_tone(&body, tone)
+    }
+
+    pub fn to_bopomofo_first(syllable: &str) -> String {
+        let bpm = to_bopomofo(syllable);
+        let trimmed = bpm.trim_start_matches('˙');
+        trimmed
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_default()
+    }
+}
+
 // -- Syllables ---------------------------------------------------------------
 
 fn load_syllables(data_path: &Path) -> (Vec<String>, HashMap<String, u16>) {
@@ -836,14 +1200,18 @@ fn generate_dict_data_rs(
     write_bin("pinyin_phrase_data.bin", &pinyin_phrases.phrase_data);
     write_bin("hmm.bin", hmm_blob);
 
-    // -- Task 3: plain syllable table + per-syllable tones ------------------
+    // -- Task 3 + Task 4: plain + tones + 9 other style tables ---------------
     //
-    // Derive two parallel arrays from `syllables`:
-    //   * `syllables_plain`: default-Plain form (`ü` preserved as `ü`).
-    //   * `syllable_tones`:  1..=4 for tone-marked, 5 for neutral.
+    // Derive parallel arrays from `syllables`:
+    //   * `syllables_plain`:              default-Plain form (ü preserved).
+    //   * `syllable_tones`:               1..=4 / 5 per syllable.
+    //   * 9 additional style tables (Task 4) one per non-ToneMark style,
+    //     each under default `PinyinOptions`.
     //
-    // Emitted via the Task 2 blob helpers so all 14 tables wired in Tasks
-    // 4-5 can follow the same pattern.
+    // Flag-variant blobs (v_to_u, strict_initial, neutral_tone_with_five)
+    // are Task 5's job. Bopomofo conversion duplicates the runtime tables
+    // in `src/pinyin/mod.rs` — deliberate per design §4.1; removed by
+    // Task 23 once all runtime call sites migrate.
     let plain: Vec<String> = syllables.iter().map(|s| strip_tone_marks(s)).collect();
     let plain_refs: Vec<&str> = plain.iter().map(String::as_str).collect();
     let (plain_offs, plain_bytes) = build_offset_blob(&plain_refs);
@@ -853,6 +1221,51 @@ fn generate_dict_data_rs(
     let tones: Vec<u8> = syllables.iter().map(|s| syllable_tone(s)).collect();
     write_u8_blob(out_dir, "syllable_tones", &tones)
         .expect("cannot write syllable_tones blob");
+
+    // Emit the 9 remaining non-ToneMark style tables.
+    let emit_style = |name: &str, values: Vec<String>| {
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let (offs, bytes) = build_offset_blob(&refs);
+        write_blob(out_dir, name, &offs, &bytes)
+            .unwrap_or_else(|e| panic!("cannot write {name} blob: {e}"));
+    };
+
+    emit_style(
+        "syllables_initial",
+        syllables.iter().map(|s| style_transforms::to_initial(s)).collect(),
+    );
+    emit_style(
+        "syllables_first_letter",
+        syllables.iter().map(|s| style_transforms::to_first_letter(s)).collect(),
+    );
+    emit_style(
+        "syllables_final",
+        syllables.iter().map(|s| style_transforms::to_final(s)).collect(),
+    );
+    emit_style(
+        "syllables_final_plain",
+        syllables.iter().map(|s| style_transforms::to_final_plain(s)).collect(),
+    );
+    emit_style(
+        "syllables_final_tone_number",
+        syllables.iter().map(|s| style_transforms::to_final_tone_number(s)).collect(),
+    );
+    emit_style(
+        "syllables_tone_number",
+        syllables.iter().map(|s| style_transforms::to_tone_number(s)).collect(),
+    );
+    emit_style(
+        "syllables_tone_number_inline",
+        syllables.iter().map(|s| style_transforms::to_tone_number_inline(s)).collect(),
+    );
+    emit_style(
+        "syllables_bopomofo",
+        syllables.iter().map(|s| style_transforms::to_bopomofo(s)).collect(),
+    );
+    emit_style(
+        "syllables_bopomofo_first",
+        syllables.iter().map(|s| style_transforms::to_bopomofo_first(s)).collect(),
+    );
 
     // Generate dict_data.rs.
     let rs_path = out_dir.join("dict_data.rs");
@@ -1067,6 +1480,24 @@ fn verify_output(out_dir: &Path) {
         "syllables_plain_offsets.bin",
         "syllables_plain_bytes.bin",
         "syllable_tones.bin",
+        "syllables_initial_offsets.bin",
+        "syllables_initial_bytes.bin",
+        "syllables_first_letter_offsets.bin",
+        "syllables_first_letter_bytes.bin",
+        "syllables_final_offsets.bin",
+        "syllables_final_bytes.bin",
+        "syllables_final_plain_offsets.bin",
+        "syllables_final_plain_bytes.bin",
+        "syllables_final_tone_number_offsets.bin",
+        "syllables_final_tone_number_bytes.bin",
+        "syllables_tone_number_offsets.bin",
+        "syllables_tone_number_bytes.bin",
+        "syllables_tone_number_inline_offsets.bin",
+        "syllables_tone_number_inline_bytes.bin",
+        "syllables_bopomofo_offsets.bin",
+        "syllables_bopomofo_bytes.bin",
+        "syllables_bopomofo_first_offsets.bin",
+        "syllables_bopomofo_first_bytes.bin",
         "dict_data.rs",
     ];
     for name in &files {

@@ -221,6 +221,103 @@ impl DictData {
         SYLLABLE_TONES
     }
 
+    /// Initial consonant of each syllable (e.g., `zhōng` → `zh`). Default
+    /// `PinyinOptions` (`strict_initial = false`). Parallel to
+    /// [`Self::syllables`].
+    pub fn syllables_initial(&self) -> &'static [&'static str] {
+        SYLLABLES_INITIAL_DECODED
+            .get_or_init(|| decode_offset_blob(SYLLABLES_INITIAL_OFFSETS, SYLLABLES_INITIAL_BYTES))
+            .as_slice()
+    }
+
+    /// First letter of each syllable, tone-stripped (e.g., `zhōng` → `z`).
+    /// Default `PinyinOptions`. Parallel to [`Self::syllables`].
+    pub fn syllables_first_letter(&self) -> &'static [&'static str] {
+        SYLLABLES_FIRST_LETTER_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_FIRST_LETTER_OFFSETS, SYLLABLES_FIRST_LETTER_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Final (yunmu) of each syllable with tone mark preserved
+    /// (e.g., `zhōng` → `ōng`). Parallel to [`Self::syllables`].
+    pub fn syllables_final(&self) -> &'static [&'static str] {
+        SYLLABLES_FINAL_DECODED
+            .get_or_init(|| decode_offset_blob(SYLLABLES_FINAL_OFFSETS, SYLLABLES_FINAL_BYTES))
+            .as_slice()
+    }
+
+    /// Final with tone mark stripped, `ü` preserved (e.g., `zhōng` → `ong`).
+    /// Parallel to [`Self::syllables`].
+    pub fn syllables_final_plain(&self) -> &'static [&'static str] {
+        SYLLABLES_FINAL_PLAIN_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_FINAL_PLAIN_OFFSETS, SYLLABLES_FINAL_PLAIN_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Final plus trailing tone digit, ü→v (e.g., `zhōng` → `ong1`). Default
+    /// `neutral_tone_with_five = true`. Parallel to [`Self::syllables`].
+    pub fn syllables_final_tone_number(&self) -> &'static [&'static str] {
+        SYLLABLES_FINAL_TONE_NUMBER_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_FINAL_TONE_NUMBER_OFFSETS,
+                    SYLLABLES_FINAL_TONE_NUMBER_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// Full syllable tone-stripped plus trailing tone digit, ü→v
+    /// (e.g., `zhōng` → `zhong1`). Parallel to [`Self::syllables`].
+    pub fn syllables_tone_number(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_TONE_NUMBER_OFFSETS, SYLLABLES_TONE_NUMBER_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Syllable with the tone digit inserted inline after the toned vowel,
+    /// ü→v (e.g., `zhōng` → `zho1ng`). Neutral tone: no digit. Parallel to
+    /// [`Self::syllables`].
+    pub fn syllables_tone_number_inline(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_INLINE_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_TONE_NUMBER_INLINE_OFFSETS,
+                    SYLLABLES_TONE_NUMBER_INLINE_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// Bopomofo (注音) form of each syllable with tone mark suffix
+    /// (e.g., `zhōng` → `ㄓㄨㄥ`). Parallel to [`Self::syllables`].
+    pub fn syllables_bopomofo(&self) -> &'static [&'static str] {
+        SYLLABLES_BOPOMOFO_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_BOPOMOFO_OFFSETS, SYLLABLES_BOPOMOFO_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// First bopomofo symbol of each syllable (e.g., `zhōng` → `ㄓ`).
+    /// Parallel to [`Self::syllables`].
+    pub fn syllables_bopomofo_first(&self) -> &'static [&'static str] {
+        SYLLABLES_BOPOMOFO_FIRST_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_BOPOMOFO_FIRST_OFFSETS,
+                    SYLLABLES_BOPOMOFO_FIRST_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
     /// Look up the S->T character mapping for a codepoint.
     pub fn st_char(&self, cp: u32) -> Option<char> {
         if cp < CJK_BASE {
@@ -277,12 +374,25 @@ impl DictData {
 include!(concat!(env!("OUT_DIR"), "/dict_data.rs"));
 
 // ---------------------------------------------------------------------------
-// 4.3a  Task 3: syllables_plain + syllable_tones precomputed blobs
+// 4.3a  Task 3 + Task 4: precomputed style tables
 //
 // Parallel to the `syllables` list: each entry at index `i` corresponds to
-// the same syllable as `syllables[i]`. `syllables_plain[i]` is the default
-// `PinyinStyle::Plain` form (tone marks stripped, `ü` preserved as `ü`);
-// `syllable_tones[i]` is 1..=4 for tone-marked syllables and 5 for neutral.
+// the same syllable as `syllables[i]`. Tables:
+//   * syllables_plain          — PinyinStyle::Plain, ü preserved.
+//   * syllable_tones           — 1..=4 for tone-marked, 5 for neutral.
+//   * syllables_initial        — PinyinStyle::Initial.
+//   * syllables_first_letter   — PinyinStyle::FirstLetter.
+//   * syllables_final          — PinyinStyle::Final (tone mark kept).
+//   * syllables_final_plain    — PinyinStyle::FinalPlain.
+//   * syllables_final_tone_number — PinyinStyle::FinalToneNumber (ü→v).
+//   * syllables_tone_number    — PinyinStyle::ToneNumber (ü→v).
+//   * syllables_tone_number_inline — PinyinStyle::ToneNumberInline (ü→v).
+//   * syllables_bopomofo       — PinyinStyle::Bopomofo.
+//   * syllables_bopomofo_first — PinyinStyle::BopomofoFirst.
+//
+// All under default `PinyinOptions` (`v_to_u = false`,
+// `neutral_tone_with_five = true`, `strict_initial = false`). Flag variants
+// arrive in Task 5.
 // ---------------------------------------------------------------------------
 
 static SYLLABLES_PLAIN_OFFSETS: &[u8] =
@@ -291,7 +401,87 @@ static SYLLABLES_PLAIN_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/syllables_plain_bytes.bin"));
 static SYLLABLE_TONES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/syllable_tones.bin"));
 
+static SYLLABLES_INITIAL_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_initial_offsets.bin"));
+static SYLLABLES_INITIAL_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_initial_bytes.bin"));
+
+static SYLLABLES_FIRST_LETTER_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_offsets.bin"
+));
+static SYLLABLES_FIRST_LETTER_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_bytes.bin"
+));
+
+static SYLLABLES_FINAL_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_final_offsets.bin"));
+static SYLLABLES_FINAL_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_final_bytes.bin"));
+
+static SYLLABLES_FINAL_PLAIN_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_final_plain_offsets.bin"
+));
+static SYLLABLES_FINAL_PLAIN_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_final_plain_bytes.bin"
+));
+
+static SYLLABLES_FINAL_TONE_NUMBER_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_final_tone_number_offsets.bin"
+));
+static SYLLABLES_FINAL_TONE_NUMBER_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_final_tone_number_bytes.bin"
+));
+
+static SYLLABLES_TONE_NUMBER_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_bytes.bin"
+));
+
+static SYLLABLES_TONE_NUMBER_INLINE_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_INLINE_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_bytes.bin"
+));
+
+static SYLLABLES_BOPOMOFO_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_bopomofo_offsets.bin"
+));
+static SYLLABLES_BOPOMOFO_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_bopomofo_bytes.bin"));
+
+static SYLLABLES_BOPOMOFO_FIRST_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_bopomofo_first_offsets.bin"
+));
+static SYLLABLES_BOPOMOFO_FIRST_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_bopomofo_first_bytes.bin"
+));
+
 static SYLLABLES_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_INITIAL_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FIRST_LETTER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FINAL_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FINAL_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FINAL_TONE_NUMBER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_INLINE_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_BOPOMOFO_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_BOPOMOFO_FIRST_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 
 /// Decode a `(offsets, bytes)` blob pair into a `Vec<&'static str>`.
 ///
@@ -322,7 +512,7 @@ fn decode_offset_blob(offsets_bytes: &'static [u8], data: &'static [u8]) -> Vec<
         let a = read_off(i);
         let b = read_off(i + 1);
         let slice = &data[a..b];
-        out.push(std::str::from_utf8(slice).expect("syllables_plain_bytes must be valid UTF-8"));
+        out.push(std::str::from_utf8(slice).expect("syllable style blob must be valid UTF-8"));
     }
     out
 }
@@ -563,6 +753,28 @@ mod tests {
                 d.syllables()[i],
                 t
             );
+        }
+    }
+
+    // -- 4.3b Tests (Task 4: all 10 non-ToneMark style tables) ---------------
+
+    #[test]
+    fn all_style_tables_present() {
+        let d = DictData::global();
+        let n = d.syllables().len();
+        for (name, table) in [
+            ("plain", d.syllables_plain()),
+            ("initial", d.syllables_initial()),
+            ("first_letter", d.syllables_first_letter()),
+            ("final_", d.syllables_final()),
+            ("final_plain", d.syllables_final_plain()),
+            ("final_tone_number", d.syllables_final_tone_number()),
+            ("tone_number", d.syllables_tone_number()),
+            ("tone_number_inline", d.syllables_tone_number_inline()),
+            ("bopomofo", d.syllables_bopomofo()),
+            ("bopomofo_first", d.syllables_bopomofo_first()),
+        ] {
+            assert_eq!(table.len(), n, "{name} length mismatch");
         }
     }
 }
