@@ -29,11 +29,14 @@ pub(crate) fn pick_table(opts: &PinyinOptions) -> &'static [&'static str] {
         (Plain, true, _, _) => d.syllables_plain_vtou(),
         (Plain, _, _, _) => d.syllables_plain(),
         // ToneMark's canonical table is `DictData::syllables()` (returns
-        // `&[String]`), not a `&'static [&'static str]` blob. No hot path
-        // consumes this arm yet (migration is Task 10/11/12, which will
-        // special-case ToneMark). Return the plain blob as a placeholder
-        // so the match stays exhaustive; Task 10+ will refactor this.
-        (ToneMark, _, _, _) => d.syllables_plain(),
+        // `&[String]`), not a `&'static [&'static str]` blob. Callers must
+        // special-case ToneMark via the borrowed-syllable path before
+        // dispatching here; reaching this arm indicates misuse, so it is
+        // unreachable. Migration is Task 10/11/12.
+        (ToneMark, _, _, _) => unreachable!(
+            "ToneMark is dispatched via the borrowed-syllable path (DictData::syllables()); \
+             callers must special-case ToneMark before calling pick_table. Migration is Task 10/11/12."
+        ),
         (ToneNumber, _, _, false) => d.syllables_tone_number_neutral5(),
         (ToneNumber, _, _, _) => d.syllables_tone_number(),
         (ToneNumberInline, _, _, false) => d.syllables_tone_number_inline_neutral5(),
@@ -106,5 +109,29 @@ mod tests {
             pick_table(&flipped),
             d.syllables_tone_number_neutral5()
         ));
+    }
+
+    #[test]
+    fn pick_table_covers_all_non_tonemark_styles() {
+        use PinyinStyle::*;
+        for style in [
+            Plain,
+            ToneNumber,
+            ToneNumberInline,
+            Initial,
+            FirstLetter,
+            Final,
+            FinalPlain,
+            FinalToneNumber,
+            Bopomofo,
+            BopomofoFirst,
+        ] {
+            let opts = PinyinOptions {
+                style,
+                ..Default::default()
+            };
+            let t = pick_table(&opts);
+            assert!(!t.is_empty(), "{style:?} dispatch returned empty");
+        }
     }
 }
