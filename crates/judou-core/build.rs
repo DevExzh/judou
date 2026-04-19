@@ -599,6 +599,71 @@ fn build_pinyin_phrases(
     }
 }
 
+// -- Style-transform helpers (Task 3; Task 4 will extend) --------------------
+//
+// Copied verbatim (in logic) from `src/pinyin/mod.rs` so we can precompute
+// Plain / tone tables at build time. Per design doc §4.1, once Task 4 lands
+// all 14 blobs the runtime `strip_tone` / `syllable_tone` / format helpers
+// will be deleted. For Task 3 we keep both copies so the golden gate stays
+// green while the first two tables are wired end-to-end.
+
+/// Return the tone number (1..=4) for a tone-marked letter, or `None`.
+fn build_tone_number(c: char) -> Option<u8> {
+    match c {
+        'ā' | 'ē' | 'ī' | 'ō' | 'ū' | 'ǖ' => Some(1),
+        'á' | 'é' | 'í' | 'ó' | 'ú' | 'ǘ' | 'ń' | 'ḿ' => Some(2),
+        'ǎ' | 'ě' | 'ǐ' | 'ǒ' | 'ǔ' | 'ǚ' | 'ň' => Some(3),
+        'à' | 'è' | 'ì' | 'ò' | 'ù' | 'ǜ' | 'ǹ' => Some(4),
+        '\u{0304}' => Some(1), // combining macron
+        '\u{0301}' => Some(2), // combining acute accent
+        '\u{030C}' => Some(3), // combining caron
+        '\u{0300}' => Some(4), // combining grave accent
+        _ => None,
+    }
+}
+
+/// Strip the tone diacritic from a letter, returning the base letter.
+/// For combining diacritical marks returns `None` (the char is dropped).
+fn build_strip_tone(c: char) -> Option<char> {
+    match c {
+        'ā' | 'á' | 'ǎ' | 'à' => Some('a'),
+        'ē' | 'é' | 'ě' | 'è' => Some('e'),
+        'ī' | 'í' | 'ǐ' | 'ì' => Some('i'),
+        'ō' | 'ó' | 'ǒ' | 'ò' => Some('o'),
+        'ū' | 'ú' | 'ǔ' | 'ù' => Some('u'),
+        'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => Some('ü'),
+        'ń' | 'ň' | 'ǹ' => Some('n'),
+        'ḿ' => Some('m'),
+        'ê' => Some('ê'),
+        '\u{0300}' | '\u{0301}' | '\u{0304}' | '\u{030C}' => None,
+        _ => Some(c),
+    }
+}
+
+/// Plain style with default `PinyinOptions` (`v_to_u = false`): strip tone
+/// marks, preserve `ü` as `ü`. Matches `strip_to_plain_keep_umlaut` in
+/// `src/pinyin/mod.rs` under the default options.
+fn strip_tone_marks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if let Some(base) = build_strip_tone(c) {
+            out.push(base);
+        }
+        // combining marks -> dropped (None)
+    }
+    out
+}
+
+/// Return 1..=4 for tone-marked syllables, 5 for neutral.
+fn syllable_tone(s: &str) -> u8 {
+    for c in s.chars() {
+        if let Some(t) = build_tone_number(c) {
+            return t;
+        }
+    }
+    5
+}
+
 // -- Syllables ---------------------------------------------------------------
 
 fn load_syllables(data_path: &Path) -> (Vec<String>, HashMap<String, u16>) {
@@ -770,6 +835,24 @@ fn generate_dict_data_rs(
     write_bin("pinyin_phrase_trie.bin", &pinyin_phrases.phrase_trie_bytes);
     write_bin("pinyin_phrase_data.bin", &pinyin_phrases.phrase_data);
     write_bin("hmm.bin", hmm_blob);
+
+    // -- Task 3: plain syllable table + per-syllable tones ------------------
+    //
+    // Derive two parallel arrays from `syllables`:
+    //   * `syllables_plain`: default-Plain form (`ü` preserved as `ü`).
+    //   * `syllable_tones`:  1..=4 for tone-marked, 5 for neutral.
+    //
+    // Emitted via the Task 2 blob helpers so all 14 tables wired in Tasks
+    // 4-5 can follow the same pattern.
+    let plain: Vec<String> = syllables.iter().map(|s| strip_tone_marks(s)).collect();
+    let plain_refs: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let (plain_offs, plain_bytes) = build_offset_blob(&plain_refs);
+    write_blob(out_dir, "syllables_plain", &plain_offs, &plain_bytes)
+        .expect("cannot write syllables_plain blob");
+
+    let tones: Vec<u8> = syllables.iter().map(|s| syllable_tone(s)).collect();
+    write_u8_blob(out_dir, "syllable_tones", &tones)
+        .expect("cannot write syllable_tones blob");
 
     // Generate dict_data.rs.
     let rs_path = out_dir.join("dict_data.rs");
@@ -981,6 +1064,9 @@ fn verify_output(out_dir: &Path) {
         "pinyin_phrase_trie.bin",
         "pinyin_phrase_data.bin",
         "hmm.bin",
+        "syllables_plain_offsets.bin",
+        "syllables_plain_bytes.bin",
+        "syllable_tones.bin",
         "dict_data.rs",
     ];
     for name in &files {

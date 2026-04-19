@@ -51,6 +51,21 @@ fn write_blob(
     f.sync_all()
 }
 
+/// Write a flat `u8` blob to `{name}.bin` inside `out_dir`. Used for the
+/// per-syllable tone table (Task 3) and the flag-variant blobs of Tasks 4-5
+/// where each entry is a single byte.
+#[allow(dead_code)]
+fn write_u8_blob(
+    out_dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(out_dir.join(format!("{name}.bin")))?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +81,23 @@ mod tests {
             let slice = &bytes[offs[i] as usize..offs[i + 1] as usize];
             assert_eq!(std::str::from_utf8(slice).unwrap(), *s);
         }
+    }
+
+    #[test]
+    fn u8_blob_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "judou-blob-u8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data = [1u8, 2, 3, 5, 5];
+        write_u8_blob(&tmp, "tones", &data).unwrap();
+        let got = std::fs::read(tmp.join("tones.bin")).unwrap();
+        assert_eq!(got, data);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

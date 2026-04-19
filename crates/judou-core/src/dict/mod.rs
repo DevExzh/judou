@@ -202,6 +202,25 @@ impl DictData {
         &self.syllables
     }
 
+    /// Plain-style form of each syllable (tone marks stripped, `ü` preserved
+    /// as `ü`, matching the default `PinyinStyle::Plain` output with
+    /// `v_to_u = false`). Parallel to [`Self::syllables`]:
+    /// `syllables_plain()[i]` is the Plain form of `syllables()[i]`.
+    ///
+    /// Precomputed at build time via `build.rs` and loaded zero-copy through
+    /// `include_bytes!`. Decoded once on first call and cached.
+    pub fn syllables_plain(&self) -> &'static [&'static str] {
+        SYLLABLES_PLAIN_DECODED
+            .get_or_init(|| decode_offset_blob(SYLLABLES_PLAIN_OFFSETS, SYLLABLES_PLAIN_BYTES))
+            .as_slice()
+    }
+
+    /// Tone number (1..=4) for each tone-marked syllable, 5 for neutral.
+    /// Parallel to [`Self::syllables`].
+    pub fn syllable_tones(&self) -> &'static [u8] {
+        SYLLABLE_TONES
+    }
+
     /// Look up the S->T character mapping for a codepoint.
     pub fn st_char(&self, cp: u32) -> Option<char> {
         if cp < CJK_BASE {
@@ -256,6 +275,57 @@ impl DictData {
 
 // Pull in the generated `_build_dict_data()` function from the build script.
 include!(concat!(env!("OUT_DIR"), "/dict_data.rs"));
+
+// ---------------------------------------------------------------------------
+// 4.3a  Task 3: syllables_plain + syllable_tones precomputed blobs
+//
+// Parallel to the `syllables` list: each entry at index `i` corresponds to
+// the same syllable as `syllables[i]`. `syllables_plain[i]` is the default
+// `PinyinStyle::Plain` form (tone marks stripped, `ü` preserved as `ü`);
+// `syllable_tones[i]` is 1..=4 for tone-marked syllables and 5 for neutral.
+// ---------------------------------------------------------------------------
+
+static SYLLABLES_PLAIN_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_plain_offsets.bin"));
+static SYLLABLES_PLAIN_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_plain_bytes.bin"));
+static SYLLABLE_TONES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/syllable_tones.bin"));
+
+static SYLLABLES_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+/// Decode a `(offsets, bytes)` blob pair into a `Vec<&'static str>`.
+///
+/// `offsets_bytes` is `(N+1)` little-endian `u32`s where `offsets[0] = 0` and
+/// `offsets[N] = data.len()`. Each entry is `&data[offsets[i]..offsets[i+1]]`.
+/// Bytes are guaranteed UTF-8 because they were written from `&str` at build
+/// time.
+fn decode_offset_blob(offsets_bytes: &'static [u8], data: &'static [u8]) -> Vec<&'static str> {
+    assert!(
+        offsets_bytes.len() >= 4 && offsets_bytes.len().is_multiple_of(4),
+        "offsets blob size must be a non-empty multiple of 4"
+    );
+    let n_entries = offsets_bytes.len() / 4 - 1;
+    let mut out = Vec::with_capacity(n_entries);
+
+    // Read offset i as u32-LE.
+    let read_off = |i: usize| -> usize {
+        let base = i * 4;
+        u32::from_le_bytes([
+            offsets_bytes[base],
+            offsets_bytes[base + 1],
+            offsets_bytes[base + 2],
+            offsets_bytes[base + 3],
+        ]) as usize
+    };
+
+    for i in 0..n_entries {
+        let a = read_off(i);
+        let b = read_off(i + 1);
+        let slice = &data[a..b];
+        out.push(std::str::from_utf8(slice).expect("syllables_plain_bytes must be valid UTF-8"));
+    }
+    out
+}
 
 /// Global singleton for dictionary data.
 static GLOBAL_DICT: OnceLock<DictData> = OnceLock::new();
@@ -443,5 +513,56 @@ mod tests {
             "syllable index {} out of range",
             si
         );
+    }
+
+    // -- 4.3a Tests (Task 3: syllables_plain + syllable_tones) ---------------
+
+    #[test]
+    fn plain_and_tones_tables_shape() {
+        let d = DictData::global();
+        assert_eq!(d.syllables_plain().len(), d.syllables().len());
+        assert_eq!(d.syllable_tones().len(), d.syllables().len());
+        let idx = d.syllables().iter().position(|s| *s == "zhōng").unwrap();
+        assert_eq!(d.syllables_plain()[idx], "zhong");
+        assert_eq!(d.syllable_tones()[idx], 1);
+    }
+
+    #[test]
+    fn plain_and_tones_decode_is_cached() {
+        let d = DictData::global();
+        let a = d.syllables_plain().as_ptr();
+        let b = d.syllables_plain().as_ptr();
+        assert_eq!(a, b, "decoded plain table must be cached");
+    }
+
+    #[test]
+    fn plain_preserves_umlaut() {
+        let d = DictData::global();
+        // Any ü-containing syllable must retain `ü` in the Plain form
+        // (default PinyinOptions has v_to_u = false).
+        if let Some(idx) = d.syllables().iter().position(|s| s.contains('ü')
+            || s.contains('ǖ') || s.contains('ǘ') || s.contains('ǚ') || s.contains('ǜ'))
+        {
+            assert!(
+                d.syllables_plain()[idx].contains('ü'),
+                "Plain form of {:?} must preserve ü, got {:?}",
+                d.syllables()[idx],
+                d.syllables_plain()[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn tones_in_range() {
+        let d = DictData::global();
+        for (i, &t) in d.syllable_tones().iter().enumerate() {
+            assert!(
+                (1..=5).contains(&t),
+                "tone for syllable {} ({:?}) out of range: {}",
+                i,
+                d.syllables()[i],
+                t
+            );
+        }
     }
 }
