@@ -731,11 +731,22 @@ pub(crate) fn convert_prescan(
     if style == PinyinStyle::ToneMark {
         tone_mark_result
     } else {
+        // Task C: mirror Task B's owned-path pick_table hoist into the
+        // pre-scan fusion path. One dispatcher call outside the loop
+        // hands back a `&'static [&'static str]` whose entries we index
+        // by the post-sandhi dict index in `sandhi_indices`. Slots with
+        // `SANDHI_SENTINEL` (disambiguate fallback "?" / ASCII / Other)
+        // fall through to the runtime formatter, preserving behaviour.
+        let opts = PinyinOptions::with_style(style);
+        let table = pick_table(&opts);
         tone_mark_result
             .iter()
             .zip(has_pinyin.iter())
-            .map(|(s, &is_pinyin)| {
-                if is_pinyin {
+            .zip(sandhi_indices.iter())
+            .map(|((s, &is_pinyin), &idx)| {
+                if is_pinyin && idx != SANDHI_SENTINEL {
+                    table[idx as usize].to_string()
+                } else if is_pinyin {
                     format_syllable(s, style)
                 } else {
                     s.clone()
@@ -977,17 +988,22 @@ mod tests {
     /// CJK fixture spanning tones 1/2/3/4/neutral plus a neutral-tone
     /// trailing particle. Guards against codegen drift between the
     /// baked ToneMark blob and `format_syllable_with`.
+    ///
+    /// Task C extension: also exercises non-ToneMark styles (Plain,
+    /// ToneNumber) on both the owned `convert` path and the pre-scan
+    /// `convert_prescan` fusion path, per-syllable, to guard against
+    /// blob drift in the newly hoisted `pick_table` call sites. Fixture
+    /// widened with 四 (sì, tone 4) to cover all four lexical tones.
     #[test]
     fn convert_tonemark_blob_matches_format_syllable_with() {
         use crate::pinyin::format::format_syllable_with;
         use crate::pinyin::tables::pick_table;
 
         let conv = PinyinConverter::new(DictData::global());
-        // Covers tone 1 (中, zhōng), tone 2 (文, wén), tone 3 (处, chǔ
-        // in 处理), tone 4 (很, hěn — actually tone 3; use 好 tone 3 and
-        // 子 neutral). Use a fixture that hits multiple tones; indices
-        // come from the static syllable table.
-        let fixture = "中文处理很好子";
+        // Tone 1 中 (zhōng), tone 2 文 (wén), tone 3 处/好 (chǔ/hǎo),
+        // tone 4 四 (sì), neutral 子 (zi). Now covers all four lexical
+        // tones plus neutral.
+        let fixture = "中文处理四好子";
         let got = conv.convert(fixture, PinyinStyle::ToneMark);
         assert_eq!(got.len(), fixture.chars().count());
 
@@ -1020,6 +1036,41 @@ mod tests {
                 assert_eq!(
                     raw_strings[i], tonemark_table[idx as usize],
                     "pick_table[{idx}] disagrees with convert_raw string at position {i}"
+                );
+            }
+        }
+
+        // Task B/C coverage: non-ToneMark styles on both the owned path
+        // (`convert`, post-Task-B) and the pre-scan fusion path
+        // (`convert_prescan`, Task C) must match `format_syllable_with`
+        // syllable-by-syllable. Each failure points at the exact index
+        // and style that diverged.
+        let scan = crate::pipeline::pre_scan(fixture);
+        for &style in &[PinyinStyle::Plain, PinyinStyle::ToneNumber] {
+            let style_opts = PinyinOptions::with_style(style);
+
+            // Owned path — post-Task-B blob lookup.
+            let owned = conv.convert(fixture, style);
+            assert_eq!(owned.len(), fixture.chars().count());
+            for (i, syl) in owned.iter().enumerate() {
+                let expected = format_syllable_with(&got[i], &style_opts);
+                assert_eq!(
+                    *syl, expected,
+                    "owned convert({style:?})[{i}] blob drift: got {syl:?}, want {expected:?}"
+                );
+            }
+
+            // Pre-scan fusion path — Task C blob lookup. Must agree
+            // syllable-by-syllable with the owned-path output for the
+            // same fixture/style.
+            let prescan =
+                conv.convert_prescan(fixture, &scan.chunks, &scan.codepoints, style, None);
+            assert_eq!(prescan.len(), owned.len());
+            for (i, (p, o)) in prescan.iter().zip(owned.iter()).enumerate() {
+                assert_eq!(
+                    p, o,
+                    "convert_prescan({style:?})[{i}] disagrees with convert({style:?})[{i}]: \
+                     prescan={p:?}, owned={o:?}"
                 );
             }
         }
