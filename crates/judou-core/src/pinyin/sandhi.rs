@@ -20,7 +20,7 @@
 //!   `"yi"` strings which are not present in the tone-marked syllable
 //!   table; they therefore cannot be represented as a `u16 -> u16`
 //!   entry and are handled by the dedicated post-pass helpers
-//!   [`apply_neutral_sandhi_strings`] /
+//!   [`apply_neutral_sandhi_cows`] /
 //!   [`apply_neutral_sandhi_syllables`] in this module.
 //!
 //! * Callers may set `indices[i] == `[`ASCII_SENTINEL`] (i.e.
@@ -104,8 +104,8 @@ pub(super) fn sandhi_yi_tone23() -> u16 {
 /// are intentionally *not* handled here: the plain `"bu"` / `"yi"`
 /// targets are not present in the tone-marked syllable table and so
 /// cannot be expressed as a syllable-index rewrite. Call
-/// [`apply_neutral_sandhi_strings`] or
-/// [`apply_neutral_sandhi_syllables`] on the String/syllable-typed
+/// [`apply_neutral_sandhi_cows`] or
+/// [`apply_neutral_sandhi_syllables`] on the Cow/syllable-typed
 /// output after this pass to cover those.
 ///
 /// `input_chars` and `indices` must have the same length (one entry
@@ -172,7 +172,6 @@ pub(crate) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones
 /// Chinese counting digit characters (excluding 一 itself).
 /// When 一 is followed by one of these, it is in an enumeration
 /// context and tone sandhi does not apply.
-#[allow(dead_code)] // Neutral-tone A不A/A一A post-pass lives in mod.rs.
 fn is_counting_digit(ch: char) -> bool {
     matches!(
         ch,
@@ -180,37 +179,7 @@ fn is_counting_digit(ch: char) -> bool {
     )
 }
 
-/// Apply the two neutral-tone A不A / A一A rewrites to a `String`-vec
-/// output in place.
-///
-/// The neutral-tone forms `"bu"` and `"yi"` are not present in the
-/// tone-marked syllable table and so cannot be expressed as a
-/// syllable-index rewrite; [`apply_tone_sandhi`] therefore leaves
-/// them to this post-pass. The rewrite fires when `input_chars[i]`
-/// is `不` or `一` and is flanked on both sides by the same
-/// character (e.g. 看不看, 走一走).
-#[allow(dead_code)] // Kept for reference; live paths use the Cow/syllable variants.
-pub(crate) fn apply_neutral_sandhi_strings(input_chars: &[char], out: &mut [String]) {
-    let n = out.len();
-    if n < 3 {
-        return;
-    }
-    for i in 1..n - 1 {
-        let ch = input_chars[i];
-        if ch != '不' && ch != '一' {
-            continue;
-        }
-        if input_chars[i - 1] == input_chars[i + 1] {
-            out[i] = if ch == '不' {
-                "bu".to_owned()
-            } else {
-                "yi".to_owned()
-            };
-        }
-    }
-}
-
-/// Like [`apply_neutral_sandhi_strings`] but for a
+/// Like [`apply_neutral_sandhi_cows`] but for a
 /// `PinyinSyllable<'static>` slice; rewritten slots become owned.
 pub(crate) fn apply_neutral_sandhi_syllables(
     input_chars: &[char],

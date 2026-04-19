@@ -59,8 +59,8 @@ fn convert_ref_with_tonemark_is_zero_alloc_after_warmup() {
 
     println!("convert_ref_with warm-call allocation delta: {delta}");
     assert!(
-        delta <= 8,
-        "convert_ref_with allocated {delta} times on warm call (>8)"
+        delta <= 7,
+        "convert_ref_with allocated {delta} times on warm call (>7)"
     );
 }
 
@@ -115,21 +115,24 @@ fn convert_with_all_styles_minimal_alloc_after_warmup() {
         // the `convert_ref_with` fast path — allocates a handful of
         // per-call `Vec`s (three parallel outputs plus a `consumed_chars`
         // `Vec<char>` per phrase-trie match). That base overhead is
-        // independent of Task E and constrained by the test input's
+        // independent of Task E/G and constrained by the test input's
         // phrase boundaries ("我们", "北京", "不对", etc.).
         //
-        // Bopomofo styles go through the runtime pinyin-to-zhuyin
-        // translator which pushes a fresh `String` per syllable plus
-        // internal working buffers; allow more headroom.
+        // After Task G rewired `convert_with` through
+        // `pick_table_if_baked`, every style (including Bopomofo /
+        // BopomofoFirst) borrows from a pre-baked blob instead of
+        // invoking the runtime `format_syllable_with` translator, so
+        // the per-style budgets collapse from 24/48/128 to
+        // `observed + 2` across the board.
         let bound = match style {
             // ToneMark borrows every CJK syllable from the static blob;
             // no per-syllable allocation on top of the `convert_raw`
-            // base overhead.
-            PinyinStyle::ToneMark => 24,
-            PinyinStyle::Bopomofo | PinyinStyle::BopomofoFirst => 128,
-            // Other styles allocate one formatted String per syllable
-            // through the formatter.
-            _ => 48,
+            // base overhead. Observed: 17.
+            PinyinStyle::ToneMark => 19,
+            // All other baked styles (including Bopomofo /
+            // BopomofoFirst) share the same `convert_raw` base cost
+            // plus one additional slot for the result `Vec`. Observed: 18.
+            _ => 20,
         };
 
         assert!(
