@@ -72,7 +72,7 @@ fn exercise_all(ju: &Judou, input: &str, label: &str) {
             },
         );
     }
-    let _h = ju.pinyin_heteronym(input);
+    let _h = ju.pinyin_heteronym(input, PinyinStyle::ToneMark);
     for &style in STYLES {
         let _h = ju.pinyin_heteronym_with(
             input,
@@ -220,7 +220,7 @@ fn iterator_parity_all_modes() {
 fn heteronym_non_polyphonic_shape() {
     let ju = Judou::new();
     let input = "天气好";
-    let het = ju.pinyin_heteronym(input);
+    let het = ju.pinyin_heteronym(input, PinyinStyle::ToneMark);
     let cjk_count = input.chars().filter(|c| (*c as u32) >= 0x4E00).count();
     assert_eq!(het.len(), cjk_count, "heteronym row count mismatch");
     for row in &het {
@@ -231,7 +231,7 @@ fn heteronym_non_polyphonic_shape() {
 #[test]
 fn heteronym_includes_polyphone_readings() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("行");
+    let het = ju.pinyin_heteronym("行", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 1);
     assert!(!het[0].is_empty());
 }

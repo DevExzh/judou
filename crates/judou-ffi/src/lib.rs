@@ -383,7 +383,7 @@ pub unsafe extern "C" fn judou_pinyin_heteronym(
         let c_str = unsafe { CStr::from_ptr(input) };
         let input_str = c_str.to_str().ok()?;
         let readings: Vec<Vec<CString>> = ju
-            .pinyin_heteronym(input_str)
+            .pinyin_heteronym(input_str, judou_core::PinyinStyle::ToneMark)
             .into_iter()
             .map(|alts| {
                 alts.into_iter()

@@ -202,13 +202,22 @@ impl Judou {
     }
 
     /// Convert Chinese text to pinyin, returning all possible readings
-    /// for polyphonic characters. Always returns ToneMark-style readings;
-    /// use [`Self::pinyin_heteronym_with`] to honour a [`PinyinOptions`].
-    pub fn pinyin_heteronym(&self, input: &str) -> Vec<Vec<String>> {
-        self.pinyin_heteronym_ref(input)
-            .into_iter()
-            .map(|row| row.into_iter().map(PinyinSyllable::into_owned).collect())
-            .collect()
+    /// for polyphonic characters. The `style` argument selects the
+    /// output format for every reading; use [`Self::pinyin_heteronym_with`]
+    /// when you need extra [`PinyinOptions`] flags (e.g. `v_to_u`).
+    ///
+    /// Breaking change in v0.3.0: this method previously took only
+    /// `&self, input` and always emitted ToneMark readings. Pass
+    /// [`PinyinStyle::ToneMark`] for the old behaviour.
+    pub fn pinyin_heteronym(&self, input: &str, style: PinyinStyle) -> Vec<Vec<String>> {
+        self.pinyin_heteronym_with(
+            input,
+            &PinyinOptions {
+                style,
+                heteronym: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Heteronym mode honouring [`PinyinOptions`] (notably `opts.style`).

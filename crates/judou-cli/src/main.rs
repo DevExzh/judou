@@ -245,8 +245,9 @@ fn main() -> io::Result<()> {
             let reader = open_input(&io_args.input)?;
             let writer = open_output(&io_args.output)?;
             if heteronym {
+                let py_style = style.to_style();
                 process_lines(reader, writer, |line| {
-                    ju.pinyin_heteronym(line)
+                    ju.pinyin_heteronym(line, py_style)
                         .into_iter()
                         .map(|alts| alts.join(","))
                         .collect::<Vec<_>>()

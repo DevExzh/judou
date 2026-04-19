@@ -349,7 +349,7 @@ fn daxue_first_letter() {
 #[test]
 fn pypinyin_zhongxin_heteronym_tone_mark() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("中心");
+    let het = ju.pinyin_heteronym("中心", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     assert_eq!(het[0], vec!["zhōng", "zhòng"]);
     assert_eq!(het[1], vec!["xīn"]);
@@ -363,7 +363,7 @@ fn pypinyin_zhongxin_heteronym_tone_number() {
     let ju = Judou::new();
     // Note: judou's pinyin_heteronym() always returns ToneMark style.
     // Testing the raw heteronym output here.
-    let het = ju.pinyin_heteronym("中心");
+    let het = ju.pinyin_heteronym("中心", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // Would need style conversion; this is a conceptual test.
     assert_eq!(het[0], vec!["zhōng", "zhòng"]);
@@ -376,7 +376,7 @@ fn pypinyin_zhongxin_heteronym_tone_number() {
 #[test]
 fn pypinyin_zhongxin_heteronym_initial() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("中心");
+    let het = ju.pinyin_heteronym("中心", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // In python-pinyin, heteronym + INITIALS deduplicates: [['zh'], ['x']]
     // judou's pinyin_heteronym returns ToneMark readings; extracting initials
@@ -391,7 +391,7 @@ fn pypinyin_zhongxin_heteronym_initial() {
 #[test]
 fn pypinyin_zhongxin_heteronym_first_letter() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("中心");
+    let het = ju.pinyin_heteronym("中心", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // In python-pinyin, heteronym + FIRST_LETTER: [['z', 'z'], ['x']]
     // Verify readings start with expected letters
@@ -404,7 +404,7 @@ fn pypinyin_zhongxin_heteronym_first_letter() {
 #[test]
 fn pypinyin_zhaoyang_heteronym_tone_mark() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("朝阳");
+    let het = ju.pinyin_heteronym("朝阳", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     assert_eq!(het[0], vec!["zhāo", "cháo"]);
     assert_eq!(het[1], vec!["yáng"]);
@@ -416,7 +416,7 @@ fn pypinyin_zhaoyang_heteronym_tone_mark() {
 #[test]
 fn pypinyin_zhaoyang_heteronym_plain() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("朝阳");
+    let het = ju.pinyin_heteronym("朝阳", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // pinyin_heteronym returns ToneMark; plain conversion would be by caller
     assert_eq!(het[0], vec!["zhāo", "cháo"]);
@@ -429,7 +429,7 @@ fn pypinyin_zhaoyang_heteronym_plain() {
 #[test]
 fn pypinyin_zhaoyang_heteronym_tone_number() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("朝阳");
+    let het = ju.pinyin_heteronym("朝阳", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     assert_eq!(het[0], vec!["zhāo", "cháo"]);
     assert_eq!(het[1], vec!["yáng"]);
@@ -440,7 +440,7 @@ fn pypinyin_zhaoyang_heteronym_tone_number() {
 #[test]
 fn pypinyin_zhaoyang_heteronym_initial() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("朝阳");
+    let het = ju.pinyin_heteronym("朝阳", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // In strict mode: [['zh', 'ch'], ['']] (y is not an initial)
     // judou treats y as initial, so would return [['zh...', 'ch...'], ['y...']]
@@ -453,7 +453,7 @@ fn pypinyin_zhaoyang_heteronym_initial() {
 #[test]
 fn pypinyin_zhaoyang_heteronym_first_letter() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("朝阳");
+    let het = ju.pinyin_heteronym("朝阳", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // First letters of zhāo→z, cháo→c, yáng→y
     assert!(het[0].iter().any(|r| r.starts_with('z')));
@@ -466,7 +466,7 @@ fn pypinyin_zhaoyang_heteronym_first_letter() {
 #[test]
 fn pinyinpro_haohaoxuexi_heteronym() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("好好学习");
+    let het = ju.pinyin_heteronym("好好学习", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 4);
     assert_eq!(het[0], vec!["hǎo", "hào"]);
     assert_eq!(het[1], vec!["hǎo", "hào"]);
@@ -478,7 +478,7 @@ fn pinyinpro_haohaoxuexi_heteronym() {
 #[test]
 fn zhongguo_heteronym() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("中国");
+    let het = ju.pinyin_heteronym("中国", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // 中 is polyphonic: zhōng / zhòng
     assert!(het[0].contains(&"zhōng".to_string()));
@@ -489,7 +489,7 @@ fn zhongguo_heteronym() {
 #[test]
 fn daxue_heteronym() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("大学");
+    let het = ju.pinyin_heteronym("大学", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // 大 is polyphonic: dà / dài / tài
     assert!(het[0].contains(&"dà".to_string()));
@@ -503,7 +503,7 @@ fn daxue_heteronym() {
 #[test]
 fn single_zhong_heteronym() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("中");
+    let het = ju.pinyin_heteronym("中", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 1);
     assert!(het[0].contains(&"zhōng".to_string()));
 }
@@ -553,7 +553,7 @@ fn empty_string_first_letter() {
 #[test]
 fn empty_string_heteronym() {
     let ju = Judou::new();
-    assert_eq!(ju.pinyin_heteronym(""), Vec::<Vec<String>>::new());
+    assert_eq!(ju.pinyin_heteronym("", PinyinStyle::ToneMark), Vec::<Vec<String>>::new());
 }
 
 // ===========================================================================
@@ -946,7 +946,7 @@ fn long_phrase_first_letter() {
 #[test]
 fn long_phrase_heteronym() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("中国人大学");
+    let het = ju.pinyin_heteronym("中国人大学", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 5);
     // All current mappings are single-reading
     assert!(het[0].contains(&"zhōng".to_string()));
@@ -1066,7 +1066,7 @@ fn pinyinpro_shuobushuo_tone_sandhi() {
 #[test]
 fn pinyinpro_hao_multiple() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("好");
+    let het = ju.pinyin_heteronym("好", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 1);
     assert_eq!(het[0], vec!["hǎo", "hào"]);
 }
@@ -1079,7 +1079,7 @@ fn pinyinpro_hao_multiple() {
 #[test]
 fn heteronym_empty() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("");
+    let het = ju.pinyin_heteronym("", PinyinStyle::ToneMark);
     assert!(het.is_empty());
 }
 
@@ -1087,7 +1087,7 @@ fn heteronym_empty() {
 #[test]
 fn heteronym_ascii() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("AB");
+    let het = ju.pinyin_heteronym("AB", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     assert_eq!(het[0], vec!["A"]);
     assert_eq!(het[1], vec!["B"]);
@@ -1097,7 +1097,7 @@ fn heteronym_ascii() {
 #[test]
 fn heteronym_mixed() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("A中B");
+    let het = ju.pinyin_heteronym("A中B", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 3);
     assert_eq!(het[0], vec!["A"]);
     assert!(het[1].contains(&"zhōng".to_string()));
@@ -1285,8 +1285,8 @@ fn consistency_multiple_calls() {
 #[test]
 fn consistency_heteronym_multiple_calls() {
     let ju = Judou::new();
-    let r1 = ju.pinyin_heteronym("中国");
-    let r2 = ju.pinyin_heteronym("中国");
+    let r1 = ju.pinyin_heteronym("中国", PinyinStyle::ToneMark);
+    let r2 = ju.pinyin_heteronym("中国", PinyinStyle::ToneMark);
     assert_eq!(r1, r2);
 }
 
