@@ -63,10 +63,19 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
     let mut pos: usize = 0;
     let mut result: Vec<Vec<PinyinSyllable<'static>>> = Vec::with_capacity(input.len() / 2);
 
-    // Per-run byte offsets within `input` for each codepoint collected
-    // into the scratch buffer. Cleared & reused across runs. Lives
-    // outside the loop so its allocation is amortized across the call.
-    let mut run_byte_offsets: Vec<usize> = Vec::new();
+    // Hold a single mutable borrow of the scratch cell for the whole
+    // call and split it via destructuring. None of the helper calls
+    // below (`gather::disambiguate`, `dict.heteronym_indices`,
+    // `conv.char_trie.default_reading`) touch `conv.scratch`, so no
+    // nested borrows are required.
+    let mut scratch_guard = conv.scratch.borrow_mut();
+    let Scratch {
+        codepoints,
+        indices,
+        run_byte_offsets,
+        ..
+    } = &mut *scratch_guard;
+    run_byte_offsets.clear();
 
     while pos < len {
         // --- ASCII fast lane ---
@@ -86,37 +95,27 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
         // fallback remain per-position.
         let run_start = pos;
         run_byte_offsets.clear();
-        {
-            let mut scratch = conv.scratch.borrow_mut();
-            let Scratch {
-                codepoints,
-                indices,
-            } = &mut *scratch;
-            codepoints.clear();
-            let mut scan = pos;
-            while scan < len {
-                let b = bytes[scan];
-                if b < 0x80 {
-                    break;
-                }
-                // SAFETY: `input` is valid UTF-8, so any non-ASCII byte
-                // begins a valid multi-byte sequence.
-                let ch = input[scan..].chars().next().unwrap();
-                run_byte_offsets.push(scan);
-                codepoints.push(ch as u32);
-                scan += ch.len_utf8();
+        codepoints.clear();
+        let mut scan = pos;
+        while scan < len {
+            let b = bytes[scan];
+            if b < 0x80 {
+                break;
             }
-            gather::gather_cjk_run(codepoints, &conv.flat_table[..], indices);
+            // SAFETY: `input` is valid UTF-8, so any non-ASCII byte
+            // begins a valid multi-byte sequence.
+            let ch = input[scan..].chars().next().unwrap();
+            run_byte_offsets.push(scan);
+            codepoints.push(ch as u32);
+            scan += ch.len_utf8();
         }
+        gather::gather_cjk_run(codepoints, &conv.flat_table[..], indices);
 
         let run_len = run_byte_offsets.len();
         let mut i = 0;
         while i < run_len {
             debug_assert_eq!(pos, run_byte_offsets[i]);
-            let cp = {
-                let scratch = conv.scratch.borrow();
-                scratch.codepoints[i]
-            };
+            let cp = codepoints[i];
             // SAFETY: cp was decoded from valid UTF-8 above.
             let ch = unsafe { char::from_u32_unchecked(cp) };
             let ch_len = ch.len_utf8();
@@ -124,10 +123,7 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
             if (CJK_BASE..CJK_LIMIT).contains(&cp) {
                 // Use the SIMD-gathered syllable index for the monophonic
                 // fast path.
-                let syllable_idx = {
-                    let scratch = conv.scratch.borrow();
-                    scratch.indices[i]
-                };
+                let syllable_idx = indices[i];
 
                 if syllable_idx == POLYPHONIC {
                     // O(log N) lookup — replaces the pre-Task-19

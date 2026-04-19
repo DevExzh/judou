@@ -32,11 +32,28 @@ use super::{
 /// Reusable scratch buffers for CJK-run codepoint decoding and
 /// SIMD-gather syllable indices. Owned by [`PinyinConverter`] and
 /// reused across calls to keep zero allocations in the hot path.
+///
+/// Fields past `indices` are also reused by
+/// [`convert_tonemark_borrowed`] (and the heteronym variant) to hold
+/// the per-call decode/sandhi buffers that used to be fresh `Vec`s.
+/// Callers are responsible for `clear()`ing each buffer before use.
 #[derive(Default)]
 #[allow(dead_code)]
 pub(crate) struct Scratch {
     pub codepoints: Vec<u32>,
     pub indices: Vec<u16>,
+    pub input_chars: Vec<char>,
+    pub natural_idx: Vec<Option<u16>>,
+    pub run_byte_offsets: Vec<usize>,
+    pub sandhi_indices: Vec<u16>,
+    /// Snapshot of `sandhi_indices` captured before
+    /// `apply_tone_sandhi` mutates it, used to diff for the
+    /// index-to-syllable rewrite pass. Replaces the prior
+    /// `sandhi_indices.clone()` allocation.
+    pub sandhi_prev: Vec<u16>,
+    /// Per-phrase-hit decoded chars for the polyphone/phrase-trie
+    /// branches. Cleared before each use.
+    pub consumed_chars: Vec<char>,
 }
 
 /// Gather pinyin syllable indices for a run of codepoints via the
@@ -190,6 +207,7 @@ pub(super) fn convert_raw(conv: &PinyinConverter<'_>, input: &str) -> (Vec<Strin
             let Scratch {
                 codepoints,
                 indices,
+                ..
             } = &mut *scratch;
             codepoints.clear();
             let mut scan = pos;
@@ -385,10 +403,25 @@ pub(super) fn convert_tonemark_borrowed(
     let mut pos: usize = 0;
 
     let mut result: Vec<PinyinSyllable<'static>> = Vec::with_capacity(input.len() / 2);
-    let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
-    let mut natural_idx: Vec<Option<u16>> = Vec::with_capacity(input.len() / 2);
 
-    let mut run_byte_offsets: Vec<usize> = Vec::new();
+    // Hold a single mutable borrow of the scratch cell for the whole
+    // call and split it via destructuring. `disambiguate_phrase` does
+    // not touch `conv.scratch`, so no nested borrows are required.
+    let mut scratch_guard = conv.scratch.borrow_mut();
+    let Scratch {
+        codepoints,
+        indices,
+        input_chars,
+        natural_idx,
+        run_byte_offsets,
+        sandhi_indices,
+        sandhi_prev,
+        consumed_chars,
+    } = &mut *scratch_guard;
+
+    input_chars.clear();
+    natural_idx.clear();
+    run_byte_offsets.clear();
 
     while pos < len {
         let skip = crate::simd::ascii_skip(&bytes[pos..]);
@@ -405,35 +438,25 @@ pub(super) fn convert_tonemark_borrowed(
 
         let run_start = pos;
         run_byte_offsets.clear();
-        {
-            let mut scratch = conv.scratch.borrow_mut();
-            let Scratch {
-                codepoints,
-                indices,
-            } = &mut *scratch;
-            codepoints.clear();
-            let mut scan = pos;
-            while scan < len {
-                let b = bytes[scan];
-                if b < 0x80 {
-                    break;
-                }
-                let ch = input[scan..].chars().next().unwrap();
-                run_byte_offsets.push(scan);
-                codepoints.push(ch as u32);
-                scan += ch.len_utf8();
+        codepoints.clear();
+        let mut scan = pos;
+        while scan < len {
+            let b = bytes[scan];
+            if b < 0x80 {
+                break;
             }
-            gather_cjk_run(codepoints, &conv.flat_table[..], indices);
+            let ch = input[scan..].chars().next().unwrap();
+            run_byte_offsets.push(scan);
+            codepoints.push(ch as u32);
+            scan += ch.len_utf8();
         }
+        gather_cjk_run(codepoints, &conv.flat_table[..], indices);
 
         let run_len = run_byte_offsets.len();
         let mut i = 0;
         while i < run_len {
             debug_assert_eq!(pos, run_byte_offsets[i]);
-            let cp = {
-                let scratch = conv.scratch.borrow();
-                scratch.codepoints[i]
-            };
+            let cp = codepoints[i];
             let ch = unsafe { char::from_u32_unchecked(cp) };
             let ch_len = ch.len_utf8();
 
@@ -444,13 +467,13 @@ pub(super) fn convert_tonemark_borrowed(
                     && matched_len > ch_len
                 {
                     let char_count = input[pos..pos + matched_len].chars().count();
-                    let indices = conv
+                    let phrase_indices = conv
                         .phrase_trie
                         .get_phrase_pinyin_indices(value_bytes, char_count);
-                    if !indices.is_empty() {
-                        let consumed_chars: Vec<char> =
-                            input[pos..pos + matched_len].chars().collect();
-                        for (k, &idx) in indices.iter().enumerate() {
+                    if !phrase_indices.is_empty() {
+                        consumed_chars.clear();
+                        consumed_chars.extend(input[pos..pos + matched_len].chars());
+                        for (k, &idx) in phrase_indices.iter().enumerate() {
                             let s_static = syl_static(idx);
                             result.push(PinyinSyllable::borrowed(s_static));
                             input_chars.push(if k < consumed_chars.len() {
@@ -475,15 +498,12 @@ pub(super) fn convert_tonemark_borrowed(
                     }
                 }
 
-                let syllable_idx = {
-                    let scratch = conv.scratch.borrow();
-                    scratch.indices[i]
-                };
+                let syllable_idx = indices[i];
 
                 if syllable_idx == POLYPHONIC {
                     let (syllables, consumed) = disambiguate_phrase(conv, input, pos, ch);
-                    let consumed_chars: Vec<char> =
-                        input[pos..pos + consumed].chars().collect();
+                    consumed_chars.clear();
+                    consumed_chars.extend(input[pos..pos + consumed].chars());
                     for (k, syl) in syllables.into_iter().enumerate() {
                         let found = static_syllables
                             .iter()
@@ -548,23 +568,26 @@ pub(super) fn convert_tonemark_borrowed(
 
     debug_assert_eq!(result.len(), natural_idx.len());
 
-    let mut sandhi_indices: Vec<u16> = natural_idx
-        .iter()
-        .map(|o| o.unwrap_or(SANDHI_SENTINEL))
-        .collect();
-    let indices_before = sandhi_indices.clone();
+    sandhi_indices.clear();
+    sandhi_indices.extend(
+        natural_idx
+            .iter()
+            .map(|o| o.unwrap_or(SANDHI_SENTINEL)),
+    );
+    sandhi_prev.clear();
+    sandhi_prev.extend_from_slice(sandhi_indices);
     sandhi::apply_tone_sandhi(
-        &input_chars,
-        &mut sandhi_indices,
+        input_chars,
+        sandhi_indices,
         DictData::global().syllable_tones(),
     );
     for i in 0..result.len() {
-        if sandhi_indices[i] != indices_before[i] {
+        if sandhi_indices[i] != sandhi_prev[i] {
             let s_static = syl_static(sandhi_indices[i]);
             result[i] = PinyinSyllable::borrowed(s_static);
         }
     }
-    sandhi::apply_neutral_sandhi_syllables(&input_chars, &mut result);
+    sandhi::apply_neutral_sandhi_syllables(input_chars, &mut result);
     debug_assert_eq!(result.len(), natural_idx.len());
 
     result
