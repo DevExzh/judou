@@ -9,9 +9,6 @@
 use crate::PinyinOptions;
 use crate::PinyinStyle;
 
-// Not yet wired into the hot paths; migration is Task 10/11/12. The `#[cfg(test)]`
-// tests below exercise every arm, and clippy would otherwise flag dead_code.
-#[allow(dead_code)]
 pub(crate) fn pick_table(opts: &PinyinOptions) -> &'static [&'static str] {
     let d = crate::dict::DictData::global();
     use PinyinStyle::*;
@@ -28,15 +25,9 @@ pub(crate) fn pick_table(opts: &PinyinOptions) -> &'static [&'static str] {
     ) {
         (Plain, true, _, _) => d.syllables_plain_vtou(),
         (Plain, _, _, _) => d.syllables_plain(),
-        // ToneMark's canonical table is `DictData::syllables()` (returns
-        // `&[String]`), not a `&'static [&'static str]` blob. Callers must
-        // special-case ToneMark via the borrowed-syllable path before
-        // dispatching here; reaching this arm indicates misuse, so it is
-        // unreachable. Migration is Task 10/11/12.
-        (ToneMark, _, _, _) => unreachable!(
-            "ToneMark is dispatched via the borrowed-syllable path (DictData::syllables()); \
-             callers must special-case ToneMark before calling pick_table. Migration is Task 10/11/12."
-        ),
+        // Task A promoted ToneMark's canonical table to a static blob, so
+        // it now dispatches uniformly with the other 10 precomputed styles.
+        (ToneMark, _, _, _) => d.syllables(),
         (ToneNumber, _, _, false) => d.syllables_tone_number_neutral5(),
         (ToneNumber, _, _, _) => d.syllables_tone_number(),
         (ToneNumberInline, _, _, false) => d.syllables_tone_number_inline_neutral5(),

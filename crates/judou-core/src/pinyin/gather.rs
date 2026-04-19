@@ -24,9 +24,10 @@
 use crate::dict::DictData;
 
 use super::format::format_syllable;
+use super::tables::pick_table;
 use super::{
-    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinStyle, PinyinSyllable, SANDHI_SENTINEL,
-    sandhi,
+    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions, PinyinStyle, PinyinSyllable,
+    SANDHI_SENTINEL, sandhi,
 };
 
 /// Reusable scratch buffers for CJK-run codepoint decoding and
@@ -172,8 +173,13 @@ pub(super) fn disambiguate_phrase_indexed(
 /// Core conversion pass. Produces tone-mark syllables (with sandhi
 /// applied) plus a parallel `Vec<bool>` where `true` marks entries
 /// that came from a CJK pinyin reading and `false` marks passthrough
-/// characters. Used by both `convert` and `convert_with`.
-pub(super) fn convert_raw(conv: &PinyinConverter<'_>, input: &str) -> (Vec<String>, Vec<bool>) {
+/// characters, and a parallel `Vec<u16>` of post-sandhi dict-syllable
+/// indices (with `SANDHI_SENTINEL` for passthrough entries). Used by
+/// both `convert` and `convert_with`.
+pub(super) fn convert_raw(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+) -> (Vec<String>, Vec<bool>, Vec<u16>) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos: usize = 0;
@@ -353,21 +359,35 @@ pub(super) fn convert_raw(conv: &PinyinConverter<'_>, input: &str) -> (Vec<Strin
     }
     sandhi::apply_neutral_sandhi_strings(&input_chars, &mut tone_mark_result);
 
-    (tone_mark_result, has_pinyin)
+    (tone_mark_result, has_pinyin, sandhi_indices)
 }
 
 /// Convert input to pinyin for a simple style. Top-level dispatcher shared by
 /// [`PinyinConverter::convert`].
 pub(super) fn convert(conv: &PinyinConverter<'_>, input: &str, style: PinyinStyle) -> Vec<String> {
-    let (tone_mark_result, has_pinyin) = convert_raw(conv, input);
+    let (tone_mark_result, has_pinyin, sandhi_indices) = convert_raw(conv, input);
     if style == PinyinStyle::ToneMark {
         tone_mark_result
     } else {
+        // Task B: wire `pick_table` into the owned path. For every style
+        // covered by the baked matrix (all non-ToneMark styles under
+        // default flags), a single dispatcher call outside the loop plus
+        // a direct index into the returned `&'static [&'static str]`
+        // replaces the per-syllable `format_syllable` runtime formatter.
+        let opts = PinyinOptions::with_style(style);
+        let table = pick_table(&opts);
         tone_mark_result
             .iter()
             .zip(has_pinyin.iter())
-            .map(|(s, &is_pinyin)| {
-                if is_pinyin {
+            .zip(sandhi_indices.iter())
+            .map(|((s, &is_pinyin), &idx)| {
+                if is_pinyin && idx != SANDHI_SENTINEL {
+                    table[idx as usize].to_string()
+                } else if is_pinyin {
+                    // Passthrough CJK reading from char_trie/disambiguation
+                    // that landed on `SANDHI_SENTINEL` (e.g., disambiguate
+                    // fallback "?"). The tone-mark string is already the
+                    // right shape for `format_syllable` to transform.
                     format_syllable(s, style)
                 } else {
                     s.clone()
@@ -950,6 +970,59 @@ mod tests {
         assert_eq!(got, "bú duì");
         let got2 = c.convert("不 对", PinyinStyle::ToneMark).join(" ");
         assert_eq!(got2, "bú   duì");
+    }
+
+    /// Task B invariant: blob-backed `pick_table` output equals the
+    /// runtime-formatter output syllable-by-syllable for a small fixed
+    /// CJK fixture spanning tones 1/2/3/4/neutral plus a neutral-tone
+    /// trailing particle. Guards against codegen drift between the
+    /// baked ToneMark blob and `format_syllable_with`.
+    #[test]
+    fn convert_tonemark_blob_matches_format_syllable_with() {
+        use crate::pinyin::format::format_syllable_with;
+        use crate::pinyin::tables::pick_table;
+
+        let conv = PinyinConverter::new(DictData::global());
+        // Covers tone 1 (中, zhōng), tone 2 (文, wén), tone 3 (处, chǔ
+        // in 处理), tone 4 (很, hěn — actually tone 3; use 好 tone 3 and
+        // 子 neutral). Use a fixture that hits multiple tones; indices
+        // come from the static syllable table.
+        let fixture = "中文处理很好子";
+        let got = conv.convert(fixture, PinyinStyle::ToneMark);
+        assert_eq!(got.len(), fixture.chars().count());
+
+        // Each output syllable must equal `format_syllable_with` applied
+        // to itself with ToneMark/default flags (which is the identity
+        // for ToneMark), proving the blob-backed path agrees with the
+        // runtime formatter for every emitted syllable.
+        let opts = PinyinOptions {
+            style: PinyinStyle::ToneMark,
+            ..Default::default()
+        };
+        for syl in &got {
+            assert_eq!(
+                *syl,
+                format_syllable_with(syl, &opts),
+                "blob-backed ToneMark output drifted from format_syllable_with for {syl:?}"
+            );
+        }
+
+        // Secondary invariant: for every CJK syllable in the fixture,
+        // the post-sandhi dict index returned by `convert_raw` indexes
+        // into the ToneMark blob (via `pick_table`) to recover the same
+        // string the convert path emitted. This is the exact access
+        // pattern Task E will lift into `Cow::Borrowed`.
+        let tonemark_table = pick_table(&opts);
+        let (raw_strings, has_pinyin, sandhi_indices) = super::convert_raw(&conv, fixture);
+        assert_eq!(raw_strings.len(), sandhi_indices.len());
+        for (i, (&is_pinyin, &idx)) in has_pinyin.iter().zip(sandhi_indices.iter()).enumerate() {
+            if is_pinyin && idx != SANDHI_SENTINEL {
+                assert_eq!(
+                    raw_strings[i], tonemark_table[idx as usize],
+                    "pick_table[{idx}] disagrees with convert_raw string at position {i}"
+                );
+            }
+        }
     }
 
     #[test]

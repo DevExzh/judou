@@ -200,7 +200,7 @@ impl<'a> PinyinConverter<'a> {
 
     /// Convert input text to pinyin using the given [`PinyinOptions`].
     pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<String> {
-        let (tone_mark_result, has_pinyin) = gather::convert_raw(self, input);
+        let (tone_mark_result, has_pinyin, _sandhi_indices) = gather::convert_raw(self, input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             return tone_mark_result;
         }
