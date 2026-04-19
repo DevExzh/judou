@@ -20,6 +20,8 @@ pub(crate) mod tables;
 
 pub(crate) mod gather;
 
+mod sandhi;
+
 use std::cell::RefCell;
 
 use crate::dict::DictData;
