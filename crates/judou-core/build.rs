@@ -1717,31 +1717,43 @@ fn verify_output(out_dir: &Path) {
 ///
 /// Sums the on-disk size of every blob in `PINYIN_STYLE_BLOB_NAMES` and panics
 /// if the total exceeds `PINYIN_BLOB_BUDGET`. Emits a `cargo:warning` with the
-/// measured total so drift is visible in every build. Design budget: §4.1.
+/// measured total, headroom, and percentage used so drift is visible in every
+/// build. Design budget: §4.1.
 fn enforce_pinyin_budget(out_dir: &Path) {
     const PINYIN_BLOB_BUDGET: usize = 400 * 1024;
 
-    let total: usize = PINYIN_STYLE_BLOB_NAMES
+    let sizes: Vec<(&&str, usize)> = PINYIN_STYLE_BLOB_NAMES
         .iter()
         .map(|name| {
             let path = out_dir.join(name);
-            fs::metadata(&path)
-                .unwrap_or_else(|e| {
-                    panic!("missing pinyin blob {}: {}", path.display(), e)
-                })
-                .len() as usize
+            let bytes = fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("missing pinyin blob {}: {}", path.display(), e))
+                .len() as usize;
+            (name, bytes)
         })
-        .sum();
+        .collect();
+    let total: usize = sizes.iter().map(|(_, b)| *b).sum();
 
-    assert!(
-        total <= PINYIN_BLOB_BUDGET,
-        "new pinyin blobs = {} bytes, over budget {} bytes",
-        total,
-        PINYIN_BLOB_BUDGET
-    );
+    if total > PINYIN_BLOB_BUDGET {
+        let mut sorted = sizes.clone();
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
+        let breakdown: String = sorted
+            .iter()
+            .map(|(name, bytes)| format!("  {name}: {bytes} bytes"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!(
+            "pinyin style blobs = {total} bytes, over budget {PINYIN_BLOB_BUDGET} bytes \
+             (overage {overage} bytes)\nper-blob breakdown (largest first):\n{breakdown}",
+            overage = total - PINYIN_BLOB_BUDGET,
+        );
+    }
+
+    let pct = (total * 100) / PINYIN_BLOB_BUDGET;
+    let headroom = PINYIN_BLOB_BUDGET - total;
     println!(
-        "cargo:warning=pinyin style blobs: {} bytes (budget {} bytes)",
-        total, PINYIN_BLOB_BUDGET
+        "cargo:warning=pinyin style blobs: {total} bytes ({pct}% of {PINYIN_BLOB_BUDGET} budget, \
+         {headroom} bytes free)"
     );
 }
 
