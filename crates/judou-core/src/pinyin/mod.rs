@@ -247,6 +247,11 @@ impl<'a> PinyinConverter<'a> {
         // Track which entries have pinyin readings (vs passthrough).
         let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
 
+        // Per-run byte offsets within `input` for each codepoint collected
+        // into the scratch buffer. Cleared & reused across runs. Lives
+        // outside the loop so its allocation is amortized across the call.
+        let mut run_byte_offsets: Vec<usize> = Vec::new();
+
         while pos < len {
             // --- ASCII fast lane ---
             let skip = crate::simd::ascii_skip(&bytes[pos..]);
@@ -260,85 +265,162 @@ impl<'a> PinyinConverter<'a> {
                 continue;
             }
 
-            // --- Decode one UTF-8 character ---
-            let ch = match input[pos..].chars().next() {
-                Some(c) => c,
-                None => break,
-            };
-            let ch_len = ch.len_utf8();
-            let cp = ch as u32;
+            // --- Collect a non-ASCII run into the scratch buffer and
+            // SIMD-gather syllable indices in one batch. The run runs from
+            // `pos` until the next ASCII byte (or end of input). Phrase-trie
+            // lookahead and polyphonic disambiguation remain per-position.
+            let run_start = pos;
+            run_byte_offsets.clear();
+            {
+                let mut scratch = self.scratch.borrow_mut();
+                let Scratch {
+                    codepoints,
+                    indices,
+                } = &mut *scratch;
+                codepoints.clear();
+                let mut scan = pos;
+                while scan < len {
+                    let b = bytes[scan];
+                    if b < 0x80 {
+                        break;
+                    }
+                    // SAFETY: `input` is valid UTF-8, so any non-ASCII byte
+                    // begins a valid multi-byte sequence.
+                    let ch = input[scan..].chars().next().unwrap();
+                    run_byte_offsets.push(scan);
+                    codepoints.push(ch as u32);
+                    scan += ch.len_utf8();
+                }
+                gather::gather_cjk_run(codepoints, &self.flat_table[..], indices);
+            }
 
-            // --- CJK lookup ---
-            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
-                // First try multi-char phrase match at this position.
-                // This handles phrases like 多重 where the first char
-                // is monophonic but the phrase has context-dependent readings.
-                let tail = &bytes[pos..];
-                if let Some((matched_len, value_bytes)) =
-                    self.phrase_trie.longest_prefix_match(tail)
-                    && matched_len > ch_len
-                {
-                    let char_count = input[pos..pos + matched_len].chars().count();
-                    let indices = self
-                        .phrase_trie
-                        .get_phrase_pinyin_indices(value_bytes, char_count);
-                    if !indices.is_empty() {
+            // Walk the run. `i` indexes into the run (scratch buffers /
+            // run_byte_offsets). `pos` tracks absolute byte offset so the
+            // outer loop and phrase-trie lookahead stay in sync with the
+            // input slice.
+            let run_len = run_byte_offsets.len();
+            let mut i = 0;
+            while i < run_len {
+                debug_assert_eq!(pos, run_byte_offsets[i]);
+                let cp = {
+                    let scratch = self.scratch.borrow();
+                    scratch.codepoints[i]
+                };
+                // SAFETY: cp was decoded from valid UTF-8 above.
+                let ch = unsafe { char::from_u32_unchecked(cp) };
+                let ch_len = ch.len_utf8();
+
+                if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                    // First try multi-char phrase match at this position.
+                    // This handles phrases like 多重 where the first char
+                    // is monophonic but the phrase has context-dependent
+                    // readings. Phrase indices come from the phrase trie,
+                    // NOT from the SIMD gather.
+                    let tail = &bytes[pos..];
+                    if let Some((matched_len, value_bytes)) =
+                        self.phrase_trie.longest_prefix_match(tail)
+                        && matched_len > ch_len
+                    {
+                        let char_count = input[pos..pos + matched_len].chars().count();
+                        let indices = self
+                            .phrase_trie
+                            .get_phrase_pinyin_indices(value_bytes, char_count);
+                        if !indices.is_empty() {
+                            let consumed_chars: Vec<char> =
+                                input[pos..pos + matched_len].chars().collect();
+                            for (k, &idx) in indices.iter().enumerate() {
+                                tone_mark_result.push(self.syllable_str(idx).to_owned());
+                                input_chars.push(if k < consumed_chars.len() {
+                                    consumed_chars[k]
+                                } else {
+                                    ch
+                                });
+                                has_pinyin.push(true);
+                            }
+                            pos += matched_len;
+                            // Skip forward in the run by the number of
+                            // codepoints the phrase consumed. If the phrase
+                            // reached past the current run, break out so the
+                            // outer loop re-enters at the new `pos`.
+                            let new_i = run_byte_offsets[i..]
+                                .iter()
+                                .position(|&off| off >= pos)
+                                .map(|rel| i + rel);
+                            match new_i {
+                                Some(n) => i = n,
+                                None => {
+                                    i = run_len;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    // No multi-char phrase match — use the SIMD-gathered
+                    // syllable index for the monophonic fast path.
+                    let syllable_idx = {
+                        let scratch = self.scratch.borrow();
+                        scratch.indices[i]
+                    };
+
+                    if syllable_idx == POLYPHONIC {
+                        let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
                         let consumed_chars: Vec<char> =
-                            input[pos..pos + matched_len].chars().collect();
-                        for (i, &idx) in indices.iter().enumerate() {
-                            tone_mark_result.push(self.syllable_str(idx).to_owned());
-                            input_chars.push(if i < consumed_chars.len() {
-                                consumed_chars[i]
+                            input[pos..pos + consumed].chars().collect();
+                        for (k, syl) in syllables.iter().enumerate() {
+                            tone_mark_result.push(syl.clone());
+                            input_chars.push(if k < consumed_chars.len() {
+                                consumed_chars[k]
                             } else {
                                 ch
                             });
                             has_pinyin.push(true);
                         }
-                        pos += matched_len;
+                        pos += consumed;
+                        let new_i = run_byte_offsets[i..]
+                            .iter()
+                            .position(|&off| off >= pos)
+                            .map(|rel| i + rel);
+                        match new_i {
+                            Some(n) => i = n,
+                            None => {
+                                i = run_len;
+                            }
+                        }
                         continue;
-                    }
-                }
-
-                // No multi-char phrase match — use flat table / char trie.
-                let idx = (cp - CJK_BASE) as usize;
-                let syllable_idx = self.flat_table[idx];
-
-                if syllable_idx == POLYPHONIC {
-                    let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
-                    // Track input chars for the consumed phrase.
-                    let consumed_chars: Vec<char> = input[pos..pos + consumed].chars().collect();
-                    for (i, syl) in syllables.iter().enumerate() {
-                        tone_mark_result.push(syl.clone());
-                        input_chars.push(if i < consumed_chars.len() {
-                            consumed_chars[i]
-                        } else {
-                            ch
-                        });
+                    } else {
+                        let syllable = self.syllable_str(syllable_idx);
+                        tone_mark_result.push(syllable.to_owned());
+                        input_chars.push(ch);
                         has_pinyin.push(true);
                     }
-                    pos += consumed;
-                    continue;
                 } else {
-                    let syllable = self.syllable_str(syllable_idx);
-                    tone_mark_result.push(syllable.to_owned());
-                    input_chars.push(ch);
-                    has_pinyin.push(true);
+                    // Not in the flat table range — try char trie for CJK
+                    // Extension A/B and special characters like 〇 (U+3007).
+                    // The SIMD gather wrote 0 here (out-of-range sentinel).
+                    if let Some(reading_idx) = self.char_trie.default_reading(ch) {
+                        tone_mark_result.push(self.syllable_str(reading_idx).to_owned());
+                        input_chars.push(ch);
+                        has_pinyin.push(true);
+                    } else {
+                        tone_mark_result.push(ch.to_string());
+                        input_chars.push(ch);
+                        has_pinyin.push(false);
+                    }
                 }
-            } else {
-                // Not in the flat table range — try char trie for CJK
-                // Extension A/B and special characters like 〇 (U+3007).
-                if let Some(reading_idx) = self.char_trie.default_reading(ch) {
-                    tone_mark_result.push(self.syllable_str(reading_idx).to_owned());
-                    input_chars.push(ch);
-                    has_pinyin.push(true);
-                } else {
-                    tone_mark_result.push(ch.to_string());
-                    input_chars.push(ch);
-                    has_pinyin.push(false);
-                }
+
+                pos += ch_len;
+                i += 1;
             }
 
-            pos += ch_len;
+            // Sanity: the run must have advanced `pos` past `run_start`,
+            // otherwise the outer loop would spin forever.
+            debug_assert!(pos > run_start || run_len == 0);
+            // If the run was empty (pos was already at EOF or produced no
+            // codepoints), bail to avoid an infinite loop.
+            if run_len == 0 {
+                break;
+            }
         }
 
         // Apply tone sandhi rules (不/一).
@@ -1711,11 +1793,17 @@ mod ref_tests {
     #[test]
     fn scratch_is_reused() {
         let c = PinyinConverter::new(DictData::global());
-        let _ = c.convert_ref("中国人", PinyinStyle::ToneMark);
+        // Drive convert_raw directly so the SIMD-gather path populates
+        // scratch. convert_ref(..., ToneMark) uses convert_tonemark_borrowed,
+        // which will route through scratch only after Task 11.
+        let _ = c.convert("中国人", PinyinStyle::Plain);
         let cap1 = c.scratch_capacity();
-        let _ = c.convert_ref("你好世界", PinyinStyle::ToneMark);
+        let _ = c.convert("你好世界", PinyinStyle::Plain);
         let cap2 = c.scratch_capacity();
-        assert!(cap2 >= cap1, "scratch must grow, not shrink");
+        assert!(
+            cap1 > 0 && cap2 >= cap1,
+            "scratch must grow from zero and not shrink (cap1={cap1}, cap2={cap2})"
+        );
     }
 
     #[test]
@@ -1729,6 +1817,17 @@ mod ref_tests {
         let c = PinyinConverter::new(DictData::global());
         c.scratch_reserve_for_test(128);
         assert!(c.scratch_capacity() >= 128);
+    }
+
+    #[test]
+    fn convert_raw_simd_parity() {
+        let c = PinyinConverter::new(DictData::global());
+        let got = c.convert("我们喜欢 Beijing 烤鸭", PinyinStyle::Plain);
+        // `convert` emits one entry per *character* (ASCII is per-byte, CJK
+        // is per-codepoint), so ASCII words like "Beijing" land as one entry
+        // per letter. This test pins that full per-char layout as the
+        // regression gate for the SIMD-gather rewrite of `convert_raw`.
+        assert_eq!(got.join(" "), "wo men xi huan   B e i j i n g   kao ya");
     }
 }
 
