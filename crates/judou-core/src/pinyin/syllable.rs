@@ -76,7 +76,7 @@ impl<'a> PartialEq<&str> for PinyinSyllable<'a> {
         self.as_str() == *o
     }
 }
-impl<'a> From<String> for PinyinSyllable<'a> {
+impl From<String> for PinyinSyllable<'static> {
     fn from(s: String) -> Self {
         Self(Cow::Owned(s))
     }
