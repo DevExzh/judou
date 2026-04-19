@@ -470,7 +470,7 @@ impl DictData {
                 let lo = offsets[k] as usize;
                 let hi = offsets[k + 1] as usize;
                 &indices[lo..hi]
-            }
+            },
             Err(_) => &[],
         }
     }
@@ -544,10 +544,8 @@ static SYLLABLES_FINAL_PLAIN_OFFSETS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/syllables_final_plain_offsets.bin"
 ));
-static SYLLABLES_FINAL_PLAIN_BYTES: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/syllables_final_plain_bytes.bin"
-));
+static SYLLABLES_FINAL_PLAIN_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_final_plain_bytes.bin"));
 
 static SYLLABLES_FINAL_TONE_NUMBER_OFFSETS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -562,10 +560,8 @@ static SYLLABLES_TONE_NUMBER_OFFSETS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/syllables_tone_number_offsets.bin"
 ));
-static SYLLABLES_TONE_NUMBER_BYTES: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/syllables_tone_number_bytes.bin"
-));
+static SYLLABLES_TONE_NUMBER_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_tone_number_bytes.bin"));
 
 static SYLLABLES_TONE_NUMBER_INLINE_OFFSETS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -576,10 +572,8 @@ static SYLLABLES_TONE_NUMBER_INLINE_BYTES: &[u8] = include_bytes!(concat!(
     "/syllables_tone_number_inline_bytes.bin"
 ));
 
-static SYLLABLES_BOPOMOFO_OFFSETS: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/syllables_bopomofo_offsets.bin"
-));
+static SYLLABLES_BOPOMOFO_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_bopomofo_offsets.bin"));
 static SYLLABLES_BOPOMOFO_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/syllables_bopomofo_bytes.bin"));
 
@@ -597,10 +591,8 @@ static SYLLABLES_PLAIN_VTOU_OFFSETS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/syllables_plain_vtou_offsets.bin"
 ));
-static SYLLABLES_PLAIN_VTOU_BYTES: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/syllables_plain_vtou_bytes.bin"
-));
+static SYLLABLES_PLAIN_VTOU_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_plain_vtou_bytes.bin"));
 
 static SYLLABLES_INITIAL_STRICT_OFFSETS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -1005,9 +997,13 @@ mod tests {
         let d = DictData::global();
         // Any ü-containing syllable must retain `ü` in the Plain form
         // (default PinyinOptions has v_to_u = false).
-        if let Some(idx) = d.syllables().iter().position(|s| s.contains('ü')
-            || s.contains('ǖ') || s.contains('ǘ') || s.contains('ǚ') || s.contains('ǜ'))
-        {
+        if let Some(idx) = d.syllables().iter().position(|s| {
+            s.contains('ü')
+                || s.contains('ǖ')
+                || s.contains('ǘ')
+                || s.contains('ǚ')
+                || s.contains('ǜ')
+        }) {
             assert!(
                 d.syllables_plain()[idx].contains('ü'),
                 "Plain form of {:?} must preserve ü, got {:?}",

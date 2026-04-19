@@ -25,8 +25,8 @@ use crate::dict::DictData;
 
 use super::format::format_syllable;
 use super::{
-    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinStyle, PinyinSyllable,
-    SANDHI_SENTINEL, sandhi,
+    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinStyle, PinyinSyllable, SANDHI_SENTINEL,
+    sandhi,
 };
 
 /// Reusable scratch buffers for CJK-run codepoint decoding and
@@ -278,10 +278,8 @@ pub(super) fn convert_raw(conv: &PinyinConverter<'_>, input: &str) -> (Vec<Strin
                 };
 
                 if syllable_idx == POLYPHONIC {
-                    let (idx_vec, consumed) =
-                        disambiguate_phrase_indexed(conv, input, pos, ch);
-                    let consumed_chars: Vec<char> =
-                        input[pos..pos + consumed].chars().collect();
+                    let (idx_vec, consumed) = disambiguate_phrase_indexed(conv, input, pos, ch);
+                    let consumed_chars: Vec<char> = input[pos..pos + consumed].chars().collect();
                     for (k, &idx) in idx_vec.iter().enumerate() {
                         let syl = if idx == SANDHI_SENTINEL {
                             "?".to_owned()
@@ -360,11 +358,7 @@ pub(super) fn convert_raw(conv: &PinyinConverter<'_>, input: &str) -> (Vec<Strin
 
 /// Convert input to pinyin for a simple style. Top-level dispatcher shared by
 /// [`PinyinConverter::convert`].
-pub(super) fn convert(
-    conv: &PinyinConverter<'_>,
-    input: &str,
-    style: PinyinStyle,
-) -> Vec<String> {
+pub(super) fn convert(conv: &PinyinConverter<'_>, input: &str, style: PinyinStyle) -> Vec<String> {
     let (tone_mark_result, has_pinyin) = convert_raw(conv, input);
     if style == PinyinStyle::ToneMark {
         tone_mark_result
@@ -510,9 +504,7 @@ pub(super) fn convert_tonemark_borrowed(
                             .find(|(_, t)| **t == syl.as_str());
                         let (borrowed_view, idx_opt): (PinyinSyllable<'static>, Option<u16>) =
                             match found {
-                                Some((ti, t)) => {
-                                    (PinyinSyllable::borrowed(*t), Some(ti as u16))
-                                },
+                                Some((ti, &t)) => (PinyinSyllable::borrowed(t), Some(ti as u16)),
                                 None => (PinyinSyllable::owned(syl.clone()), None),
                             };
                         result.push(borrowed_view);
@@ -568,11 +560,7 @@ pub(super) fn convert_tonemark_borrowed(
     debug_assert_eq!(result.len(), natural_idx.len());
 
     sandhi_indices.clear();
-    sandhi_indices.extend(
-        natural_idx
-            .iter()
-            .map(|o| o.unwrap_or(SANDHI_SENTINEL)),
-    );
+    sandhi_indices.extend(natural_idx.iter().map(|o| o.unwrap_or(SANDHI_SENTINEL)));
     sandhi_prev.clear();
     sandhi_prev.extend_from_slice(sandhi_indices);
     sandhi::apply_tone_sandhi(
@@ -757,7 +745,10 @@ mod tests {
     fn gather_matches_scalar_lookup() {
         let d = DictData::global();
         let table = d.pinyin_char_table();
-        let input: Vec<u32> = "我们喜欢北京烤鸭中国人民".chars().map(|c| c as u32).collect();
+        let input: Vec<u32> = "我们喜欢北京烤鸭中国人民"
+            .chars()
+            .map(|c| c as u32)
+            .collect();
         let mut out = Vec::new();
         gather_cjk_run(&input, table, &mut out);
         let expected: Vec<u16> = input.iter().map(|&cp| scalar_lookup(cp, table)).collect();

@@ -460,8 +460,7 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
     // build-time `heteronym_*` tables. BTreeMap gives us the ascending-
     // codepoint order required by `DictData::heteronym_indices` binary
     // search without an extra sort pass.
-    let mut het_map: std::collections::BTreeMap<u32, Vec<u16>> =
-        std::collections::BTreeMap::new();
+    let mut het_map: std::collections::BTreeMap<u32, Vec<u16>> = std::collections::BTreeMap::new();
 
     for line in content.lines() {
         let line = line.trim();
@@ -1407,12 +1406,24 @@ fn generate_dict_data_rs(
     //
     // Lookup: binary-search `codepoints` for `cp`; on hit at slot `k`, return
     // `indices[offsets[k]..offsets[k+1]]`. Miss returns `&[]`.
-    write_u32_blob(out_dir, "heteronym_codepoints", &pinyin_chars.heteronym_codepoints)
-        .expect("cannot write heteronym_codepoints blob");
-    write_u32_blob(out_dir, "heteronym_offsets", &pinyin_chars.heteronym_offsets)
-        .expect("cannot write heteronym_offsets blob");
-    write_u16_blob(out_dir, "heteronym_indices", &pinyin_chars.heteronym_indices)
-        .expect("cannot write heteronym_indices blob");
+    write_u32_blob(
+        out_dir,
+        "heteronym_codepoints",
+        &pinyin_chars.heteronym_codepoints,
+    )
+    .expect("cannot write heteronym_codepoints blob");
+    write_u32_blob(
+        out_dir,
+        "heteronym_offsets",
+        &pinyin_chars.heteronym_offsets,
+    )
+    .expect("cannot write heteronym_offsets blob");
+    write_u16_blob(
+        out_dir,
+        "heteronym_indices",
+        &pinyin_chars.heteronym_indices,
+    )
+    .expect("cannot write heteronym_indices blob");
 
     // -- Task 3 + Task 4: plain + tones + 9 other style tables ---------------
     //
@@ -1433,8 +1444,7 @@ fn generate_dict_data_rs(
         .expect("cannot write syllables_plain blob");
 
     let tones: Vec<u8> = syllables.iter().map(|s| syllable_tone(s)).collect();
-    write_u8_blob(out_dir, "syllable_tones", &tones)
-        .expect("cannot write syllable_tones blob");
+    write_u8_blob(out_dir, "syllable_tones", &tones).expect("cannot write syllable_tones blob");
 
     // Emit the 9 remaining non-ToneMark style tables.
     let emit_style = |name: &str, values: Vec<String>| {
@@ -1446,39 +1456,66 @@ fn generate_dict_data_rs(
 
     emit_style(
         "syllables_initial",
-        syllables.iter().map(|s| style_transforms::to_initial(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_initial(s))
+            .collect(),
     );
     emit_style(
         "syllables_first_letter",
-        syllables.iter().map(|s| style_transforms::to_first_letter(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_first_letter(s))
+            .collect(),
     );
     emit_style(
         "syllables_final",
-        syllables.iter().map(|s| style_transforms::to_final(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_final(s))
+            .collect(),
     );
     emit_style(
         "syllables_final_plain",
-        syllables.iter().map(|s| style_transforms::to_final_plain(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_final_plain(s))
+            .collect(),
     );
     emit_style(
         "syllables_final_tone_number",
-        syllables.iter().map(|s| style_transforms::to_final_tone_number(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_final_tone_number(s))
+            .collect(),
     );
     emit_style(
         "syllables_tone_number",
-        syllables.iter().map(|s| style_transforms::to_tone_number(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number(s))
+            .collect(),
     );
     emit_style(
         "syllables_tone_number_inline",
-        syllables.iter().map(|s| style_transforms::to_tone_number_inline(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number_inline(s))
+            .collect(),
     );
     emit_style(
         "syllables_bopomofo",
-        syllables.iter().map(|s| style_transforms::to_bopomofo(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_bopomofo(s))
+            .collect(),
     );
     emit_style(
         "syllables_bopomofo_first",
-        syllables.iter().map(|s| style_transforms::to_bopomofo_first(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_bopomofo_first(s))
+            .collect(),
     );
 
     // -- Task 5: 5 flag-variant style tables ---------------------------------
@@ -1489,23 +1526,38 @@ fn generate_dict_data_rs(
     // branching inside the hot loop.
     emit_style(
         "syllables_plain_vtou",
-        syllables.iter().map(|s| style_transforms::to_plain_vtou(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_plain_vtou(s))
+            .collect(),
     );
     emit_style(
         "syllables_initial_strict",
-        syllables.iter().map(|s| style_transforms::to_initial_strict(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_initial_strict(s))
+            .collect(),
     );
     emit_style(
         "syllables_first_letter_strict",
-        syllables.iter().map(|s| style_transforms::to_first_letter_strict(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_first_letter_strict(s))
+            .collect(),
     );
     emit_style(
         "syllables_tone_number_neutral5",
-        syllables.iter().map(|s| style_transforms::to_tone_number_neutral5(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number_neutral5(s))
+            .collect(),
     );
     emit_style(
         "syllables_tone_number_inline_neutral5",
-        syllables.iter().map(|s| style_transforms::to_tone_number_inline_neutral5(s)).collect(),
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number_inline_neutral5(s))
+            .collect(),
     );
 
     // Generate dict_data.rs.
@@ -1764,7 +1816,10 @@ const OTHER_OUTPUT_FILES: &[&str] = &[
 
 fn verify_output(out_dir: &Path) {
     // Verify all expected binary files exist and are non-empty.
-    for name in OTHER_OUTPUT_FILES.iter().chain(PINYIN_STYLE_BLOB_NAMES.iter()) {
+    for name in OTHER_OUTPUT_FILES
+        .iter()
+        .chain(PINYIN_STYLE_BLOB_NAMES.iter())
+    {
         let path = out_dir.join(name);
         let meta = fs::metadata(&path)
             .unwrap_or_else(|e| panic!("missing output file {}: {}", path.display(), e));

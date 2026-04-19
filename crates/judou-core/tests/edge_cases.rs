@@ -193,10 +193,7 @@ fn byte_offset_correctness_all_modes() {
                 // CutForSearch intentionally emits overlapping sub-tokens
                 // alongside full words; skip strict ordering for it.
                 if mode != SegmentMode::CutForSearch {
-                    assert!(
-                        t.start >= prev_end,
-                        "tokens overlap/unordered in {mode:?}"
-                    );
+                    assert!(t.start >= prev_end, "tokens overlap/unordered in {mode:?}");
                     prev_end = t.end;
                 }
             }
@@ -248,9 +245,7 @@ fn simplified_traditional_round_trip_informational() {
         let t = ju.to_traditional(s);
         let back = ju.to_simplified(&t);
         if back != s {
-            eprintln!(
-                "[info] round-trip diverged for {s:?}: -> trad {t:?} -> simp {back:?}"
-            );
+            eprintln!("[info] round-trip diverged for {s:?}: -> trad {t:?} -> simp {back:?}");
         }
         assert!(!t.is_empty());
         assert!(!back.is_empty());

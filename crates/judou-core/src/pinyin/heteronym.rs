@@ -141,7 +141,7 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
                         let sy = static_syllables
                             .iter()
                             .find(|t| **t == resolved.as_str())
-                            .map(|t| PinyinSyllable::borrowed(*t))
+                            .map(|&t| PinyinSyllable::borrowed(t))
                             .unwrap_or_else(|| PinyinSyllable::owned(resolved));
                         result.push(vec![sy]);
                     }
@@ -213,9 +213,7 @@ pub(super) fn convert_heteronym(conv: &PinyinConverter<'_>, input: &str) -> Vec<
             let syllable_idx = conv.flat_table[idx];
 
             if syllable_idx == POLYPHONIC {
-                if let Some(readings) = conv
-                    .char_trie
-                    .all_readings_for_char(ch, &conv.syllable_refs)
+                if let Some(readings) = conv.char_trie.all_readings_for_char(ch, conv.syllable_refs)
                 {
                     result.push(readings);
                 } else {
@@ -225,9 +223,7 @@ pub(super) fn convert_heteronym(conv: &PinyinConverter<'_>, input: &str) -> Vec<
             } else {
                 result.push(vec![gather::syllable_str(conv, syllable_idx).to_owned()]);
             }
-        } else if let Some(readings) = conv
-            .char_trie
-            .all_readings_for_char(ch, &conv.syllable_refs)
+        } else if let Some(readings) = conv.char_trie.all_readings_for_char(ch, conv.syllable_refs)
         {
             result.push(readings);
         } else if let Some(reading_idx) = conv.char_trie.default_reading(ch) {

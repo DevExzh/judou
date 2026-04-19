@@ -5,9 +5,7 @@
 //!
 //! All benchmarks use 1 MB+ inputs to amortize dictionary initialisation.
 
-use criterion::{
-    BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
 use judou_core::simd::{self, scalar};
 use judou_core::{Judou, PinyinStyle, SegmentMode};

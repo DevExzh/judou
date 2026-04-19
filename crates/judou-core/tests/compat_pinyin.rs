@@ -553,7 +553,10 @@ fn empty_string_first_letter() {
 #[test]
 fn empty_string_heteronym() {
     let ju = Judou::new();
-    assert_eq!(ju.pinyin_heteronym("", PinyinStyle::ToneMark), Vec::<Vec<String>>::new());
+    assert_eq!(
+        ju.pinyin_heteronym("", PinyinStyle::ToneMark),
+        Vec::<Vec<String>>::new()
+    );
 }
 
 // ===========================================================================
