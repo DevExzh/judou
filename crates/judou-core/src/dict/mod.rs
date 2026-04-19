@@ -1151,4 +1151,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn heteronym_lookup_at_table_boundaries() {
+        // Exercise the first and last codepoint in the sorted table so a
+        // regression in the `offsets[k..=k+1]` slicing (off-by-one at either
+        // end of `binary_search`'s output range) would fail loudly.
+        let dd = DictData::global();
+        let cps = dd.heteronym_codepoints_for_test();
+        assert!(!cps.is_empty(), "heteronym table must not be empty");
+
+        let first = cps[0];
+        let last = *cps.last().unwrap();
+        assert!(
+            !dd.heteronym_indices(first).is_empty(),
+            "first codepoint {first:#X} must resolve to a non-empty reading list",
+        );
+        assert!(
+            !dd.heteronym_indices(last).is_empty(),
+            "last codepoint {last:#X} must resolve to a non-empty reading list",
+        );
+    }
 }
