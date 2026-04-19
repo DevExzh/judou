@@ -27,6 +27,8 @@ pub(crate) mod tables;
 
 pub(crate) mod gather;
 
+pub(crate) mod tonemark_borrowed;
+
 pub(crate) mod format;
 pub use format::{format_syllable, format_syllable_with};
 
@@ -260,7 +262,7 @@ impl<'a> PinyinConverter<'a> {
         opts: &PinyinOptions,
     ) -> Vec<PinyinSyllable<'static>> {
         if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
-            gather::convert_tonemark_borrowed(self, input)
+            tonemark_borrowed::convert_tonemark_borrowed(self, input)
         } else {
             self.convert_with(input, opts)
                 .into_iter()
