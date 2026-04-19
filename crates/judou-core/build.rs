@@ -697,17 +697,53 @@ mod style_transforms {
 
     // -- Plain-like stripping -------------------------------------------------
 
-    /// Strip tone marks, preserve `ü` as `ü`. Matches `strip_to_plain_keep_umlaut`
-    /// under default options.
+    /// Plain-style vowel push: ü kept as ü by default; `v_to_u` rewrites to
+    /// `u:`. Mirrors `push_vowel_plainstyle` in `src/pinyin/mod.rs:1321`.
+    fn push_vowel_plainstyle(out: &mut String, base: char, v_to_u: bool) {
+        if base == 'ü' {
+            if v_to_u {
+                out.push('u');
+                out.push(':');
+            } else {
+                out.push('ü');
+            }
+        } else {
+            out.push(base);
+        }
+    }
+
+    /// Number-style vowel push: ü → v by default; `v_to_u` rewrites to `u:`.
+    /// Mirrors `push_vowel_numstyle` in `src/pinyin/mod.rs:1306`.
+    fn push_vowel_numstyle(out: &mut String, base: char, v_to_u: bool) {
+        if base == 'ü' {
+            if v_to_u {
+                out.push('u');
+                out.push(':');
+            } else {
+                out.push('v');
+            }
+        } else {
+            out.push(base);
+        }
+    }
+
+    /// Strip tone marks, preserve `ü` as `ü` (default `v_to_u=false`).
+    /// Matches `strip_to_plain_keep_umlaut` under default options.
     fn strip_plain_keep_umlaut(s: &str) -> String {
+        strip_plain_keep_umlaut_with(s, false)
+    }
+
+    /// Flag-aware variant used by Task 5. Mirrors
+    /// `strip_to_plain_keep_umlaut` in `src/pinyin/mod.rs:1355`.
+    fn strip_plain_keep_umlaut_with(s: &str, v_to_u: bool) -> String {
         let mut out = String::with_capacity(s.len());
         for c in s.chars() {
             if build_tone_number(c).is_some() {
                 if let Some(base) = build_strip_tone(c) {
-                    out.push(base);
+                    push_vowel_plainstyle(&mut out, base, v_to_u);
                 }
             } else if c == 'ü' {
-                out.push('ü');
+                push_vowel_plainstyle(&mut out, 'ü', v_to_u);
             } else {
                 out.push(c);
             }
@@ -718,25 +754,33 @@ mod style_transforms {
     /// Number-style strip: ü→v, returns (plain, tone). Matches
     /// `strip_to_plain_and_tone_numstyle` under default options.
     fn strip_plain_and_tone_numstyle(s: &str) -> (String, u8) {
+        strip_plain_and_tone_numstyle_with(s, false)
+    }
+
+    /// Flag-aware variant used by Task 5. Mirrors
+    /// `strip_to_plain_and_tone_numstyle` in `src/pinyin/mod.rs:1336`.
+    fn strip_plain_and_tone_numstyle_with(s: &str, v_to_u: bool) -> (String, u8) {
         let mut out = String::with_capacity(s.len());
         let mut tone: u8 = 5;
         for c in s.chars() {
             if let Some(t) = build_tone_number(c) {
                 tone = t;
                 if let Some(base) = build_strip_tone(c) {
-                    if base == 'ü' {
-                        out.push('v');
-                    } else {
-                        out.push(base);
-                    }
+                    push_vowel_numstyle(&mut out, base, v_to_u);
                 }
             } else if c == 'ü' {
-                out.push('v');
+                push_vowel_numstyle(&mut out, 'ü', v_to_u);
             } else {
                 out.push(c);
             }
         }
         (out, tone)
+    }
+
+    /// True if syllable begins with y/w (pypinyin-strict: no initial).
+    /// Mirrors `syllable_is_semivowel_initial` in `src/pinyin/mod.rs:1395`.
+    fn is_semivowel_initial(syllable: &str) -> bool {
+        matches!(syllable.chars().next(), Some('y' | 'w'))
     }
 
     // -- Public per-style transforms -----------------------------------------
@@ -812,6 +856,64 @@ mod style_transforms {
         }
         // Neutral tone → no digit (matches pypinyin TONE2).
         result
+    }
+
+    // -- Task 5: flag-variant transforms -------------------------------------
+    //
+    // Each function represents the **non-default** setting for one
+    // `PinyinOptions` flag (defaults: `v_to_u=false`,
+    // `neutral_tone_with_five=true`, `strict_initial=false` — see
+    // `src/pinyin/mod.rs:103-105`). Output is byte-identical to
+    // `format_syllable_with` under the flipped flag value.
+
+    /// Plain with `v_to_u=true`: ü→u:. Mirrors
+    /// `src/pinyin/mod.rs:1240,1321` (`Plain` + `push_vowel_plainstyle`).
+    pub fn to_plain_vtou(syl: &str) -> String {
+        strip_plain_keep_umlaut_with(syl, true)
+    }
+
+    /// Initial with `strict_initial=true`: y/w syllables return "".
+    /// Mirrors `src/pinyin/mod.rs:1242-1248`.
+    pub fn to_initial_strict(syl: &str) -> String {
+        if is_semivowel_initial(syl) {
+            String::new()
+        } else {
+            extract_initial(syl).to_owned()
+        }
+    }
+
+    /// FirstLetter with `strict_initial=true`: y/w syllables return "".
+    /// Mirrors `src/pinyin/mod.rs:1250-1260`.
+    pub fn to_first_letter_strict(syl: &str) -> String {
+        if is_semivowel_initial(syl) {
+            String::new()
+        } else {
+            syl.chars()
+                .next()
+                .and_then(|c| build_strip_tone(c).map(|base| base.to_string()))
+                .unwrap_or_default()
+        }
+    }
+
+    /// ToneNumber with `neutral_tone_with_five=false`: omit trailing digit
+    /// on neutral-tone syllables. Mirrors `src/pinyin/mod.rs:1193-1200`.
+    pub fn to_tone_number_neutral5(syl: &str) -> String {
+        let (plain, tone) = strip_plain_and_tone_numstyle(syl);
+        let mut result = plain;
+        if tone != 5 {
+            result.push(char::from(b'0' + tone));
+        }
+        result
+    }
+
+    /// ToneNumberInline with `neutral_tone_with_five=false`. The runtime
+    /// `ToneNumberInline` branch at `src/pinyin/mod.rs:1202-1238` never
+    /// emits a digit for neutral tones (regardless of the flag), so this
+    /// variant is byte-identical to `to_tone_number_inline` under default
+    /// options. Emitted for dispatch symmetry (§4.4): pick-the-blob at
+    /// call time without branching on the flag inside the hot loop.
+    pub fn to_tone_number_inline_neutral5(syl: &str) -> String {
+        to_tone_number_inline(syl)
     }
 
     // -- Bopomofo tables (verbatim from src/pinyin/mod.rs) --------------------
@@ -1267,6 +1369,33 @@ fn generate_dict_data_rs(
         syllables.iter().map(|s| style_transforms::to_bopomofo_first(s)).collect(),
     );
 
+    // -- Task 5: 5 flag-variant style tables ---------------------------------
+    //
+    // Each blob stores the transform under the **non-default** setting of
+    // one `PinyinOptions` flag (see design §4.4). Dispatch (Task 6) picks
+    // between the default and flag blob at call time — no per-syllable
+    // branching inside the hot loop.
+    emit_style(
+        "syllables_plain_vtou",
+        syllables.iter().map(|s| style_transforms::to_plain_vtou(s)).collect(),
+    );
+    emit_style(
+        "syllables_initial_strict",
+        syllables.iter().map(|s| style_transforms::to_initial_strict(s)).collect(),
+    );
+    emit_style(
+        "syllables_first_letter_strict",
+        syllables.iter().map(|s| style_transforms::to_first_letter_strict(s)).collect(),
+    );
+    emit_style(
+        "syllables_tone_number_neutral5",
+        syllables.iter().map(|s| style_transforms::to_tone_number_neutral5(s)).collect(),
+    );
+    emit_style(
+        "syllables_tone_number_inline_neutral5",
+        syllables.iter().map(|s| style_transforms::to_tone_number_inline_neutral5(s)).collect(),
+    );
+
     // Generate dict_data.rs.
     let rs_path = out_dir.join("dict_data.rs");
     let mut f = fs::File::create(&rs_path)
@@ -1498,6 +1627,16 @@ fn verify_output(out_dir: &Path) {
         "syllables_bopomofo_bytes.bin",
         "syllables_bopomofo_first_offsets.bin",
         "syllables_bopomofo_first_bytes.bin",
+        "syllables_plain_vtou_offsets.bin",
+        "syllables_plain_vtou_bytes.bin",
+        "syllables_initial_strict_offsets.bin",
+        "syllables_initial_strict_bytes.bin",
+        "syllables_first_letter_strict_offsets.bin",
+        "syllables_first_letter_strict_bytes.bin",
+        "syllables_tone_number_neutral5_offsets.bin",
+        "syllables_tone_number_neutral5_bytes.bin",
+        "syllables_tone_number_inline_neutral5_offsets.bin",
+        "syllables_tone_number_inline_neutral5_bytes.bin",
         "dict_data.rs",
     ];
     for name in &files {

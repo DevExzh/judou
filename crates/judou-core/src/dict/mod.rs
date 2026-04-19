@@ -318,6 +318,78 @@ impl DictData {
             .as_slice()
     }
 
+    // -- Task 5: flag-variant style tables -----------------------------------
+    //
+    // Each of the five getters below returns the parallel style table under
+    // the **non-default** value of one `PinyinOptions` flag (defaults:
+    // `v_to_u=false`, `neutral_tone_with_five=true`, `strict_initial=false`
+    // — see `src/pinyin/mod.rs:103-105`). Dispatch (Task 6) picks between
+    // the default blob and the flag-variant blob once per call and then
+    // resolves every syllable via `&[&'static str]`. Parallel to
+    // [`Self::syllables`].
+
+    /// Plain style with `v_to_u=true` (ü→`u:`).
+    pub fn syllables_plain_vtou(&self) -> &'static [&'static str] {
+        SYLLABLES_PLAIN_VTOU_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_PLAIN_VTOU_OFFSETS, SYLLABLES_PLAIN_VTOU_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Initial style with `strict_initial=true` (y/w syllables → "").
+    pub fn syllables_initial_strict(&self) -> &'static [&'static str] {
+        SYLLABLES_INITIAL_STRICT_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_INITIAL_STRICT_OFFSETS,
+                    SYLLABLES_INITIAL_STRICT_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// FirstLetter style with `strict_initial=true` (y/w syllables → "").
+    pub fn syllables_first_letter_strict(&self) -> &'static [&'static str] {
+        SYLLABLES_FIRST_LETTER_STRICT_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_FIRST_LETTER_STRICT_OFFSETS,
+                    SYLLABLES_FIRST_LETTER_STRICT_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// ToneNumber style with `neutral_tone_with_five=false` (omit digit
+    /// for neutral-tone syllables).
+    pub fn syllables_tone_number_neutral5(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_NEUTRAL5_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_TONE_NUMBER_NEUTRAL5_OFFSETS,
+                    SYLLABLES_TONE_NUMBER_NEUTRAL5_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// ToneNumberInline style with `neutral_tone_with_five=false`. The
+    /// runtime inline branch never emits a digit for neutral-tone
+    /// syllables regardless of the flag, so this blob is byte-identical
+    /// to [`Self::syllables_tone_number_inline`]; emitted for dispatch
+    /// symmetry (§4.4).
+    pub fn syllables_tone_number_inline_neutral5(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_OFFSETS,
+                    SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
     /// Look up the S->T character mapping for a codepoint.
     pub fn st_char(&self, cp: u32) -> Option<char> {
         if cp < CJK_BASE {
@@ -472,6 +544,52 @@ static SYLLABLES_BOPOMOFO_FIRST_BYTES: &[u8] = include_bytes!(concat!(
     "/syllables_bopomofo_first_bytes.bin"
 ));
 
+// -- Task 5: flag-variant blob refs -----------------------------------------
+static SYLLABLES_PLAIN_VTOU_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_plain_vtou_offsets.bin"
+));
+static SYLLABLES_PLAIN_VTOU_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_plain_vtou_bytes.bin"
+));
+
+static SYLLABLES_INITIAL_STRICT_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_initial_strict_offsets.bin"
+));
+static SYLLABLES_INITIAL_STRICT_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_initial_strict_bytes.bin"
+));
+
+static SYLLABLES_FIRST_LETTER_STRICT_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_strict_offsets.bin"
+));
+static SYLLABLES_FIRST_LETTER_STRICT_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_strict_bytes.bin"
+));
+
+static SYLLABLES_TONE_NUMBER_NEUTRAL5_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_neutral5_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_NEUTRAL5_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_neutral5_bytes.bin"
+));
+
+static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_neutral5_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_neutral5_bytes.bin"
+));
+
 static SYLLABLES_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_INITIAL_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_FIRST_LETTER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -482,6 +600,12 @@ static SYLLABLES_TONE_NUMBER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::ne
 static SYLLABLES_TONE_NUMBER_INLINE_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_BOPOMOFO_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_BOPOMOFO_FIRST_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+// -- Task 5 decoded caches --
+static SYLLABLES_PLAIN_VTOU_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_INITIAL_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FIRST_LETTER_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 
 /// Decode a `(offsets, bytes)` blob pair into a `Vec<&'static str>`.
 ///
@@ -775,6 +899,50 @@ mod tests {
             ("bopomofo_first", d.syllables_bopomofo_first()),
         ] {
             assert_eq!(table.len(), n, "{name} length mismatch");
+        }
+    }
+
+    // -- 4.3c Tests (Task 5: 5 flag-variant style tables) --------------------
+
+    #[test]
+    fn flag_variant_tables_present() {
+        let d = DictData::global();
+        let n = d.syllables().len();
+        assert_eq!(d.syllables_plain_vtou().len(), n);
+        assert_eq!(d.syllables_initial_strict().len(), n);
+        assert_eq!(d.syllables_first_letter_strict().len(), n);
+        assert_eq!(d.syllables_tone_number_neutral5().len(), n);
+        assert_eq!(d.syllables_tone_number_inline_neutral5().len(), n);
+        let nuu = d.syllables().iter().position(|s| *s == "nǚ").unwrap();
+        // `v_to_u=true` rewrites ü (the stripped base of ǚ) to `u:` per
+        // `push_vowel_plainstyle` at `src/pinyin/mod.rs:1321`. The plan
+        // spelled this assertion as `"nü"` as a placeholder; the correct
+        // runtime output under the flipped flag is `"nu:"`.
+        assert_eq!(d.syllables_plain_vtou()[nuu], "nu:");
+
+        // Spot-check `strict_initial`: a y/w syllable collapses to "" under
+        // the non-default flag (mirrors `src/pinyin/mod.rs:1243,1251`).
+        if let Some(yi) = d.syllables().iter().position(|s| *s == "yī") {
+            assert_eq!(d.syllables_initial_strict()[yi], "");
+            assert_eq!(d.syllables_first_letter_strict()[yi], "");
+            // Default tables still produce the usual outputs.
+            assert_eq!(d.syllables_initial()[yi], "y");
+            assert_eq!(d.syllables_first_letter()[yi], "y");
+        }
+
+        // Spot-check `neutral_tone_with_five=false`: a neutral-tone syllable
+        // omits the trailing digit (mirrors `src/pinyin/mod.rs:1196`).
+        if let Some(idx) = d.syllable_tones().iter().position(|&t| t == 5) {
+            assert!(
+                !d.syllables_tone_number_neutral5()[idx].ends_with('5'),
+                "neutral5 must drop the trailing 5 for syllable {:?}, got {:?}",
+                d.syllables()[idx],
+                d.syllables_tone_number_neutral5()[idx]
+            );
+            assert!(
+                d.syllables_tone_number()[idx].ends_with('5'),
+                "default tone_number table must keep the 5"
+            );
         }
     }
 }
