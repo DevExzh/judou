@@ -164,10 +164,10 @@ pub(crate) struct Scratch {
 /// references.
 pub struct PinyinConverter<'a> {
     pub(super) flat_table: &'a [u16; 0x5200],
-    pub(super) phrase_trie: &'a DATrie<'static>,
+    phrase_trie: &'a DATrie<'static>,
     pub(super) char_trie: &'a DATrie<'static>,
-    pub(super) syllables: &'a [String],
-    pub(super) syllable_refs: Vec<&'a str>,
+    syllables: &'a [String],
+    syllable_refs: Vec<&'a str>,
     #[allow(dead_code)]
     pub(super) scratch: RefCell<Scratch>,
 }
@@ -843,6 +843,13 @@ impl<'a> PinyinConverter<'a> {
                             // `disambiguate_phrase` returns owned Strings
                             // carved from the syllable table. Try to re-find
                             // the source `&'static str` so we can borrow.
+                            //
+                            // NB: `DictData::heteronym_indices(cp)` is the
+                            // wrong accessor here — it returns *all* readings
+                            // for a polyphonic codepoint, but this site needs
+                            // the single phrase-disambiguated index
+                            // (threaded into `natural_idx` via `idx_opt`).
+                            // See Task 19 commit body (f0c5973).
                             let found = static_syllables
                                 .iter()
                                 .enumerate()
