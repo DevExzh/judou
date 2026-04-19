@@ -166,6 +166,9 @@ impl<'a> PinyinConverter<'a> {
     pub fn new(dict: &'a DictData) -> Self {
         let syllables = dict.syllables();
         let syllable_refs: Vec<&'a str> = syllables.iter().map(|s| s.as_str()).collect();
+        // Force sandhi lookup tables off the hot path into construction.
+        let _ = sandhi::sandhi_map();
+        let _ = sandhi::sandhi_yi_tone23();
         Self {
             flat_table: dict.pinyin_char_table(),
             phrase_trie: dict.pinyin_phrase_trie(),
@@ -387,7 +390,7 @@ impl<'a> PinyinConverter<'a> {
                             Some(n) => i = n,
                             None => {
                                 i = run_len;
-                            }
+                            },
                         }
                         continue;
                     } else {
@@ -778,7 +781,7 @@ impl<'a> PinyinConverter<'a> {
                                 Some(n) => i = n,
                                 None => {
                                     i = run_len;
-                                },
+                                }
                             }
                             continue;
                         }
