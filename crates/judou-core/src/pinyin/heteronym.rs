@@ -257,7 +257,7 @@ pub(super) fn convert_heteronym_with(
     let has_pinyin: Vec<bool> = {
         let mut flags: Vec<bool> = Vec::with_capacity(raw.len());
         let mut input_chars = input.chars();
-        for group in &raw {
+        for _ in &raw {
             match input_chars.next() {
                 Some(ch) => {
                     let cp = ch as u32;
@@ -265,7 +265,6 @@ pub(super) fn convert_heteronym_with(
                     let is_ext = (0x3400..0x4DC0).contains(&cp)
                         || (0x20000..0x30000).contains(&cp)
                         || cp == 0x3007;
-                    let _ = group;
                     flags.push(is_cjk || is_ext);
                 },
                 None => flags.push(false),

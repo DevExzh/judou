@@ -21,8 +21,6 @@
 //! `mod.rs` are one-line delegators onto the free functions below;
 //! their behaviour is unchanged.
 
-use std::cell::RefCell;
-
 use crate::dict::DictData;
 
 use super::format::format_syllable;
@@ -715,12 +713,6 @@ pub(crate) fn convert_prescan(
             })
             .collect()
     }
-}
-
-// Re-used by tests and by PinyinConverter::new.
-#[allow(dead_code)]
-pub(super) fn scratch_cell() -> RefCell<Scratch> {
-    RefCell::new(Scratch::default())
 }
 
 #[cfg(test)]
