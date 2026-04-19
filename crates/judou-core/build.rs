@@ -10,6 +10,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+// Shared offset/bytes blob writer helpers (Task 2). Included inline so the
+// same source file is re-used verbatim by `tests/build_blobs.rs` under
+// `cargo test -p judou-core`. The helpers are dead-code at end of Task 2;
+// Tasks 3-5 will call `write_blob` for the syllable-style precomputed tables.
+include!("build/blobs.rs");
+
 // ============================================================================
 // Self-contained trie builder (copied from src/trie/build.rs)
 //
