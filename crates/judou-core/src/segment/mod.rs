@@ -14,6 +14,7 @@ pub mod mmseg;
 pub(crate) mod pool;
 
 use core::ops::Range;
+use std::borrow::Cow;
 
 use crate::dict::DictData;
 use dag::{Dag, build_dag, dp_route, unpack_entry};
@@ -90,11 +91,11 @@ impl SegmentOptions {
 // ---------------------------------------------------------------------------
 
 /// A segmented token with its byte offsets into the original input.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Token<'a> {
     #[cfg_attr(feature = "serde", serde(borrow))]
-    pub text: &'a str,
+    pub text: Cow<'a, str>,
     pub start: usize,
     pub end: usize,
 }

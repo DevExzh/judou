@@ -58,7 +58,10 @@ fn exercise_all(ju: &Judou, input: &str, label: &str) {
             "[{label}] tokenize_iter len != tokenize for {mode:?}"
         );
         for (a, b) in lazy_tok.iter().zip(toks.iter()) {
-            assert_eq!((a.text, a.start, a.end), (b.text, b.start, b.end));
+            assert_eq!(
+                (a.text.as_ref(), a.start, a.end),
+                (b.text.as_ref(), b.start, b.end)
+            );
         }
     }
     for &style in STYLES {

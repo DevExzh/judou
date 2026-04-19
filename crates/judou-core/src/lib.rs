@@ -106,7 +106,7 @@ impl Judou {
         seg.segment_with(input, opts)
             .iter()
             .map(|r| Token {
-                text: &input[r.start..r.end],
+                text: std::borrow::Cow::Borrowed(&input[r.start..r.end]),
                 start: r.start,
                 end: r.end,
             })
