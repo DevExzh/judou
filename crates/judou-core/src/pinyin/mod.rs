@@ -707,13 +707,11 @@ impl<'a> PinyinConverter<'a> {
         let len = bytes.len();
         let mut pos: usize = 0;
 
-        // Parallel buffers: result (borrowed/owned Cow) and shadow (owned
-        // String) to feed `apply_tone_sandhi`. We keep `natural_idx`
-        // telling us the syllable index (if any) each slot was borrowed
-        // from, so after sandhi we can detect which slots got mutated and
-        // swap only those to owned.
+        // `result` holds the borrowed/owned `Cow` syllables we return to
+        // the caller. `natural_idx` tracks, for each slot, the syllable
+        // index it was borrowed from (`Some(idx)`) or `None` for
+        // passthrough slots that sandhi must leave alone.
         let mut result: Vec<PinyinSyllable<'static>> = Vec::with_capacity(input.len() / 2);
-        let mut shadow: Vec<String> = Vec::with_capacity(input.len() / 2);
         let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
         // Some(idx) = slot borrows syllable #idx from the global table;
         // None   = passthrough slot (never touched by sandhi, always owned).
@@ -731,7 +729,6 @@ impl<'a> PinyinConverter<'a> {
                 for i in 0..skip {
                     let s = &input[pos + i..pos + i + 1];
                     result.push(PinyinSyllable::owned(s.to_owned()));
-                    shadow.push(s.to_owned());
                     input_chars.push(bytes[pos + i] as char);
                     natural_idx.push(None);
                 }
@@ -801,7 +798,6 @@ impl<'a> PinyinConverter<'a> {
                             for (k, &idx) in indices.iter().enumerate() {
                                 let s_static = syl_static(idx);
                                 result.push(PinyinSyllable::borrowed(s_static));
-                                shadow.push(s_static.to_owned());
                                 input_chars.push(if k < consumed_chars.len() {
                                     consumed_chars[k]
                                 } else {
@@ -855,7 +851,6 @@ impl<'a> PinyinConverter<'a> {
                                     None => (PinyinSyllable::owned(syl.clone()), None),
                                 };
                             result.push(borrowed_view);
-                            shadow.push(syl);
                             input_chars.push(if k < consumed_chars.len() {
                                 consumed_chars[k]
                             } else {
@@ -878,7 +873,6 @@ impl<'a> PinyinConverter<'a> {
                     } else {
                         let s_static = syl_static(syllable_idx);
                         result.push(PinyinSyllable::borrowed(s_static));
-                        shadow.push(s_static.to_owned());
                         input_chars.push(ch);
                         natural_idx.push(Some(syllable_idx));
                     }
@@ -888,13 +882,11 @@ impl<'a> PinyinConverter<'a> {
                     if let Some(reading_idx) = self.char_trie.default_reading(ch) {
                         let s_static = syl_static(reading_idx);
                         result.push(PinyinSyllable::borrowed(s_static));
-                        shadow.push(s_static.to_owned());
                         input_chars.push(ch);
                         natural_idx.push(Some(reading_idx));
                     } else {
                         let s = ch.to_string();
-                        result.push(PinyinSyllable::owned(s.clone()));
-                        shadow.push(s);
+                        result.push(PinyinSyllable::owned(s));
                         input_chars.push(ch);
                         natural_idx.push(None);
                     }
@@ -914,15 +906,10 @@ impl<'a> PinyinConverter<'a> {
             }
         }
 
-        // Apply index-based sandhi.
-        //
-        // `shadow` (owned Strings) is kept in parallel as a write-only
-        // artefact of Task 11; Task 16 deletes it. We do NOT feed it
-        // into `apply_tone_sandhi` any more — sandhi operates on a
-        // purpose-built indices buffer that uses `SANDHI_SENTINEL` for
-        // passthrough slots so cross-ASCII-gap rules still fire.
-        debug_assert_eq!(result.len(), shadow.len());
-        debug_assert_eq!(shadow.len(), natural_idx.len());
+        // Apply index-based sandhi. Sandhi operates on a purpose-built
+        // indices buffer that uses `SANDHI_SENTINEL` for passthrough slots
+        // so cross-ASCII-gap rules still fire.
+        debug_assert_eq!(result.len(), natural_idx.len());
 
         let mut sandhi_indices: Vec<u16> = natural_idx
             .iter()
@@ -941,22 +928,18 @@ impl<'a> PinyinConverter<'a> {
                 // Borrowed variant.
                 let s_static = syl_static(sandhi_indices[i]);
                 result[i] = PinyinSyllable::borrowed(s_static);
-                // Keep shadow consistent for Task 16's test matrix.
-                shadow[i] = s_static.to_owned();
             }
         }
         // A不A / A一A neutral-tone rewrites: become owned.
         sandhi::apply_neutral_sandhi_syllables(&input_chars, &mut result);
-        debug_assert_eq!(result.len(), shadow.len());
-        debug_assert_eq!(shadow.len(), natural_idx.len());
+        debug_assert_eq!(result.len(), natural_idx.len());
 
         result
     }
 
     /// Heteronym borrowed hot loop. Mirrors [`Self::convert_heteronym`]
     /// but emits `PinyinSyllable<'static>` borrowed from the global
-    /// syllable table. Heteronym mode doesn't run sandhi, so no shadow
-    /// merge is needed.
+    /// syllable table. Heteronym mode doesn't run sandhi.
     fn convert_heteronym_tonemark_borrowed(
         &self,
         input: &str,
@@ -2498,5 +2481,13 @@ mod tests {
     fn extract_initial_no_initial() {
         assert_eq!(extract_initial("ān"), "");
         assert_eq!(extract_initial("ér"), "");
+    }
+
+    #[test]
+    fn convert_ref_is_fully_borrowed_on_1mib() {
+        let ju = crate::Judou::new();
+        let big = "中国人民".repeat(65_536);
+        let syls = ju.pinyin_ref(&big, crate::PinyinStyle::ToneMark);
+        assert!(syls.iter().all(|s| s.is_borrowed()));
     }
 }
