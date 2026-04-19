@@ -40,11 +40,11 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
     input: &str,
 ) -> Vec<Vec<PinyinSyllable<'static>>> {
     let dict = DictData::global();
-    let static_syllables: &'static [String] = dict.syllables();
+    let static_syllables: &'static [&'static str] = dict.syllables();
     let syl_static = |idx: u16| -> &'static str {
         let i = idx as usize;
         debug_assert!(i < static_syllables.len(), "syllable idx OOB");
-        static_syllables[i].as_str()
+        static_syllables[i]
     };
 
     // Produce a row of borrowed syllables from a list of heteronym
@@ -140,8 +140,8 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
                         // Try to borrow if it matches a stored syllable.
                         let sy = static_syllables
                             .iter()
-                            .find(|t| t.as_str() == resolved.as_str())
-                            .map(|t| PinyinSyllable::borrowed(t.as_str()))
+                            .find(|t| **t == resolved.as_str())
+                            .map(|t| PinyinSyllable::borrowed(*t))
                             .unwrap_or_else(|| PinyinSyllable::owned(resolved));
                         result.push(vec![sy]);
                     }

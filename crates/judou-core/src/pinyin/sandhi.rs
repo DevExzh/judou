@@ -60,7 +60,7 @@ fn build_sandhi_map() -> HashMap<u16, u16> {
     let index_of = |target: &str| -> u16 {
         syllables
             .iter()
-            .position(|s| s == target)
+            .position(|s| *s == target)
             .unwrap_or_else(|| {
                 panic!("sandhi seed syllable {target:?} missing from syllable table")
             }) as u16
@@ -84,7 +84,7 @@ pub(super) fn sandhi_yi_tone23() -> u16 {
         DictData::global()
             .syllables()
             .iter()
-            .position(|s| s == "yì")
+            .position(|s| *s == "yì")
             .expect("sandhi target syllable \"yì\" missing from syllable table") as u16
     })
 }
@@ -238,7 +238,7 @@ mod tests {
         DictData::global()
             .syllables()
             .iter()
-            .position(|x| x == s)
+            .position(|x| *x == s)
             .unwrap_or_else(|| panic!("syllable {s:?} missing from table")) as u16
     }
 

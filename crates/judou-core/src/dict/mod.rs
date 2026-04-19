@@ -125,7 +125,7 @@ pub struct DictData {
 
     // -- Syllable table -------------------------------------------------------
     /// Syllable strings indexed by u16 syllable index.
-    pub syllables: Vec<String>,
+    pub syllables: &'static [&'static str],
 
     // -- String / byte tables -------------------------------------------------
     /// Raw string table for S->T phrase replacements.
@@ -138,9 +138,9 @@ pub struct DictData {
     pub pinyin_phrase_data: &'static [u8],
 }
 
-// SAFETY: All fields are either 'static references, Send+Sync primitives,
-// or Vec<String> (which is Send+Sync). DATrie<'static> borrows only
-// 'static data (include_bytes!) and is thus safe to share across threads.
+// SAFETY: All fields are either 'static references or Send+Sync primitives.
+// DATrie<'static> borrows only 'static data (include_bytes!) and is thus
+// safe to share across threads.
 unsafe impl Send for DictData {}
 unsafe impl Sync for DictData {}
 
@@ -198,8 +198,8 @@ impl DictData {
     }
 
     /// Syllable table.
-    pub fn syllables(&self) -> &[String] {
-        &self.syllables
+    pub fn syllables(&self) -> &'static [&'static str] {
+        self.syllables
     }
 
     /// Plain-style form of each syllable (tone marks stripped, `ü` preserved
@@ -1104,7 +1104,7 @@ mod tests {
         let dd = DictData::global();
         let list = dd.heteronym_indices(0x91CD /* 重 */);
         let syls = dd.syllables();
-        let words: Vec<&str> = list.iter().map(|&i| syls[i as usize].as_str()).collect();
+        let words: Vec<&str> = list.iter().map(|&i| syls[i as usize]).collect();
         assert!(
             words.contains(&"zhòng"),
             "重 heteronym list missing 'zhòng'; got {:?}",

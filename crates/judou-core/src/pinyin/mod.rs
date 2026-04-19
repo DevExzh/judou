@@ -154,8 +154,8 @@ pub struct PinyinConverter<'a> {
     pub(super) flat_table: &'a [u16; 0x5200],
     pub(super) phrase_trie: &'a DATrie<'static>,
     pub(super) char_trie: &'a DATrie<'static>,
-    pub(super) syllables: &'a [String],
-    pub(super) syllable_refs: Vec<&'a str>,
+    pub(super) syllables: &'static [&'static str],
+    pub(super) syllable_refs: &'static [&'static str],
     #[allow(dead_code)]
     pub(super) scratch: RefCell<Scratch>,
 }
@@ -164,7 +164,6 @@ impl<'a> PinyinConverter<'a> {
     /// Create a pinyin converter from dictionary data.
     pub fn new(dict: &'a DictData) -> Self {
         let syllables = dict.syllables();
-        let syllable_refs: Vec<&'a str> = syllables.iter().map(|s| s.as_str()).collect();
         // Force sandhi lookup tables off the hot path into construction.
         let _ = sandhi::sandhi_map();
         let _ = sandhi::sandhi_yi_tone23();
@@ -173,7 +172,7 @@ impl<'a> PinyinConverter<'a> {
             phrase_trie: dict.pinyin_phrase_trie(),
             char_trie: dict.pinyin_char_trie(),
             syllables,
-            syllable_refs,
+            syllable_refs: syllables,
             scratch: RefCell::new(Scratch::default()),
         }
     }

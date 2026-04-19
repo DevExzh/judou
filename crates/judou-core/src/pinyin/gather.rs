@@ -78,10 +78,10 @@ pub(crate) fn gather_cjk_run(codepoints: &[u32], char_table: &[u16], out: &mut V
 
 /// Look up a syllable string by index, returning "?" if out of bounds.
 #[inline]
-pub(super) fn syllable_str<'a>(conv: &'a PinyinConverter<'_>, idx: u16) -> &'a str {
+pub(super) fn syllable_str(conv: &PinyinConverter<'_>, idx: u16) -> &'static str {
     let i = idx as usize;
     if i < conv.syllables.len() {
-        &conv.syllables[i]
+        conv.syllables[i]
     } else {
         "?"
     }
@@ -390,11 +390,11 @@ pub(super) fn convert_tonemark_borrowed(
     conv: &PinyinConverter<'_>,
     input: &str,
 ) -> Vec<PinyinSyllable<'static>> {
-    let static_syllables: &'static [String] = DictData::global().syllables();
+    let static_syllables: &'static [&'static str] = DictData::global().syllables();
     let syl_static = |idx: u16| -> &'static str {
         let i = idx as usize;
         debug_assert!(i < static_syllables.len(), "syllable idx OOB");
-        static_syllables[i].as_str()
+        static_syllables[i]
     };
 
     let bytes = input.as_bytes();
@@ -507,11 +507,11 @@ pub(super) fn convert_tonemark_borrowed(
                         let found = static_syllables
                             .iter()
                             .enumerate()
-                            .find(|(_, t)| t.as_str() == syl.as_str());
+                            .find(|(_, t)| **t == syl.as_str());
                         let (borrowed_view, idx_opt): (PinyinSyllable<'static>, Option<u16>) =
                             match found {
                                 Some((ti, t)) => {
-                                    (PinyinSyllable::borrowed(t.as_str()), Some(ti as u16))
+                                    (PinyinSyllable::borrowed(*t), Some(ti as u16))
                                 },
                                 None => (PinyinSyllable::owned(syl.clone()), None),
                             };
@@ -966,14 +966,13 @@ mod tests {
         use crate::trie::DATrie;
         let empty_phrase = DATrie::empty();
         let empty_char = DATrie::empty();
-        let syllables: Vec<String> = vec!["zhong1".to_string()];
-        let syllable_refs: Vec<&str> = syllables.iter().map(|s| s.as_str()).collect();
+        static SYLLABLES: &[&str] = &["zhong1"];
         let conv = PinyinConverter {
             flat_table: &[0u16; 0x5200],
             phrase_trie: &empty_phrase,
             char_trie: &empty_char,
-            syllables: &syllables,
-            syllable_refs,
+            syllables: SYLLABLES,
+            syllable_refs: SYLLABLES,
             scratch: RefCell::new(Scratch::default()),
         };
         let result = disambiguate(&conv, "\u{4E2D}", 0, '\u{4E2D}');

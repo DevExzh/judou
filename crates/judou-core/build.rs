@@ -1676,8 +1676,6 @@ fn generate_dict_data_rs(
 
     let hmm = parse_hmm(HMM_DATA_BYTES);
 
-    let syllables: Vec<String> = SYLLABLE_LIST.iter().map(|s| s.to_string()).collect();
-
     DictData {{
         seg_trie,
         st_phrase_trie,
@@ -1689,7 +1687,7 @@ fn generate_dict_data_rs(
         pinyin_char_table,
         hmm,
         total_freq: TOTAL_FREQ,
-        syllables,
+        syllables: SYLLABLE_LIST,
         st_string_table: ST_STRING_TABLE_DATA_BYTES,
         ts_string_table: TS_STRING_TABLE_DATA_BYTES,
         pinyin_phrase_data: PINYIN_PHRASE_DATA_BYTES,
