@@ -114,28 +114,7 @@ pub(super) fn disambiguate(
 }
 
 /// Disambiguate polyphonic characters starting at `byte_pos` using
-/// phrase-level trie matching.
-pub(super) fn disambiguate_phrase(
-    conv: &PinyinConverter<'_>,
-    input: &str,
-    byte_pos: usize,
-    ch: char,
-) -> (Vec<String>, usize) {
-    let (indices, consumed) = disambiguate_phrase_indexed(conv, input, byte_pos, ch);
-    let syllables: Vec<String> = indices
-        .iter()
-        .map(|&idx| {
-            if idx == SANDHI_SENTINEL {
-                "?".to_owned()
-            } else {
-                syllable_str(conv, idx).to_owned()
-            }
-        })
-        .collect();
-    (syllables, consumed)
-}
-
-/// Like [`disambiguate_phrase`] but returns syllable indices.
+/// phrase-level trie matching, returning syllable indices.
 pub(super) fn disambiguate_phrase_indexed(
     conv: &PinyinConverter<'_>,
     input: &str,

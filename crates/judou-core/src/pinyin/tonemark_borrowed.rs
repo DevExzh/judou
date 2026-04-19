@@ -13,7 +13,7 @@
 
 use crate::dict::DictData;
 
-use super::gather::{Scratch, disambiguate_phrase, gather_cjk_run};
+use super::gather::{Scratch, disambiguate_phrase_indexed, gather_cjk_run};
 use super::{
     CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinSyllable, SANDHI_SENTINEL, sandhi,
 };
@@ -39,8 +39,8 @@ pub(crate) fn convert_tonemark_borrowed(
     let mut result: Vec<PinyinSyllable<'static>> = Vec::with_capacity(input.len() / 2);
 
     // Hold a single mutable borrow of the scratch cell for the whole
-    // call and split it via destructuring. `disambiguate_phrase` does
-    // not touch `conv.scratch`, so no nested borrows are required.
+    // call and split it via destructuring. `disambiguate_phrase_indexed`
+    // does not touch `conv.scratch`, so no nested borrows are required.
     let mut scratch_guard = conv.scratch.borrow_mut();
     let Scratch {
         codepoints,
@@ -135,18 +135,22 @@ pub(crate) fn convert_tonemark_borrowed(
                 let syllable_idx = indices[i];
 
                 if syllable_idx == POLYPHONIC {
-                    let (syllables, consumed) = disambiguate_phrase(conv, input, pos, ch);
+                    // Use the index-returning disambiguation path so we
+                    // avoid a per-polyphone linear scan over ~1600
+                    // static syllables with string compare
+                    // (previously ~23% of total runtime on this bench,
+                    // inside `__memcmp_evex_movbe`). The indexed path
+                    // returns dict indices directly, letting us borrow
+                    // from the blob with a single O(1) lookup.
+                    let (idx_vec, consumed) = disambiguate_phrase_indexed(conv, input, pos, ch);
                     consumed_chars.clear();
                     consumed_chars.extend(input[pos..pos + consumed].chars());
-                    for (k, syl) in syllables.into_iter().enumerate() {
-                        let found = static_syllables
-                            .iter()
-                            .enumerate()
-                            .find(|(_, t)| **t == syl.as_str());
+                    for (k, &idx) in idx_vec.iter().enumerate() {
                         let (borrowed_view, idx_opt): (PinyinSyllable<'static>, Option<u16>) =
-                            match found {
-                                Some((ti, &t)) => (PinyinSyllable::borrowed(t), Some(ti as u16)),
-                                None => (PinyinSyllable::owned(syl.clone()), None),
+                            if idx == SANDHI_SENTINEL {
+                                (PinyinSyllable::borrowed("?"), None)
+                            } else {
+                                (PinyinSyllable::borrowed(syl_static(idx)), Some(idx))
                             };
                         result.push(borrowed_view);
                         input_chars.push(if k < consumed_chars.len() {
