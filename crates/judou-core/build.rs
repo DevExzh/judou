@@ -1591,55 +1591,66 @@ fn generate_dict_data_rs(
 // Verification
 // ============================================================================
 
+/// Filenames of the v0.3.0 pinyin style blob pair outputs (offsets + bytes) and
+/// the shared tone table. Single source of truth shared by `verify_output` and
+/// `enforce_pinyin_budget` so the budget check stays in sync when new styles
+/// are added. See design doc §4.1 (400 KiB growth budget).
+const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
+    "syllable_tones.bin",
+    "syllables_plain_offsets.bin",
+    "syllables_plain_bytes.bin",
+    "syllables_initial_offsets.bin",
+    "syllables_initial_bytes.bin",
+    "syllables_first_letter_offsets.bin",
+    "syllables_first_letter_bytes.bin",
+    "syllables_final_offsets.bin",
+    "syllables_final_bytes.bin",
+    "syllables_final_plain_offsets.bin",
+    "syllables_final_plain_bytes.bin",
+    "syllables_final_tone_number_offsets.bin",
+    "syllables_final_tone_number_bytes.bin",
+    "syllables_tone_number_offsets.bin",
+    "syllables_tone_number_bytes.bin",
+    "syllables_tone_number_inline_offsets.bin",
+    "syllables_tone_number_inline_bytes.bin",
+    "syllables_bopomofo_offsets.bin",
+    "syllables_bopomofo_bytes.bin",
+    "syllables_bopomofo_first_offsets.bin",
+    "syllables_bopomofo_first_bytes.bin",
+    "syllables_plain_vtou_offsets.bin",
+    "syllables_plain_vtou_bytes.bin",
+    "syllables_initial_strict_offsets.bin",
+    "syllables_initial_strict_bytes.bin",
+    "syllables_first_letter_strict_offsets.bin",
+    "syllables_first_letter_strict_bytes.bin",
+    "syllables_tone_number_neutral5_offsets.bin",
+    "syllables_tone_number_neutral5_bytes.bin",
+    "syllables_tone_number_inline_neutral5_offsets.bin",
+    "syllables_tone_number_inline_neutral5_bytes.bin",
+];
+
+/// Non-pinyin-style output files covered by `verify_output` (pre-existing dict
+/// blobs + the generated Rust source). Not subject to the pinyin growth
+/// budget.
+const OTHER_OUTPUT_FILES: &[&str] = &[
+    "seg_trie.bin",
+    "st_char_table.bin",
+    "st_phrase_trie.bin",
+    "st_string_table.bin",
+    "ts_char_table.bin",
+    "ts_phrase_trie.bin",
+    "ts_string_table.bin",
+    "pinyin_char_table.bin",
+    "pinyin_char_trie.bin",
+    "pinyin_phrase_trie.bin",
+    "pinyin_phrase_data.bin",
+    "hmm.bin",
+    "dict_data.rs",
+];
+
 fn verify_output(out_dir: &Path) {
     // Verify all expected binary files exist and are non-empty.
-    let files = [
-        "seg_trie.bin",
-        "st_char_table.bin",
-        "st_phrase_trie.bin",
-        "st_string_table.bin",
-        "ts_char_table.bin",
-        "ts_phrase_trie.bin",
-        "ts_string_table.bin",
-        "pinyin_char_table.bin",
-        "pinyin_char_trie.bin",
-        "pinyin_phrase_trie.bin",
-        "pinyin_phrase_data.bin",
-        "hmm.bin",
-        "syllables_plain_offsets.bin",
-        "syllables_plain_bytes.bin",
-        "syllable_tones.bin",
-        "syllables_initial_offsets.bin",
-        "syllables_initial_bytes.bin",
-        "syllables_first_letter_offsets.bin",
-        "syllables_first_letter_bytes.bin",
-        "syllables_final_offsets.bin",
-        "syllables_final_bytes.bin",
-        "syllables_final_plain_offsets.bin",
-        "syllables_final_plain_bytes.bin",
-        "syllables_final_tone_number_offsets.bin",
-        "syllables_final_tone_number_bytes.bin",
-        "syllables_tone_number_offsets.bin",
-        "syllables_tone_number_bytes.bin",
-        "syllables_tone_number_inline_offsets.bin",
-        "syllables_tone_number_inline_bytes.bin",
-        "syllables_bopomofo_offsets.bin",
-        "syllables_bopomofo_bytes.bin",
-        "syllables_bopomofo_first_offsets.bin",
-        "syllables_bopomofo_first_bytes.bin",
-        "syllables_plain_vtou_offsets.bin",
-        "syllables_plain_vtou_bytes.bin",
-        "syllables_initial_strict_offsets.bin",
-        "syllables_initial_strict_bytes.bin",
-        "syllables_first_letter_strict_offsets.bin",
-        "syllables_first_letter_strict_bytes.bin",
-        "syllables_tone_number_neutral5_offsets.bin",
-        "syllables_tone_number_neutral5_bytes.bin",
-        "syllables_tone_number_inline_neutral5_offsets.bin",
-        "syllables_tone_number_inline_neutral5_bytes.bin",
-        "dict_data.rs",
-    ];
-    for name in &files {
+    for name in OTHER_OUTPUT_FILES.iter().chain(PINYIN_STYLE_BLOB_NAMES.iter()) {
         let path = out_dir.join(name);
         let meta = fs::metadata(&path)
             .unwrap_or_else(|e| panic!("missing output file {}: {}", path.display(), e));
@@ -1702,6 +1713,38 @@ fn verify_output(out_dir: &Path) {
     }
 }
 
+/// Enforce the 400 KiB growth budget for the v0.3.0 pinyin style tables.
+///
+/// Sums the on-disk size of every blob in `PINYIN_STYLE_BLOB_NAMES` and panics
+/// if the total exceeds `PINYIN_BLOB_BUDGET`. Emits a `cargo:warning` with the
+/// measured total so drift is visible in every build. Design budget: §4.1.
+fn enforce_pinyin_budget(out_dir: &Path) {
+    const PINYIN_BLOB_BUDGET: usize = 400 * 1024;
+
+    let total: usize = PINYIN_STYLE_BLOB_NAMES
+        .iter()
+        .map(|name| {
+            let path = out_dir.join(name);
+            fs::metadata(&path)
+                .unwrap_or_else(|e| {
+                    panic!("missing pinyin blob {}: {}", path.display(), e)
+                })
+                .len() as usize
+        })
+        .sum();
+
+    assert!(
+        total <= PINYIN_BLOB_BUDGET,
+        "new pinyin blobs = {} bytes, over budget {} bytes",
+        total,
+        PINYIN_BLOB_BUDGET
+    );
+    println!(
+        "cargo:warning=pinyin style blobs: {} bytes (budget {} bytes)",
+        total, PINYIN_BLOB_BUDGET
+    );
+}
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -1750,4 +1793,5 @@ fn main() {
 
     // Post-generation integrity checks.
     verify_output(&out_dir);
+    enforce_pinyin_budget(&out_dir);
 }
