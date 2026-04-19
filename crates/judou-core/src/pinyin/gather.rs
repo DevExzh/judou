@@ -346,15 +346,19 @@ pub(super) fn convert_raw(
 
     debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
     debug_assert_eq!(tone_mark_result.len(), input_chars.len());
-    let indices_before = sandhi_indices.clone();
-    sandhi::apply_tone_sandhi(
-        &input_chars,
-        &mut sandhi_indices,
-        DictData::global().syllable_tones(),
-    );
-    for i in 0..sandhi_indices.len() {
-        if sandhi_indices[i] != indices_before[i] {
-            tone_mark_result[i] = syllable_str(conv, sandhi_indices[i]).to_owned();
+    {
+        let mut scratch = conv.scratch.borrow_mut();
+        scratch.sandhi_prev.clear();
+        scratch.sandhi_prev.extend_from_slice(&sandhi_indices);
+        sandhi::apply_tone_sandhi(
+            &input_chars,
+            &mut sandhi_indices,
+            DictData::global().syllable_tones(),
+        );
+        for i in 0..sandhi_indices.len() {
+            if sandhi_indices[i] != scratch.sandhi_prev[i] {
+                tone_mark_result[i] = syllable_str(conv, sandhi_indices[i]).to_owned();
+            }
         }
     }
     sandhi::apply_neutral_sandhi_strings(&input_chars, &mut tone_mark_result);
@@ -715,15 +719,19 @@ pub(crate) fn convert_prescan(
 
     debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
     debug_assert_eq!(tone_mark_result.len(), input_chars.len());
-    let indices_before = sandhi_indices.clone();
-    sandhi::apply_tone_sandhi(
-        &input_chars,
-        &mut sandhi_indices,
-        DictData::global().syllable_tones(),
-    );
-    for i in 0..sandhi_indices.len() {
-        if sandhi_indices[i] != indices_before[i] {
-            tone_mark_result[i] = syllable_str(conv, sandhi_indices[i]).to_owned();
+    {
+        let mut scratch = conv.scratch.borrow_mut();
+        scratch.sandhi_prev.clear();
+        scratch.sandhi_prev.extend_from_slice(&sandhi_indices);
+        sandhi::apply_tone_sandhi(
+            &input_chars,
+            &mut sandhi_indices,
+            DictData::global().syllable_tones(),
+        );
+        for i in 0..sandhi_indices.len() {
+            if sandhi_indices[i] != scratch.sandhi_prev[i] {
+                tone_mark_result[i] = syllable_str(conv, sandhi_indices[i]).to_owned();
+            }
         }
     }
     sandhi::apply_neutral_sandhi_strings(&input_chars, &mut tone_mark_result);
