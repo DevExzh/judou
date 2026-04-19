@@ -40,6 +40,13 @@ const CJK_LIMIT: u32 = CJK_BASE + 0x5200;
 /// Sentinel value in the flat table indicating a polyphonic character.
 const POLYPHONIC: u16 = 0xFFFF;
 
+/// Sentinel syllable index used in the cross-run sandhi buffer for
+/// slots that carry no tone-marked syllable (ASCII passthrough,
+/// punctuation, or a non-pinyin fallback). Re-exported as a local
+/// alias for [`sandhi::ASCII_SENTINEL`] so cross-ASCII-gap patterns
+/// (e.g. `"不 对"`) fire correctly.
+const SANDHI_SENTINEL: u16 = sandhi::ASCII_SENTINEL;
+
 // ---------------------------------------------------------------------------
 // PinyinStyle
 // ---------------------------------------------------------------------------
@@ -251,6 +258,10 @@ impl<'a> PinyinConverter<'a> {
         let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
         // Track which entries have pinyin readings (vs passthrough).
         let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
+        // Parallel syllable indices for index-based sandhi. Passthrough
+        // slots hold `SANDHI_SENTINEL` so cross-ASCII-gap rules (e.g.
+        // 不 对) still fire.
+        let mut sandhi_indices: Vec<u16> = Vec::with_capacity(input.len() / 2);
 
         // Per-run byte offsets within `input` for each codepoint collected
         // into the scratch buffer. Cleared & reused across runs. Lives
@@ -265,6 +276,7 @@ impl<'a> PinyinConverter<'a> {
                     tone_mark_result.push(input[pos + i..pos + i + 1].to_owned());
                     input_chars.push(bytes[pos + i] as char);
                     has_pinyin.push(false);
+                    sandhi_indices.push(SANDHI_SENTINEL);
                 }
                 pos += skip;
                 continue;
@@ -341,6 +353,7 @@ impl<'a> PinyinConverter<'a> {
                                     ch
                                 });
                                 has_pinyin.push(true);
+                                sandhi_indices.push(idx);
                             }
                             pos += matched_len;
                             // Skip forward in the run by the number of
@@ -369,17 +382,23 @@ impl<'a> PinyinConverter<'a> {
                     };
 
                     if syllable_idx == POLYPHONIC {
-                        let (syllables, consumed) = self.disambiguate_phrase(input, pos, ch);
+                        let (idx_vec, consumed) = self.disambiguate_phrase_indexed(input, pos, ch);
                         let consumed_chars: Vec<char> =
                             input[pos..pos + consumed].chars().collect();
-                        for (k, syl) in syllables.iter().enumerate() {
-                            tone_mark_result.push(syl.clone());
+                        for (k, &idx) in idx_vec.iter().enumerate() {
+                            let syl = if idx == SANDHI_SENTINEL {
+                                "?".to_owned()
+                            } else {
+                                self.syllable_str(idx).to_owned()
+                            };
+                            tone_mark_result.push(syl);
                             input_chars.push(if k < consumed_chars.len() {
                                 consumed_chars[k]
                             } else {
                                 ch
                             });
                             has_pinyin.push(true);
+                            sandhi_indices.push(idx);
                         }
                         pos += consumed;
                         let new_i = run_byte_offsets[i..]
@@ -398,6 +417,7 @@ impl<'a> PinyinConverter<'a> {
                         tone_mark_result.push(syllable.to_owned());
                         input_chars.push(ch);
                         has_pinyin.push(true);
+                        sandhi_indices.push(syllable_idx);
                     }
                 } else {
                     // Not in the flat table range — try char trie for CJK
@@ -407,10 +427,12 @@ impl<'a> PinyinConverter<'a> {
                         tone_mark_result.push(self.syllable_str(reading_idx).to_owned());
                         input_chars.push(ch);
                         has_pinyin.push(true);
+                        sandhi_indices.push(reading_idx);
                     } else {
                         tone_mark_result.push(ch.to_string());
                         input_chars.push(ch);
                         has_pinyin.push(false);
+                        sandhi_indices.push(SANDHI_SENTINEL);
                     }
                 }
 
@@ -428,8 +450,27 @@ impl<'a> PinyinConverter<'a> {
             }
         }
 
-        // Apply tone sandhi rules (不/一).
-        apply_tone_sandhi(&mut tone_mark_result, &input_chars);
+        // Apply tone sandhi rules (不/一) over indices, then rewrite
+        // any slot whose index changed. Cross-ASCII-gap patterns (e.g.
+        // `不 对`) fire because the sentinel-padded indices run span
+        // the full convert pass.
+        debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
+        debug_assert_eq!(tone_mark_result.len(), input_chars.len());
+        let indices_before = sandhi_indices.clone();
+        sandhi::apply_tone_sandhi(
+            &input_chars,
+            &mut sandhi_indices,
+            DictData::global().syllable_tones(),
+        );
+        for i in 0..sandhi_indices.len() {
+            if sandhi_indices[i] != indices_before[i] {
+                tone_mark_result[i] = self.syllable_str(sandhi_indices[i]).to_owned();
+            }
+        }
+        // A不A / A一A neutral-tone rewrites aren't representable as
+        // syllable-index targets ("bu"/"yi" aren't in the tone-marked
+        // table), so they run as a string-level post-pass.
+        sandhi::apply_neutral_sandhi_strings(&input_chars, &mut tone_mark_result);
 
         (tone_mark_result, has_pinyin)
     }
@@ -873,31 +914,39 @@ impl<'a> PinyinConverter<'a> {
             }
         }
 
-        // Apply sandhi on the shadow buffer.
+        // Apply index-based sandhi.
+        //
+        // `shadow` (owned Strings) is kept in parallel as a write-only
+        // artefact of Task 11; Task 16 deletes it. We do NOT feed it
+        // into `apply_tone_sandhi` any more — sandhi operates on a
+        // purpose-built indices buffer that uses `SANDHI_SENTINEL` for
+        // passthrough slots so cross-ASCII-gap rules still fire.
         debug_assert_eq!(result.len(), shadow.len());
         debug_assert_eq!(shadow.len(), natural_idx.len());
-        apply_tone_sandhi(&mut shadow, &input_chars);
 
-        // Merge: any slot where sandhi changed the string must be owned.
+        let mut sandhi_indices: Vec<u16> = natural_idx
+            .iter()
+            .map(|o| o.unwrap_or(SANDHI_SENTINEL))
+            .collect();
+        let indices_before = sandhi_indices.clone();
+        sandhi::apply_tone_sandhi(
+            &input_chars,
+            &mut sandhi_indices,
+            DictData::global().syllable_tones(),
+        );
         for i in 0..result.len() {
-            let was_borrowed_from = natural_idx[i];
-            let shadow_str: &str = &shadow[i];
-            match was_borrowed_from {
-                Some(idx) => {
-                    let natural = syl_static(idx);
-                    if shadow_str != natural {
-                        // Sandhi mutated this slot — switch to owned.
-                        result[i] = PinyinSyllable::owned(std::mem::take(&mut shadow[i]));
-                    }
-                    // else: borrowed view is correct, keep it.
-                },
-                None => {
-                    // Already owned; nothing to do (shadow == stored value
-                    // for passthrough slots since sandhi only targets CJK
-                    // pinyin readings).
-                },
+            if sandhi_indices[i] != indices_before[i] {
+                // Sandhi rewrote this slot. The new index still points
+                // into the static syllable table, so we can keep the
+                // Borrowed variant.
+                let s_static = syl_static(sandhi_indices[i]);
+                result[i] = PinyinSyllable::borrowed(s_static);
+                // Keep shadow consistent for Task 16's test matrix.
+                shadow[i] = s_static.to_owned();
             }
         }
+        // A不A / A一A neutral-tone rewrites: become owned.
+        sandhi::apply_neutral_sandhi_syllables(&input_chars, &mut result);
         debug_assert_eq!(result.len(), shadow.len());
         debug_assert_eq!(shadow.len(), natural_idx.len());
 
@@ -1085,6 +1134,7 @@ impl<'a> PinyinConverter<'a> {
         let mut tone_mark_result: Vec<String> = Vec::with_capacity(input.len() / 2);
         let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
         let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
+        let mut sandhi_indices: Vec<u16> = Vec::with_capacity(input.len() / 2);
         let mut syl_buf: Vec<u16> = Vec::new();
 
         for chunk in chunks {
@@ -1094,6 +1144,7 @@ impl<'a> PinyinConverter<'a> {
                         tone_mark_result.push(input[i..i + 1].to_owned());
                         input_chars.push(input.as_bytes()[i] as char);
                         has_pinyin.push(false);
+                        sandhi_indices.push(SANDHI_SENTINEL);
                     }
                 },
                 crate::pipeline::InputChunk::Cjk {
@@ -1123,10 +1174,12 @@ impl<'a> PinyinConverter<'a> {
                                 tone_mark_result.push(self.syllable_str(reading_idx).to_owned());
                                 input_chars.push(ch);
                                 has_pinyin.push(true);
+                                sandhi_indices.push(reading_idx);
                             } else {
                                 tone_mark_result.push(ch.to_string());
                                 input_chars.push(ch);
                                 has_pinyin.push(false);
+                                sandhi_indices.push(SANDHI_SENTINEL);
                             }
                             i += 1;
                             continue;
@@ -1138,18 +1191,24 @@ impl<'a> PinyinConverter<'a> {
                             // SAFETY: cps[i] was decoded from valid UTF-8 in pre_scan,
                             // so it is a valid Unicode scalar value.
                             let ch = unsafe { char::from_u32_unchecked(cp) };
-                            let (syllables, consumed) =
-                                self.disambiguate_phrase(input, char_pos, ch);
+                            let (idx_vec, consumed) =
+                                self.disambiguate_phrase_indexed(input, char_pos, ch);
                             let consumed_chars: Vec<char> =
                                 input[char_pos..char_pos + consumed].chars().collect();
-                            for (j, syl) in syllables.iter().enumerate() {
-                                tone_mark_result.push(syl.clone());
+                            for (j, &idx) in idx_vec.iter().enumerate() {
+                                let syl = if idx == SANDHI_SENTINEL {
+                                    "?".to_owned()
+                                } else {
+                                    self.syllable_str(idx).to_owned()
+                                };
+                                tone_mark_result.push(syl);
                                 input_chars.push(if j < consumed_chars.len() {
                                     consumed_chars[j]
                                 } else {
                                     ch
                                 });
                                 has_pinyin.push(true);
+                                sandhi_indices.push(idx);
                             }
                             debug_assert_eq!(consumed % 3, 0);
                             let advance = consumed / 3;
@@ -1166,6 +1225,7 @@ impl<'a> PinyinConverter<'a> {
                             tone_mark_result.push(syllable.to_owned());
                             input_chars.push(ch);
                             has_pinyin.push(true);
+                            sandhi_indices.push(syllable_idx);
                         }
                         i += 1;
                     }
@@ -1175,13 +1235,27 @@ impl<'a> PinyinConverter<'a> {
                         tone_mark_result.push(ch.to_string());
                         input_chars.push(ch);
                         has_pinyin.push(false);
+                        sandhi_indices.push(SANDHI_SENTINEL);
                     }
                 },
             }
         }
 
-        // Apply tone sandhi rules (不/一).
-        apply_tone_sandhi(&mut tone_mark_result, &input_chars);
+        // Apply tone sandhi rules (不/一) over indices.
+        debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
+        debug_assert_eq!(tone_mark_result.len(), input_chars.len());
+        let indices_before = sandhi_indices.clone();
+        sandhi::apply_tone_sandhi(
+            &input_chars,
+            &mut sandhi_indices,
+            DictData::global().syllable_tones(),
+        );
+        for i in 0..sandhi_indices.len() {
+            if sandhi_indices[i] != indices_before[i] {
+                tone_mark_result[i] = self.syllable_str(sandhi_indices[i]).to_owned();
+            }
+        }
+        sandhi::apply_neutral_sandhi_strings(&input_chars, &mut tone_mark_result);
 
         // Format to the requested style.
         if style == PinyinStyle::ToneMark {
@@ -1210,6 +1284,35 @@ impl<'a> PinyinConverter<'a> {
     /// readings and the total bytes consumed. Otherwise falls back to
     /// single-character disambiguation.
     fn disambiguate_phrase(&self, input: &str, byte_pos: usize, ch: char) -> (Vec<String>, usize) {
+        let (indices, consumed) = self.disambiguate_phrase_indexed(input, byte_pos, ch);
+        let syllables: Vec<String> = indices
+            .iter()
+            .map(|&idx| {
+                if idx == SANDHI_SENTINEL {
+                    "?".to_owned()
+                } else {
+                    self.syllable_str(idx).to_owned()
+                }
+            })
+            .collect();
+        (syllables, consumed)
+    }
+
+    /// Like [`Self::disambiguate_phrase`] but returns syllable indices
+    /// alongside the consumed byte count. For slots the phrase trie
+    /// resolves directly, the index comes from
+    /// [`DATrie::get_phrase_pinyin_indices`]. For the single-character
+    /// fallback, the index is resolved via the char trie's default
+    /// reading when possible; otherwise a [`SANDHI_SENTINEL`] is
+    /// emitted so sandhi skips the slot (and the caller falls back to
+    /// [`Self::disambiguate`] for the user-facing string, which
+    /// ultimately emits "?").
+    fn disambiguate_phrase_indexed(
+        &self,
+        input: &str,
+        byte_pos: usize,
+        ch: char,
+    ) -> (Vec<u16>, usize) {
         let tail = &input.as_bytes()[byte_pos..];
 
         if let Some((matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail)
@@ -1220,17 +1323,21 @@ impl<'a> PinyinConverter<'a> {
                 .phrase_trie
                 .get_phrase_pinyin_indices(value_bytes, char_count);
             if !indices.is_empty() {
-                let syllables: Vec<String> = indices
-                    .iter()
-                    .map(|&idx| self.syllable_str(idx).to_owned())
-                    .collect();
-                return (syllables, matched_len);
+                return (indices.to_vec(), matched_len);
             }
         }
 
-        // No phrase match — single-character fallback.
-        let reading = self.disambiguate(input, byte_pos, ch);
-        (vec![reading], ch.len_utf8())
+        // No phrase match — single-character fallback. Try phrase-trie
+        // first-pinyin, then char-trie default, else sentinel.
+        if let Some((_matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail)
+            && let Some(idx) = self.phrase_trie.get_first_pinyin_index(value_bytes)
+        {
+            return (vec![idx], ch.len_utf8());
+        }
+        if let Some(idx) = self.char_trie.default_reading(ch) {
+            return (vec![idx], ch.len_utf8());
+        }
+        (vec![SANDHI_SENTINEL], ch.len_utf8())
     }
 
     /// Disambiguate a polyphonic character using the phrase trie.
@@ -1265,83 +1372,6 @@ impl<'a> PinyinConverter<'a> {
             &self.syllables[i]
         } else {
             "?"
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tone sandhi
-// ---------------------------------------------------------------------------
-
-/// Get the tone number of a tone-marked syllable (1-4, or 5 for neutral).
-fn syllable_tone(syllable: &str) -> u8 {
-    for c in syllable.chars() {
-        if let Some(t) = tone_number(c) {
-            return t;
-        }
-    }
-    5 // neutral
-}
-
-/// Chinese counting digit characters (excluding 一 itself).
-/// When 一 is followed by one of these, it is in an enumeration context
-/// and tone sandhi should not apply.
-fn is_counting_digit(ch: char) -> bool {
-    matches!(
-        ch,
-        '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '零'
-    )
-}
-
-/// Apply tone sandhi rules for 不 and 一 in-place.
-///
-/// Rules:
-/// - 不 before a 4th-tone syllable: bù → bú
-/// - 不 in A不A pattern: bù → bu (neutral)
-/// - 一 before a 4th-tone syllable: yī → yí
-/// - 一 before a 1st/2nd/3rd-tone syllable: yī → yì
-/// - 一 in A一A pattern: yī → yi (neutral)
-fn apply_tone_sandhi(result: &mut [String], input_chars: &[char]) {
-    let n = result.len();
-    if n < 2 {
-        return;
-    }
-
-    for i in 0..n {
-        let ch = input_chars[i];
-
-        if ch == '不' {
-            // Check for A不A pattern (same char before and after).
-            if i > 0 && i + 1 < n && input_chars[i - 1] == input_chars[i + 1] {
-                result[i] = "bu".to_owned();
-                continue;
-            }
-            // Before a 4th-tone syllable: bù → bú.
-            if i + 1 < n && syllable_tone(&result[i + 1]) == 4 {
-                result[i] = "bú".to_owned();
-            }
-        } else if ch == '一' {
-            // Skip sandhi when 一 is in a counting/enumeration context
-            // (e.g., 一二三四五).
-            if i + 1 < n && is_counting_digit(input_chars[i + 1]) {
-                continue;
-            }
-            // Check for A一A pattern.
-            if i > 0 && i + 1 < n && input_chars[i - 1] == input_chars[i + 1] {
-                result[i] = "yi".to_owned();
-                continue;
-            }
-            // Before a 4th-tone syllable: yī → yí.
-            if i + 1 < n && syllable_tone(&result[i + 1]) == 4 {
-                result[i] = "yí".to_owned();
-            }
-            // Before a 1st/2nd/3rd-tone syllable: yī → yì.
-            else if i + 1 < n {
-                let next_tone = syllable_tone(&result[i + 1]);
-                if (1..=3).contains(&next_tone) {
-                    result[i] = "yì".to_owned();
-                }
-            }
         }
     }
 }
@@ -2430,6 +2460,20 @@ mod tests {
         assert_eq!(format_syllable("", PinyinStyle::Initial), "");
         assert_eq!(format_syllable("", PinyinStyle::FirstLetter), "");
         assert_eq!(format_syllable("", PinyinStyle::Final), "");
+    }
+
+    // ── sandhi cross-run / cross-ASCII-gap regression ───────────
+
+    #[test]
+    fn sandhi_across_ascii_gap_still_fires() {
+        let c = PinyinConverter::new(DictData::global());
+        let got = c.convert("不对", PinyinStyle::ToneMark).join(" ");
+        assert_eq!(got, "bú duì");
+        // `convert` emits the space as its own output slot, so
+        // `join(" ")` produces three spaces total: one from the space
+        // slot flanked by a join-space on each side.
+        let got2 = c.convert("不 对", PinyinStyle::ToneMark).join(" ");
+        assert_eq!(got2, "bú   duì");
     }
 
     // ── extract_initial tests ────────────────────────────────────

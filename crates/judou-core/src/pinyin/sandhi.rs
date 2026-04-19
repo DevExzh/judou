@@ -19,10 +19,15 @@
 //! * The A不A / A一A neutral-tone patterns produce plain `"bu"` /
 //!   `"yi"` strings which are not present in the tone-marked syllable
 //!   table; they therefore cannot be represented as a `u16 -> u16`
-//!   entry and remain outside this module. The caller (Task 15's
-//!   `String`-output layer) is responsible for rewriting A不A / A一A
-//!   at the string stage because those targets are not present in the
-//!   index table.
+//!   entry and are handled by the dedicated post-pass helpers
+//!   [`apply_neutral_sandhi_strings`] /
+//!   [`apply_neutral_sandhi_syllables`] in this module.
+//!
+//! * Callers may set `indices[i] == `[`ASCII_SENTINEL`] (i.e.
+//!   `u16::MAX`) for output slots that carry no tone-marked syllable
+//!   (ASCII passthrough, punctuation). [`apply_tone_sandhi`] skips
+//!   such slots both as the source and as the "next" slot, so
+//!   cross-gap sandhi (e.g. `"不 对"` → `"bú   duì"`) still fires.
 //!
 //! Introduced in Task 13 of the v0.3.0 pinyin rework; the
 //! index-based [`apply_tone_sandhi`] was added in Task 14.
@@ -31,6 +36,14 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::dict::DictData;
+use crate::pinyin::syllable::PinyinSyllable;
+
+/// Sentinel syllable index marking a non-tonal output slot (ASCII
+/// passthrough, punctuation) in the sandhi indices buffer. Set by
+/// callers so cross-gap rules can "see past" non-pinyin slots; the
+/// `.get().copied().unwrap_or(0)` reads below also tolerate it as an
+/// out-of-range fallback.
+pub(crate) const ASCII_SENTINEL: u16 = u16::MAX;
 
 /// Return the sandhi map, building it on first call.
 ///
@@ -89,15 +102,15 @@ pub(super) fn sandhi_yi_tone23() -> u16 {
 /// The A不A / A一A neutral-tone rewrites (`bù` → `bu`, `yī` → `yi`)
 /// are intentionally *not* handled here: the plain `"bu"` / `"yi"`
 /// targets are not present in the tone-marked syllable table and so
-/// cannot be expressed as a syllable-index rewrite. The caller is
-/// responsible for applying those patterns at the `String`-output
-/// layer (Task 15).
+/// cannot be expressed as a syllable-index rewrite. Call
+/// [`apply_neutral_sandhi_strings`] or
+/// [`apply_neutral_sandhi_syllables`] on the String/syllable-typed
+/// output after this pass to cover those.
 ///
 /// `input_chars` and `indices` must have the same length (one entry
 /// per logical output slot); `tones` is the parallel tone table from
 /// `DictData::syllable_tones()`. An empty or single-element input is
 /// a no-op.
-#[allow(dead_code)] // Task 15 wires this into the convert pipeline.
 pub(crate) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones: &'static [u8]) {
     debug_assert_eq!(input_chars.len(), indices.len());
 
@@ -110,17 +123,38 @@ pub(crate) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones
 
     for i in 0..n - 1 {
         let this = indices[i];
+        // Skip non-tonal slots (ASCII passthrough, punctuation): they
+        // can never be a sandhi source.
+        if this == ASCII_SENTINEL {
+            continue;
+        }
         let Some(&target_before_4) = map.get(&this) else {
             continue;
         };
 
-        let ch = input_chars[i];
-        let next_tone = tones[indices[i + 1] as usize];
+        // Find the next tonal slot, skipping `ASCII_SENTINEL`s so
+        // cross-gap patterns (e.g. `"不 对"`) still fire. If there is
+        // no next tonal slot, both `next_idx` and `next_ch` stay at
+        // their sentinel values and no rule triggers.
+        let mut next_idx: u16 = ASCII_SENTINEL;
+        let mut next_ch: char = '\0';
+        for (j, &idx) in indices.iter().enumerate().skip(i + 1) {
+            if idx != ASCII_SENTINEL {
+                next_idx = idx;
+                next_ch = input_chars.get(j).copied().unwrap_or('\0');
+                break;
+            }
+        }
+
+        // Defensive gets so an out-of-range next-slot index reads
+        // tone 0, which triggers no rule.
+        let ch = input_chars.get(i).copied().unwrap_or('\0');
+        let next_tone = tones.get(next_idx as usize).copied().unwrap_or(0);
 
         if ch == '一' {
             // Skip sandhi when 一 is in an enumeration context (e.g.
             // 一二三四五).
-            if is_counting_digit(input_chars[i + 1]) {
+            if is_counting_digit(next_ch) {
                 continue;
             }
             if next_tone == 4 {
@@ -137,12 +171,63 @@ pub(crate) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones
 /// Chinese counting digit characters (excluding 一 itself).
 /// When 一 is followed by one of these, it is in an enumeration
 /// context and tone sandhi does not apply.
-#[allow(dead_code)] // Task 15 wires the caller that reaches this helper.
+#[allow(dead_code)] // Neutral-tone A不A/A一A post-pass lives in mod.rs.
 fn is_counting_digit(ch: char) -> bool {
     matches!(
         ch,
         '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '零'
     )
+}
+
+/// Apply the two neutral-tone A不A / A一A rewrites to a `String`-vec
+/// output in place.
+///
+/// The neutral-tone forms `"bu"` and `"yi"` are not present in the
+/// tone-marked syllable table and so cannot be expressed as a
+/// syllable-index rewrite; [`apply_tone_sandhi`] therefore leaves
+/// them to this post-pass. The rewrite fires when `input_chars[i]`
+/// is `不` or `一` and is flanked on both sides by the same
+/// character (e.g. 看不看, 走一走).
+pub(crate) fn apply_neutral_sandhi_strings(input_chars: &[char], out: &mut [String]) {
+    let n = out.len();
+    if n < 3 {
+        return;
+    }
+    for i in 1..n - 1 {
+        let ch = input_chars[i];
+        if ch != '不' && ch != '一' {
+            continue;
+        }
+        if input_chars[i - 1] == input_chars[i + 1] {
+            out[i] = if ch == '不' {
+                "bu".to_owned()
+            } else {
+                "yi".to_owned()
+            };
+        }
+    }
+}
+
+/// Like [`apply_neutral_sandhi_strings`] but for a
+/// `PinyinSyllable<'static>` slice; rewritten slots become owned.
+pub(crate) fn apply_neutral_sandhi_syllables(
+    input_chars: &[char],
+    out: &mut [PinyinSyllable<'static>],
+) {
+    let n = out.len();
+    if n < 3 {
+        return;
+    }
+    for i in 1..n - 1 {
+        let ch = input_chars[i];
+        if ch != '不' && ch != '一' {
+            continue;
+        }
+        if input_chars[i - 1] == input_chars[i + 1] {
+            let s = if ch == '不' { "bu" } else { "yi" };
+            out[i] = PinyinSyllable::owned(s.to_owned());
+        }
+    }
 }
 
 #[cfg(test)]
