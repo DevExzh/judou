@@ -26,7 +26,9 @@
 //! every reading), matching the pre-Task-19 behaviour.
 
 use super::{
-    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinSyllable, Scratch, gather,
+    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions, PinyinSyllable,
+    format::format_syllable_with,
+    gather::{self, Scratch},
 };
 use crate::dict::DictData;
 
@@ -138,7 +140,7 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
                         // the flat table but the build step decided it
                         // resolves via phrase / context heuristics. Fall
                         // through to the old scalar path.
-                        let resolved = conv.disambiguate(input, pos, ch);
+                        let resolved = gather::disambiguate(conv, input, pos, ch);
                         // Try to borrow if it matches a stored syllable.
                         let sy = static_syllables
                             .iter()
@@ -179,4 +181,109 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
     }
 
     result
+}
+
+// ---------------------------------------------------------------------------
+// Owned-string heteronym path (`convert_heteronym`, `convert_heteronym_with`)
+// ---------------------------------------------------------------------------
+
+/// Owned-string heteronym hot loop (mirror of
+/// [`PinyinConverter::convert_heteronym`]).
+pub(super) fn convert_heteronym(conv: &PinyinConverter<'_>, input: &str) -> Vec<Vec<String>> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut pos: usize = 0;
+    let mut result: Vec<Vec<String>> = Vec::with_capacity(input.len() / 2);
+
+    while pos < len {
+        let skip = crate::simd::ascii_skip(&bytes[pos..]);
+        if skip > 0 {
+            for i in 0..skip {
+                result.push(vec![input[pos + i..pos + i + 1].to_owned()]);
+            }
+            pos += skip;
+            continue;
+        }
+
+        let ch = match input[pos..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        let ch_len = ch.len_utf8();
+        let cp = ch as u32;
+
+        if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+            let idx = (cp - CJK_BASE) as usize;
+            let syllable_idx = conv.flat_table[idx];
+
+            if syllable_idx == POLYPHONIC {
+                if let Some(readings) = conv
+                    .char_trie
+                    .all_readings_for_char(ch, &conv.syllable_refs)
+                {
+                    result.push(readings);
+                } else {
+                    let resolved = gather::disambiguate(conv, input, pos, ch);
+                    result.push(vec![resolved]);
+                }
+            } else {
+                result.push(vec![gather::syllable_str(conv, syllable_idx).to_owned()]);
+            }
+        } else if let Some(readings) = conv
+            .char_trie
+            .all_readings_for_char(ch, &conv.syllable_refs)
+        {
+            result.push(readings);
+        } else if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
+            result.push(vec![gather::syllable_str(conv, reading_idx).to_owned()]);
+        } else {
+            result.push(vec![ch.to_string()]);
+        }
+
+        pos += ch_len;
+    }
+
+    result
+}
+
+/// Heteronym mode honouring [`PinyinOptions`] (mirror of
+/// [`PinyinConverter::convert_heteronym_with`]).
+pub(super) fn convert_heteronym_with(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    opts: &PinyinOptions,
+) -> Vec<Vec<String>> {
+    let raw = convert_heteronym(conv, input);
+    let has_pinyin: Vec<bool> = {
+        let mut flags: Vec<bool> = Vec::with_capacity(raw.len());
+        let mut input_chars = input.chars();
+        for group in &raw {
+            match input_chars.next() {
+                Some(ch) => {
+                    let cp = ch as u32;
+                    let is_cjk = (CJK_BASE..CJK_LIMIT).contains(&cp);
+                    let is_ext = (0x3400..0x4DC0).contains(&cp)
+                        || (0x20000..0x30000).contains(&cp)
+                        || cp == 0x3007;
+                    let _ = group;
+                    flags.push(is_cjk || is_ext);
+                },
+                None => flags.push(false),
+            }
+        }
+        flags
+    };
+    raw.into_iter()
+        .zip(has_pinyin)
+        .map(|(group, is_pinyin)| {
+            if is_pinyin {
+                group
+                    .iter()
+                    .map(|s| format_syllable_with(s, opts))
+                    .collect()
+            } else {
+                group
+            }
+        })
+        .collect()
 }

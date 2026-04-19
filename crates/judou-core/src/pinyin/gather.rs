@@ -15,13 +15,31 @@
 //!   used by the batched gather; callers must handle these via the
 //!   non-flat-table path, e.g. char-trie or passthrough).
 //!
-//! The scalar-parity tests below pin these semantics against a hand-rolled
-//! reference and exercise both a short run and a ≥32-codepoint run so
-//! every SIMD lane configuration (incl. 32-lane AVX-512/NEON blocks) sees
-//! traffic.
-//!
-//! This module is not wired into any caller in this task; see the rework
-//! plan for the cut-over tasks.
+//! In addition, Task 23 moved the internal converter hot-loop bodies
+//! and a handful of small helpers here so `pinyin/mod.rs` can stay as
+//! a thin dispatcher. The public [`super::PinyinConverter`] methods in
+//! `mod.rs` are one-line delegators onto the free functions below;
+//! their behaviour is unchanged.
+
+use std::cell::RefCell;
+
+use crate::dict::DictData;
+
+use super::format::format_syllable;
+use super::{
+    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinStyle, PinyinSyllable,
+    SANDHI_SENTINEL, sandhi,
+};
+
+/// Reusable scratch buffers for CJK-run codepoint decoding and
+/// SIMD-gather syllable indices. Owned by [`PinyinConverter`] and
+/// reused across calls to keep zero allocations in the hot path.
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct Scratch {
+    pub codepoints: Vec<u32>,
+    pub indices: Vec<u16>,
+}
 
 /// Gather pinyin syllable indices for a run of codepoints via the
 /// dispatched SIMD backend.
@@ -34,13 +52,675 @@
 ///
 /// Panics if `char_table.len() < 0x5200` (the flat CJK table length);
 /// see [`crate::simd::pinyin_gather`] for the authoritative precondition.
-// Task 10/11/12 will wire this into the pinyin hot path; until then the
-// symbol is unused from the binary's POV.
-#[allow(dead_code)]
 pub(crate) fn gather_cjk_run(codepoints: &[u32], char_table: &[u16], out: &mut Vec<u16>) {
     out.clear();
     out.resize(codepoints.len(), 0);
     crate::simd::pinyin_gather(codepoints, char_table, out.as_mut_slice());
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (moved from mod.rs during Task 23)
+// ---------------------------------------------------------------------------
+
+/// Look up a syllable string by index, returning "?" if out of bounds.
+#[inline]
+pub(super) fn syllable_str<'a>(conv: &'a PinyinConverter<'_>, idx: u16) -> &'a str {
+    let i = idx as usize;
+    if i < conv.syllables.len() {
+        &conv.syllables[i]
+    } else {
+        "?"
+    }
+}
+
+/// Disambiguate a polyphonic character using the phrase trie.
+///
+/// Falls back to the char trie's `default_reading`, then to "?".
+pub(super) fn disambiguate(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    byte_pos: usize,
+    ch: char,
+) -> String {
+    let tail = &input.as_bytes()[byte_pos..];
+
+    if let Some((_matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
+        && let Some(idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes)
+    {
+        return syllable_str(conv, idx).to_owned();
+    }
+
+    if let Some(idx) = conv.char_trie.default_reading(ch) {
+        return syllable_str(conv, idx).to_owned();
+    }
+
+    "?".to_owned()
+}
+
+/// Disambiguate polyphonic characters starting at `byte_pos` using
+/// phrase-level trie matching.
+pub(super) fn disambiguate_phrase(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    byte_pos: usize,
+    ch: char,
+) -> (Vec<String>, usize) {
+    let (indices, consumed) = disambiguate_phrase_indexed(conv, input, byte_pos, ch);
+    let syllables: Vec<String> = indices
+        .iter()
+        .map(|&idx| {
+            if idx == SANDHI_SENTINEL {
+                "?".to_owned()
+            } else {
+                syllable_str(conv, idx).to_owned()
+            }
+        })
+        .collect();
+    (syllables, consumed)
+}
+
+/// Like [`disambiguate_phrase`] but returns syllable indices.
+pub(super) fn disambiguate_phrase_indexed(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    byte_pos: usize,
+    ch: char,
+) -> (Vec<u16>, usize) {
+    let tail = &input.as_bytes()[byte_pos..];
+
+    if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
+        && matched_len > 0
+    {
+        let char_count = input[byte_pos..byte_pos + matched_len].chars().count();
+        let indices = conv
+            .phrase_trie
+            .get_phrase_pinyin_indices(value_bytes, char_count);
+        if !indices.is_empty() {
+            return (indices.to_vec(), matched_len);
+        }
+    }
+
+    if let Some((_matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
+        && let Some(idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes)
+    {
+        return (vec![idx], ch.len_utf8());
+    }
+    if let Some(idx) = conv.char_trie.default_reading(ch) {
+        return (vec![idx], ch.len_utf8());
+    }
+    (vec![SANDHI_SENTINEL], ch.len_utf8())
+}
+
+// ---------------------------------------------------------------------------
+// Converter hot loops (moved from mod.rs during Task 23)
+// ---------------------------------------------------------------------------
+
+/// Core conversion pass. Produces tone-mark syllables (with sandhi
+/// applied) plus a parallel `Vec<bool>` where `true` marks entries
+/// that came from a CJK pinyin reading and `false` marks passthrough
+/// characters. Used by both `convert` and `convert_with`.
+pub(super) fn convert_raw(conv: &PinyinConverter<'_>, input: &str) -> (Vec<String>, Vec<bool>) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut pos: usize = 0;
+
+    let mut tone_mark_result: Vec<String> = Vec::with_capacity(input.len() / 2);
+    let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
+    let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
+    let mut sandhi_indices: Vec<u16> = Vec::with_capacity(input.len() / 2);
+
+    let mut run_byte_offsets: Vec<usize> = Vec::new();
+
+    while pos < len {
+        // --- ASCII fast lane ---
+        let skip = crate::simd::ascii_skip(&bytes[pos..]);
+        if skip > 0 {
+            for i in 0..skip {
+                tone_mark_result.push(input[pos + i..pos + i + 1].to_owned());
+                input_chars.push(bytes[pos + i] as char);
+                has_pinyin.push(false);
+                sandhi_indices.push(SANDHI_SENTINEL);
+            }
+            pos += skip;
+            continue;
+        }
+
+        let run_start = pos;
+        run_byte_offsets.clear();
+        {
+            let mut scratch = conv.scratch.borrow_mut();
+            let Scratch {
+                codepoints,
+                indices,
+            } = &mut *scratch;
+            codepoints.clear();
+            let mut scan = pos;
+            while scan < len {
+                let b = bytes[scan];
+                if b < 0x80 {
+                    break;
+                }
+                let ch = input[scan..].chars().next().unwrap();
+                run_byte_offsets.push(scan);
+                codepoints.push(ch as u32);
+                scan += ch.len_utf8();
+            }
+            gather_cjk_run(codepoints, &conv.flat_table[..], indices);
+        }
+
+        let run_len = run_byte_offsets.len();
+        let mut i = 0;
+        while i < run_len {
+            debug_assert_eq!(pos, run_byte_offsets[i]);
+            let cp = {
+                let scratch = conv.scratch.borrow();
+                scratch.codepoints[i]
+            };
+            let ch = unsafe { char::from_u32_unchecked(cp) };
+            let ch_len = ch.len_utf8();
+
+            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                let tail = &bytes[pos..];
+                if let Some((matched_len, value_bytes)) =
+                    conv.phrase_trie.longest_prefix_match(tail)
+                    && matched_len > ch_len
+                {
+                    let char_count = input[pos..pos + matched_len].chars().count();
+                    let indices = conv
+                        .phrase_trie
+                        .get_phrase_pinyin_indices(value_bytes, char_count);
+                    if !indices.is_empty() {
+                        let consumed_chars: Vec<char> =
+                            input[pos..pos + matched_len].chars().collect();
+                        for (k, &idx) in indices.iter().enumerate() {
+                            tone_mark_result.push(syllable_str(conv, idx).to_owned());
+                            input_chars.push(if k < consumed_chars.len() {
+                                consumed_chars[k]
+                            } else {
+                                ch
+                            });
+                            has_pinyin.push(true);
+                            sandhi_indices.push(idx);
+                        }
+                        pos += matched_len;
+                        let new_i = run_byte_offsets[i..]
+                            .iter()
+                            .position(|&off| off >= pos)
+                            .map(|rel| i + rel);
+                        match new_i {
+                            Some(n) => i = n,
+                            None => {
+                                i = run_len;
+                            },
+                        }
+                        continue;
+                    }
+                }
+
+                let syllable_idx = {
+                    let scratch = conv.scratch.borrow();
+                    scratch.indices[i]
+                };
+
+                if syllable_idx == POLYPHONIC {
+                    let (idx_vec, consumed) =
+                        disambiguate_phrase_indexed(conv, input, pos, ch);
+                    let consumed_chars: Vec<char> =
+                        input[pos..pos + consumed].chars().collect();
+                    for (k, &idx) in idx_vec.iter().enumerate() {
+                        let syl = if idx == SANDHI_SENTINEL {
+                            "?".to_owned()
+                        } else {
+                            syllable_str(conv, idx).to_owned()
+                        };
+                        tone_mark_result.push(syl);
+                        input_chars.push(if k < consumed_chars.len() {
+                            consumed_chars[k]
+                        } else {
+                            ch
+                        });
+                        has_pinyin.push(true);
+                        sandhi_indices.push(idx);
+                    }
+                    pos += consumed;
+                    let new_i = run_byte_offsets[i..]
+                        .iter()
+                        .position(|&off| off >= pos)
+                        .map(|rel| i + rel);
+                    match new_i {
+                        Some(n) => i = n,
+                        None => {
+                            i = run_len;
+                        },
+                    }
+                    continue;
+                } else {
+                    let syllable = syllable_str(conv, syllable_idx);
+                    tone_mark_result.push(syllable.to_owned());
+                    input_chars.push(ch);
+                    has_pinyin.push(true);
+                    sandhi_indices.push(syllable_idx);
+                }
+            } else {
+                if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
+                    tone_mark_result.push(syllable_str(conv, reading_idx).to_owned());
+                    input_chars.push(ch);
+                    has_pinyin.push(true);
+                    sandhi_indices.push(reading_idx);
+                } else {
+                    tone_mark_result.push(ch.to_string());
+                    input_chars.push(ch);
+                    has_pinyin.push(false);
+                    sandhi_indices.push(SANDHI_SENTINEL);
+                }
+            }
+
+            pos += ch_len;
+            i += 1;
+        }
+
+        debug_assert!(pos > run_start || run_len == 0);
+        if run_len == 0 {
+            break;
+        }
+    }
+
+    debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
+    debug_assert_eq!(tone_mark_result.len(), input_chars.len());
+    let indices_before = sandhi_indices.clone();
+    sandhi::apply_tone_sandhi(
+        &input_chars,
+        &mut sandhi_indices,
+        DictData::global().syllable_tones(),
+    );
+    for i in 0..sandhi_indices.len() {
+        if sandhi_indices[i] != indices_before[i] {
+            tone_mark_result[i] = syllable_str(conv, sandhi_indices[i]).to_owned();
+        }
+    }
+    sandhi::apply_neutral_sandhi_strings(&input_chars, &mut tone_mark_result);
+
+    (tone_mark_result, has_pinyin)
+}
+
+/// Convert input to pinyin for a simple style. Top-level dispatcher shared by
+/// [`PinyinConverter::convert`].
+pub(super) fn convert(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    style: PinyinStyle,
+) -> Vec<String> {
+    let (tone_mark_result, has_pinyin) = convert_raw(conv, input);
+    if style == PinyinStyle::ToneMark {
+        tone_mark_result
+    } else {
+        tone_mark_result
+            .iter()
+            .zip(has_pinyin.iter())
+            .map(|(s, &is_pinyin)| {
+                if is_pinyin {
+                    format_syllable(s, style)
+                } else {
+                    s.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+/// ToneMark borrowed hot loop. Mirrors [`convert_raw`] but emits
+/// `PinyinSyllable<'static>` borrowing from `DictData::global()` when
+/// possible.
+pub(super) fn convert_tonemark_borrowed(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+) -> Vec<PinyinSyllable<'static>> {
+    let static_syllables: &'static [String] = DictData::global().syllables();
+    let syl_static = |idx: u16| -> &'static str {
+        let i = idx as usize;
+        debug_assert!(i < static_syllables.len(), "syllable idx OOB");
+        static_syllables[i].as_str()
+    };
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut pos: usize = 0;
+
+    let mut result: Vec<PinyinSyllable<'static>> = Vec::with_capacity(input.len() / 2);
+    let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
+    let mut natural_idx: Vec<Option<u16>> = Vec::with_capacity(input.len() / 2);
+
+    let mut run_byte_offsets: Vec<usize> = Vec::new();
+
+    while pos < len {
+        let skip = crate::simd::ascii_skip(&bytes[pos..]);
+        if skip > 0 {
+            for i in 0..skip {
+                let s = &input[pos + i..pos + i + 1];
+                result.push(PinyinSyllable::owned(s.to_owned()));
+                input_chars.push(bytes[pos + i] as char);
+                natural_idx.push(None);
+            }
+            pos += skip;
+            continue;
+        }
+
+        let run_start = pos;
+        run_byte_offsets.clear();
+        {
+            let mut scratch = conv.scratch.borrow_mut();
+            let Scratch {
+                codepoints,
+                indices,
+            } = &mut *scratch;
+            codepoints.clear();
+            let mut scan = pos;
+            while scan < len {
+                let b = bytes[scan];
+                if b < 0x80 {
+                    break;
+                }
+                let ch = input[scan..].chars().next().unwrap();
+                run_byte_offsets.push(scan);
+                codepoints.push(ch as u32);
+                scan += ch.len_utf8();
+            }
+            gather_cjk_run(codepoints, &conv.flat_table[..], indices);
+        }
+
+        let run_len = run_byte_offsets.len();
+        let mut i = 0;
+        while i < run_len {
+            debug_assert_eq!(pos, run_byte_offsets[i]);
+            let cp = {
+                let scratch = conv.scratch.borrow();
+                scratch.codepoints[i]
+            };
+            let ch = unsafe { char::from_u32_unchecked(cp) };
+            let ch_len = ch.len_utf8();
+
+            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
+                let tail = &bytes[pos..];
+                if let Some((matched_len, value_bytes)) =
+                    conv.phrase_trie.longest_prefix_match(tail)
+                    && matched_len > ch_len
+                {
+                    let char_count = input[pos..pos + matched_len].chars().count();
+                    let indices = conv
+                        .phrase_trie
+                        .get_phrase_pinyin_indices(value_bytes, char_count);
+                    if !indices.is_empty() {
+                        let consumed_chars: Vec<char> =
+                            input[pos..pos + matched_len].chars().collect();
+                        for (k, &idx) in indices.iter().enumerate() {
+                            let s_static = syl_static(idx);
+                            result.push(PinyinSyllable::borrowed(s_static));
+                            input_chars.push(if k < consumed_chars.len() {
+                                consumed_chars[k]
+                            } else {
+                                ch
+                            });
+                            natural_idx.push(Some(idx));
+                        }
+                        pos += matched_len;
+                        let new_i = run_byte_offsets[i..]
+                            .iter()
+                            .position(|&off| off >= pos)
+                            .map(|rel| i + rel);
+                        match new_i {
+                            Some(n) => i = n,
+                            None => {
+                                i = run_len;
+                            },
+                        }
+                        continue;
+                    }
+                }
+
+                let syllable_idx = {
+                    let scratch = conv.scratch.borrow();
+                    scratch.indices[i]
+                };
+
+                if syllable_idx == POLYPHONIC {
+                    let (syllables, consumed) = disambiguate_phrase(conv, input, pos, ch);
+                    let consumed_chars: Vec<char> =
+                        input[pos..pos + consumed].chars().collect();
+                    for (k, syl) in syllables.into_iter().enumerate() {
+                        let found = static_syllables
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| t.as_str() == syl.as_str());
+                        let (borrowed_view, idx_opt): (PinyinSyllable<'static>, Option<u16>) =
+                            match found {
+                                Some((ti, t)) => {
+                                    (PinyinSyllable::borrowed(t.as_str()), Some(ti as u16))
+                                },
+                                None => (PinyinSyllable::owned(syl.clone()), None),
+                            };
+                        result.push(borrowed_view);
+                        input_chars.push(if k < consumed_chars.len() {
+                            consumed_chars[k]
+                        } else {
+                            ch
+                        });
+                        natural_idx.push(idx_opt);
+                    }
+                    pos += consumed;
+                    let new_i = run_byte_offsets[i..]
+                        .iter()
+                        .position(|&off| off >= pos)
+                        .map(|rel| i + rel);
+                    match new_i {
+                        Some(n) => i = n,
+                        None => {
+                            i = run_len;
+                        },
+                    }
+                    continue;
+                } else {
+                    let s_static = syl_static(syllable_idx);
+                    result.push(PinyinSyllable::borrowed(s_static));
+                    input_chars.push(ch);
+                    natural_idx.push(Some(syllable_idx));
+                }
+            } else {
+                if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
+                    let s_static = syl_static(reading_idx);
+                    result.push(PinyinSyllable::borrowed(s_static));
+                    input_chars.push(ch);
+                    natural_idx.push(Some(reading_idx));
+                } else {
+                    let s = ch.to_string();
+                    result.push(PinyinSyllable::owned(s));
+                    input_chars.push(ch);
+                    natural_idx.push(None);
+                }
+            }
+
+            pos += ch_len;
+            i += 1;
+        }
+
+        debug_assert!(pos > run_start || run_len == 0);
+        if run_len == 0 {
+            break;
+        }
+    }
+
+    debug_assert_eq!(result.len(), natural_idx.len());
+
+    let mut sandhi_indices: Vec<u16> = natural_idx
+        .iter()
+        .map(|o| o.unwrap_or(SANDHI_SENTINEL))
+        .collect();
+    let indices_before = sandhi_indices.clone();
+    sandhi::apply_tone_sandhi(
+        &input_chars,
+        &mut sandhi_indices,
+        DictData::global().syllable_tones(),
+    );
+    for i in 0..result.len() {
+        if sandhi_indices[i] != indices_before[i] {
+            let s_static = syl_static(sandhi_indices[i]);
+            result[i] = PinyinSyllable::borrowed(s_static);
+        }
+    }
+    sandhi::apply_neutral_sandhi_syllables(&input_chars, &mut result);
+    debug_assert_eq!(result.len(), natural_idx.len());
+
+    result
+}
+
+// ---------------------------------------------------------------------------
+// convert_prescan (pipeline fusion path)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn convert_prescan(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    chunks: &[crate::pipeline::InputChunk],
+    codepoints: &[u32],
+    style: PinyinStyle,
+    _word_boundaries: Option<&[core::ops::Range<usize>]>,
+) -> Vec<String> {
+    let mut tone_mark_result: Vec<String> = Vec::with_capacity(input.len() / 2);
+    let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
+    let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
+    let mut sandhi_indices: Vec<u16> = Vec::with_capacity(input.len() / 2);
+    let mut syl_buf: Vec<u16> = Vec::new();
+
+    for chunk in chunks {
+        match chunk {
+            crate::pipeline::InputChunk::Ascii { start, end } => {
+                for i in *start..*end {
+                    tone_mark_result.push(input[i..i + 1].to_owned());
+                    input_chars.push(input.as_bytes()[i] as char);
+                    has_pinyin.push(false);
+                    sandhi_indices.push(SANDHI_SENTINEL);
+                }
+            },
+            crate::pipeline::InputChunk::Cjk {
+                start,
+                cp_offset,
+                count,
+                ..
+            } => {
+                let cps = &codepoints[*cp_offset..*cp_offset + *count];
+
+                syl_buf.clear();
+                syl_buf.resize(*count, 0);
+                crate::simd::pinyin_gather(cps, &conv.flat_table[..], &mut syl_buf);
+
+                let mut i = 0;
+                while i < *count {
+                    let cp = cps[i];
+                    let syllable_idx = syl_buf[i];
+
+                    if !(CJK_BASE..CJK_LIMIT).contains(&cp) {
+                        let ch = unsafe { char::from_u32_unchecked(cp) };
+                        if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
+                            tone_mark_result.push(syllable_str(conv, reading_idx).to_owned());
+                            input_chars.push(ch);
+                            has_pinyin.push(true);
+                            sandhi_indices.push(reading_idx);
+                        } else {
+                            tone_mark_result.push(ch.to_string());
+                            input_chars.push(ch);
+                            has_pinyin.push(false);
+                            sandhi_indices.push(SANDHI_SENTINEL);
+                        }
+                        i += 1;
+                        continue;
+                    }
+
+                    if syllable_idx == POLYPHONIC {
+                        let char_pos = *start + i * 3;
+                        let ch = unsafe { char::from_u32_unchecked(cp) };
+                        let (idx_vec, consumed) =
+                            disambiguate_phrase_indexed(conv, input, char_pos, ch);
+                        let consumed_chars: Vec<char> =
+                            input[char_pos..char_pos + consumed].chars().collect();
+                        for (j, &idx) in idx_vec.iter().enumerate() {
+                            let syl = if idx == SANDHI_SENTINEL {
+                                "?".to_owned()
+                            } else {
+                                syllable_str(conv, idx).to_owned()
+                            };
+                            tone_mark_result.push(syl);
+                            input_chars.push(if j < consumed_chars.len() {
+                                consumed_chars[j]
+                            } else {
+                                ch
+                            });
+                            has_pinyin.push(true);
+                            sandhi_indices.push(idx);
+                        }
+                        debug_assert_eq!(consumed % 3, 0);
+                        let advance = consumed / 3;
+                        if i + advance >= *count {
+                            break;
+                        }
+                        i += advance;
+                        continue;
+                    } else {
+                        let syllable = syllable_str(conv, syllable_idx);
+                        let ch = unsafe { char::from_u32_unchecked(cp) };
+                        tone_mark_result.push(syllable.to_owned());
+                        input_chars.push(ch);
+                        has_pinyin.push(true);
+                        sandhi_indices.push(syllable_idx);
+                    }
+                    i += 1;
+                }
+            },
+            crate::pipeline::InputChunk::Other { start, end } => {
+                for ch in input[*start..*end].chars() {
+                    tone_mark_result.push(ch.to_string());
+                    input_chars.push(ch);
+                    has_pinyin.push(false);
+                    sandhi_indices.push(SANDHI_SENTINEL);
+                }
+            },
+        }
+    }
+
+    debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
+    debug_assert_eq!(tone_mark_result.len(), input_chars.len());
+    let indices_before = sandhi_indices.clone();
+    sandhi::apply_tone_sandhi(
+        &input_chars,
+        &mut sandhi_indices,
+        DictData::global().syllable_tones(),
+    );
+    for i in 0..sandhi_indices.len() {
+        if sandhi_indices[i] != indices_before[i] {
+            tone_mark_result[i] = syllable_str(conv, sandhi_indices[i]).to_owned();
+        }
+    }
+    sandhi::apply_neutral_sandhi_strings(&input_chars, &mut tone_mark_result);
+
+    if style == PinyinStyle::ToneMark {
+        tone_mark_result
+    } else {
+        tone_mark_result
+            .iter()
+            .zip(has_pinyin.iter())
+            .map(|(s, &is_pinyin)| {
+                if is_pinyin {
+                    format_syllable(s, style)
+                } else {
+                    s.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+// Re-used by tests and by PinyinConverter::new.
+#[allow(dead_code)]
+pub(super) fn scratch_cell() -> RefCell<Scratch> {
+    RefCell::new(Scratch::default())
 }
 
 #[cfg(test)]
@@ -103,5 +783,186 @@ mod tests {
         gather_cjk_run(&input, table, &mut out);
         let expected: Vec<u16> = input.iter().map(|&cp| scalar_lookup(cp, table)).collect();
         assert_eq!(out, expected);
+    }
+
+    // -- Scratch / convert_ref / sandhi / disambiguate tests ------------------
+    //
+    // Moved from pinyin/mod.rs during Task 23 (file-split refactor) so
+    // mod.rs can stay at ≤ 400 lines. These tests exercise logic whose
+    // implementation now lives in this module.
+
+    use crate::pinyin::{PinyinConverter, PinyinOptions, PinyinStyle};
+    use std::cell::RefCell;
+
+    #[test]
+    fn tonemark_is_borrowed_direct() {
+        let conv = PinyinConverter::new(DictData::global());
+        let out = conv.convert_ref("好", PinyinStyle::ToneMark);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_borrowed());
+        assert_eq!(out[0].as_str(), "hǎo");
+    }
+
+    #[test]
+    fn scratch_is_reused() {
+        let c = PinyinConverter::new(DictData::global());
+        let _ = c.convert("中国人", PinyinStyle::Plain);
+        let cap1 = c.scratch_capacity();
+        let _ = c.convert("你好世界", PinyinStyle::Plain);
+        let cap2 = c.scratch_capacity();
+        assert!(
+            cap1 > 0 && cap2 >= cap1,
+            "scratch must grow from zero and not shrink (cap1={cap1}, cap2={cap2})"
+        );
+    }
+
+    #[test]
+    fn scratch_accessor_exists_and_starts_empty() {
+        let c = PinyinConverter::new(DictData::global());
+        assert_eq!(c.scratch_capacity(), 0, "fresh converter has empty scratch");
+    }
+
+    #[test]
+    fn scratch_capacity_reflects_manual_reserves() {
+        let c = PinyinConverter::new(DictData::global());
+        c.scratch_reserve_for_test(128);
+        assert!(c.scratch_capacity() >= 128);
+    }
+
+    #[test]
+    fn convert_ref_tonemark_borrows_from_dict() {
+        let c = PinyinConverter::new(DictData::global());
+        let syls = c.convert_ref("中国人", PinyinStyle::ToneMark);
+        assert!(syls.iter().all(|s| s.is_borrowed()));
+    }
+
+    #[test]
+    fn convert_raw_simd_parity() {
+        let c = PinyinConverter::new(DictData::global());
+        let got = c.convert("我们喜欢 Beijing 烤鸭", PinyinStyle::Plain);
+        assert_eq!(got.join(" "), "wo men xi huan   B e i j i n g   kao ya");
+    }
+
+    #[test]
+    fn heteronym_monophonic_matches_monomorphic() {
+        let ju = crate::Judou::new();
+        let mono = ju.pinyin("你好世界", PinyinStyle::ToneMark);
+        let het: Vec<String> = ju
+            .pinyin_heteronym_with(
+                "你好世界",
+                &PinyinOptions {
+                    heteronym: true,
+                    ..Default::default()
+                },
+            )
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect();
+        assert_eq!(mono, het);
+    }
+
+    #[test]
+    fn heteronym_respects_style_plain() {
+        let ju = crate::Judou::new();
+        let opts = PinyinOptions {
+            style: PinyinStyle::Plain,
+            heteronym: true,
+            ..Default::default()
+        };
+        let got = ju.pinyin_heteronym_with("重", &opts);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["zhong", "chong", "tong"]
+        );
+    }
+
+    #[test]
+    fn heteronym_takes_style_argument() {
+        let ju = crate::Judou::new();
+        let tm = ju.pinyin_heteronym("重", PinyinStyle::ToneMark);
+        assert_eq!(tm, vec![vec!["zhòng", "chóng", "tóng"]]);
+
+        let plain = ju.pinyin_heteronym("重", PinyinStyle::Plain);
+        assert_eq!(plain, vec![vec!["zhong", "chong", "tong"]]);
+    }
+
+    #[test]
+    fn convert_ref_is_fully_borrowed_on_1mib() {
+        let ju = crate::Judou::new();
+        let big = "中国人民".repeat(65_536);
+        let syls = ju.pinyin_ref(&big, crate::PinyinStyle::ToneMark);
+        assert!(syls.iter().all(|s| s.is_borrowed()));
+    }
+
+    #[test]
+    fn non_cjk_passthrough_empty() {
+        let conv = PinyinConverter::new(DictData::global());
+        let result = conv.convert("", PinyinStyle::ToneMark);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn basic_pinyin_lookup_multiple_chars() {
+        let conv = PinyinConverter::new(DictData::global());
+        let result = conv.convert("\u{4E2D}\u{56FD}", PinyinStyle::ToneMark);
+        assert_eq!(result.len(), 2);
+        for r in &result {
+            assert!(!r.is_empty() && r != "?");
+        }
+    }
+
+    #[test]
+    fn pinyin_mixed_cjk_and_ascii() {
+        let conv = PinyinConverter::new(DictData::global());
+        let result = conv.convert("A\u{4E2D}B", PinyinStyle::ToneMark);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0], "A");
+        assert_eq!(result[2], "B");
+        assert!(!result[1].is_empty() && result[1] != "?");
+    }
+
+    #[test]
+    fn convert_heteronym_non_cjk() {
+        let conv = PinyinConverter::new(DictData::global());
+        let result = conv.convert_heteronym("AB");
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0], vec!["A"]);
+        assert_eq!(result[1], vec!["B"]);
+    }
+
+    #[test]
+    fn convert_heteronym_empty() {
+        let conv = PinyinConverter::new(DictData::global());
+        let result = conv.convert_heteronym("");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn sandhi_across_ascii_gap_still_fires() {
+        let c = PinyinConverter::new(DictData::global());
+        let got = c.convert("不对", PinyinStyle::ToneMark).join(" ");
+        assert_eq!(got, "bú duì");
+        let got2 = c.convert("不 对", PinyinStyle::ToneMark).join(" ");
+        assert_eq!(got2, "bú   duì");
+    }
+
+    #[test]
+    fn disambiguate_falls_back_gracefully() {
+        use crate::trie::DATrie;
+        let empty_phrase = DATrie::empty();
+        let empty_char = DATrie::empty();
+        let syllables: Vec<String> = vec!["zhong1".to_string()];
+        let syllable_refs: Vec<&str> = syllables.iter().map(|s| s.as_str()).collect();
+        let conv = PinyinConverter {
+            flat_table: &[0u16; 0x5200],
+            phrase_trie: &empty_phrase,
+            char_trie: &empty_char,
+            syllables: &syllables,
+            syllable_refs,
+            scratch: RefCell::new(Scratch::default()),
+        };
+        let result = disambiguate(&conv, "\u{4E2D}", 0, '\u{4E2D}');
+        assert_eq!(result, "?");
     }
 }

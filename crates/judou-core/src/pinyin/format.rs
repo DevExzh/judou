@@ -25,7 +25,112 @@
 use crate::PinyinOptions;
 use crate::PinyinStyle;
 
-use super::{extract_initial, strip_tone, tone_number};
+// -- Tone/initial helpers (moved from mod.rs during Task 23) ---------------
+
+/// Map a tone-marked letter to its tone number (1-4).
+/// Returns `None` for letters without tone marks (neutral tone / tone 5).
+/// Handles both precomposed diacritics and combining diacritical marks.
+pub(super) fn tone_number(c: char) -> Option<u8> {
+    match c {
+        'ā' => Some(1),
+        'á' => Some(2),
+        'ǎ' => Some(3),
+        'à' => Some(4),
+        'ē' => Some(1),
+        'é' => Some(2),
+        'ě' => Some(3),
+        'è' => Some(4),
+        'ī' => Some(1),
+        'í' => Some(2),
+        'ǐ' => Some(3),
+        'ì' => Some(4),
+        'ō' => Some(1),
+        'ó' => Some(2),
+        'ǒ' => Some(3),
+        'ò' => Some(4),
+        'ū' => Some(1),
+        'ú' => Some(2),
+        'ǔ' => Some(3),
+        'ù' => Some(4),
+        'ǖ' => Some(1),
+        'ǘ' => Some(2),
+        'ǚ' => Some(3),
+        'ǜ' => Some(4),
+        // Consonant tone marks (e.g., 嗯 → ń, ňg)
+        'ń' | 'ḿ' => Some(2),
+        'ň' => Some(3),
+        'ǹ' => Some(4),
+        // Combining diacritical marks (for sequences like ê̄, m̀, m̄)
+        '\u{0304}' => Some(1), // combining macron
+        '\u{0301}' => Some(2), // combining acute accent
+        '\u{030C}' => Some(3), // combining caron
+        '\u{0300}' => Some(4), // combining grave accent
+        'ê' => None,
+        _ => None,
+    }
+}
+
+/// Strip the tone diacritic from a letter, returning the base letter.
+/// For combining diacritical marks (U+0300-U+030C), returns `None` to
+/// indicate the character should be dropped entirely.
+pub(super) fn strip_tone(c: char) -> Option<char> {
+    match c {
+        'ā' | 'á' | 'ǎ' | 'à' => Some('a'),
+        'ē' | 'é' | 'ě' | 'è' => Some('e'),
+        'ī' | 'í' | 'ǐ' | 'ì' => Some('i'),
+        'ō' | 'ó' | 'ǒ' | 'ò' => Some('o'),
+        'ū' | 'ú' | 'ǔ' | 'ù' => Some('u'),
+        'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => Some('ü'),
+        'ń' | 'ň' | 'ǹ' => Some('n'),
+        'ḿ' => Some('m'),
+        'ê' => Some('ê'),
+        // Combining diacritical marks: drop entirely
+        '\u{0300}' | '\u{0301}' | '\u{0304}' | '\u{030C}' => None,
+        _ => Some(c),
+    }
+}
+
+/// Known initial consonants, ordered longest-first so "zh", "ch", "sh"
+/// are matched before "z", "c", "s".
+const INITIALS: &[&str] = &[
+    "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r",
+    "z", "c", "s", "y", "w",
+];
+
+/// Extract the initial consonant(s) from a ToneMark syllable.
+pub(super) fn extract_initial(syllable: &str) -> &str {
+    for initial in INITIALS {
+        if syllable.starts_with(initial) {
+            return initial;
+        }
+    }
+    ""
+}
+
+/// Format a syllable string according to the given `PinyinStyle`.
+///
+/// The input `syllable` is expected to be in tone-mark form (e.g., "zhōng").
+/// Handles both precomposed diacritics and combining diacritical marks.
+///
+/// Empty input returns an empty string for every style.
+pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
+    if syllable.is_empty() {
+        return String::new();
+    }
+    let opts = PinyinOptions::with_style(style);
+    format_syllable_with(syllable, &opts)
+}
+
+/// Format a syllable honouring a [`PinyinOptions`].
+///
+/// Thin wrapper that forwards to [`syllable_with`]; the runtime
+/// formatting logic lives in this module. Callers on the hot path should
+/// route through [`super::tables::pick_table`] instead — this wrapper
+/// (and [`syllable_with`]) is the fallback for tone-mark `&str` inputs
+/// and for flag combinations outside the baked matrix.
+pub fn format_syllable_with(syllable: &str, opts: &PinyinOptions) -> String {
+    syllable_with(syllable, opts)
+}
 
 /// Format a tone-marked syllable per `opts`.
 ///
@@ -534,5 +639,211 @@ mod tests {
         let c = PinyinConverter::new(DictData::global());
         let got = c.convert_with("你好女士", &opts);
         assert_eq!(got.join(" "), "ni3 ha3o nu:3 shi4");
+    }
+
+    // -- format_syllable passthrough / empty ----------------------------------
+
+    #[test]
+    fn format_syllable_tone_mark_passthrough() {
+        assert_eq!(format_syllable("zhong1", PinyinStyle::ToneMark), "zhong1");
+        assert_eq!(format_syllable("", PinyinStyle::ToneMark), "");
+    }
+
+    // ── tone_number tests ────────────────────────────────────────
+
+    #[test]
+    fn tone_number_a_variants() {
+        assert_eq!(tone_number('ā'), Some(1));
+        assert_eq!(tone_number('á'), Some(2));
+        assert_eq!(tone_number('ǎ'), Some(3));
+        assert_eq!(tone_number('à'), Some(4));
+        assert_eq!(tone_number('a'), None);
+    }
+
+    #[test]
+    fn tone_number_u_umlaut_variants() {
+        assert_eq!(tone_number('ǖ'), Some(1));
+        assert_eq!(tone_number('ǘ'), Some(2));
+        assert_eq!(tone_number('ǚ'), Some(3));
+        assert_eq!(tone_number('ǜ'), Some(4));
+    }
+
+    #[test]
+    fn tone_number_non_toned_returns_none() {
+        assert_eq!(tone_number('z'), None);
+        assert_eq!(tone_number('n'), None);
+        assert_eq!(tone_number('ê'), None);
+    }
+
+    #[test]
+    fn tone_number_combining_marks() {
+        assert_eq!(tone_number('\u{0304}'), Some(1)); // combining macron
+        assert_eq!(tone_number('\u{0301}'), Some(2)); // combining acute
+        assert_eq!(tone_number('\u{030C}'), Some(3)); // combining caron
+        assert_eq!(tone_number('\u{0300}'), Some(4)); // combining grave
+    }
+
+    // ── strip_tone tests ─────────────────────────────────────────
+
+    #[test]
+    fn strip_tone_a() {
+        assert_eq!(strip_tone('ā'), Some('a'));
+        assert_eq!(strip_tone('á'), Some('a'));
+        assert_eq!(strip_tone('ǎ'), Some('a'));
+        assert_eq!(strip_tone('à'), Some('a'));
+        assert_eq!(strip_tone('a'), Some('a'));
+    }
+
+    #[test]
+    fn strip_tone_u_umlaut() {
+        assert_eq!(strip_tone('ǖ'), Some('ü'));
+        assert_eq!(strip_tone('ǘ'), Some('ü'));
+        assert_eq!(strip_tone('ǚ'), Some('ü'));
+        assert_eq!(strip_tone('ǜ'), Some('ü'));
+        assert_eq!(strip_tone('ü'), Some('ü'));
+    }
+
+    #[test]
+    fn strip_tone_ascii_unchanged() {
+        assert_eq!(strip_tone('z'), Some('z'));
+        assert_eq!(strip_tone('h'), Some('h'));
+    }
+
+    #[test]
+    fn strip_tone_combining_marks() {
+        assert_eq!(strip_tone('\u{0300}'), None); // combining grave
+        assert_eq!(strip_tone('\u{0301}'), None); // combining acute
+        assert_eq!(strip_tone('\u{0304}'), None); // combining macron
+        assert_eq!(strip_tone('\u{030C}'), None); // combining caron
+    }
+
+    // ── format_syllable tests ────────────────────────────────────
+
+    #[test]
+    fn format_tone_number() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::ToneNumber), "zhong1");
+        assert_eq!(format_syllable("guó", PinyinStyle::ToneNumber), "guo2");
+        assert_eq!(format_syllable("hǎo", PinyinStyle::ToneNumber), "hao3");
+        assert_eq!(format_syllable("mà", PinyinStyle::ToneNumber), "ma4");
+    }
+
+    #[test]
+    fn format_tone_number_neutral() {
+        assert_eq!(format_syllable("ma", PinyinStyle::ToneNumber), "ma5");
+        assert_eq!(format_syllable("de", PinyinStyle::ToneNumber), "de5");
+    }
+
+    #[test]
+    fn format_plain() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::Plain), "zhong");
+        assert_eq!(format_syllable("guó", PinyinStyle::Plain), "guo");
+        assert_eq!(format_syllable("lǜ", PinyinStyle::Plain), "lü");
+    }
+
+    #[test]
+    fn format_initial() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::Initial), "zh");
+        assert_eq!(format_syllable("shì", PinyinStyle::Initial), "sh");
+        assert_eq!(format_syllable("chī", PinyinStyle::Initial), "ch");
+        assert_eq!(format_syllable("bā", PinyinStyle::Initial), "b");
+        assert_eq!(format_syllable("rén", PinyinStyle::Initial), "r");
+    }
+
+    #[test]
+    fn format_initial_vowel_syllable() {
+        assert_eq!(format_syllable("ān", PinyinStyle::Initial), "");
+        assert_eq!(format_syllable("ér", PinyinStyle::Initial), "");
+    }
+
+    #[test]
+    fn format_first_letter() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::FirstLetter), "z");
+        assert_eq!(format_syllable("guó", PinyinStyle::FirstLetter), "g");
+        assert_eq!(format_syllable("rén", PinyinStyle::FirstLetter), "r");
+    }
+
+    #[test]
+    fn format_first_letter_vowel_tone_marked() {
+        // Regression: vowel-initial syllables with tone marks must strip
+        // the diacritic, not return a raw UTF-8 lead byte.
+        assert_eq!(format_syllable("ān", PinyinStyle::FirstLetter), "a");
+        assert_eq!(format_syllable("ér", PinyinStyle::FirstLetter), "e");
+        assert_eq!(format_syllable("ǐ", PinyinStyle::FirstLetter), "i");
+        assert_eq!(format_syllable("ōu", PinyinStyle::FirstLetter), "o");
+    }
+
+    #[test]
+    fn format_final_consonant_initial() {
+        assert_eq!(format_syllable("zhōng", PinyinStyle::Final), "ōng");
+        assert_eq!(format_syllable("shì", PinyinStyle::Final), "ì");
+        assert_eq!(format_syllable("chī", PinyinStyle::Final), "ī");
+        assert_eq!(format_syllable("bā", PinyinStyle::Final), "ā");
+        assert_eq!(format_syllable("rén", PinyinStyle::Final), "én");
+        assert_eq!(format_syllable("guó", PinyinStyle::Final), "uó");
+    }
+
+    #[test]
+    fn format_final_vowel_initial() {
+        // Vowel-initial syllables: initial is empty, so Final == full syllable.
+        assert_eq!(format_syllable("ān", PinyinStyle::Final), "ān");
+        assert_eq!(format_syllable("ér", PinyinStyle::Final), "ér");
+    }
+
+    #[test]
+    fn format_u_umlaut_tone_number() {
+        // In ToneNumber style, ü is conventionally written as v.
+        assert_eq!(format_syllable("lǜ", PinyinStyle::ToneNumber), "lv4");
+        assert_eq!(format_syllable("nǚ", PinyinStyle::ToneNumber), "nv3");
+    }
+
+    #[test]
+    fn format_combining_marks_tone_number() {
+        // ê̄ = ê + U+0304 (combining macron) → tone 1
+        assert_eq!(format_syllable("ê\u{0304}", PinyinStyle::ToneNumber), "ê1");
+        // m̀ = m + U+0300 (combining grave) → tone 4
+        assert_eq!(format_syllable("m\u{0300}", PinyinStyle::ToneNumber), "m4");
+        // m̄ = m + U+0304 (combining macron) → tone 1
+        assert_eq!(format_syllable("m\u{0304}", PinyinStyle::ToneNumber), "m1");
+    }
+
+    #[test]
+    fn format_combining_marks_plain() {
+        // Combining marks should be stripped entirely in Plain style.
+        assert_eq!(format_syllable("ê\u{0304}", PinyinStyle::Plain), "ê");
+        assert_eq!(format_syllable("m\u{0300}", PinyinStyle::Plain), "m");
+    }
+
+    #[test]
+    fn format_empty_syllable() {
+        assert_eq!(format_syllable("", PinyinStyle::ToneMark), "");
+        assert_eq!(format_syllable("", PinyinStyle::ToneNumber), "");
+        assert_eq!(format_syllable("", PinyinStyle::Plain), "");
+        assert_eq!(format_syllable("", PinyinStyle::Initial), "");
+        assert_eq!(format_syllable("", PinyinStyle::FirstLetter), "");
+        assert_eq!(format_syllable("", PinyinStyle::Final), "");
+    }
+
+    // ── extract_initial tests ────────────────────────────────────
+
+    #[test]
+    fn extract_initial_two_letter() {
+        assert_eq!(extract_initial("zhōng"), "zh");
+        assert_eq!(extract_initial("chī"), "ch");
+        assert_eq!(extract_initial("shì"), "sh");
+    }
+
+    #[test]
+    fn extract_initial_single_letter() {
+        assert_eq!(extract_initial("bā"), "b");
+        assert_eq!(extract_initial("guó"), "g");
+        assert_eq!(extract_initial("rén"), "r");
+        assert_eq!(extract_initial("yī"), "y");
+        assert_eq!(extract_initial("wǒ"), "w");
+    }
+
+    #[test]
+    fn extract_initial_no_initial() {
+        assert_eq!(extract_initial("ān"), "");
+        assert_eq!(extract_initial("ér"), "");
     }
 }
