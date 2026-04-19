@@ -16,6 +16,8 @@
 pub mod syllable;
 pub use syllable::PinyinSyllable;
 
+pub(crate) mod tables;
+
 use crate::dict::DictData;
 use crate::trie::DATrie;
 
