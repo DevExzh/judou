@@ -153,7 +153,7 @@ fn stress_pipeline_8_threads() {
                 .map(|x| x.to_string())
                 .collect();
             let conv = r.converted().unwrap().to_string();
-            let py: Vec<String> = r.pinyin().unwrap().to_vec();
+            let py: Vec<String> = r.pinyin().unwrap().iter().map(|c| c.to_string()).collect();
             (segs, conv, py)
         })
         .collect();
@@ -181,7 +181,8 @@ fn stress_pipeline_8_threads() {
                         .map(|x| x.to_string())
                         .collect();
                     let conv = r.converted().unwrap().to_string();
-                    let py: Vec<String> = r.pinyin().unwrap().to_vec();
+                    let py: Vec<String> =
+                        r.pinyin().unwrap().iter().map(|c| c.to_string()).collect();
                     let (eseg, econv, epy) = &oracle[idx];
                     assert_eq!(&segs, eseg, "pipeline segs mismatch tid={} i={}", tid, i);
                     assert_eq!(&conv, econv, "pipeline conv mismatch tid={} i={}", tid, i);

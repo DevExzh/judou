@@ -32,6 +32,7 @@
 //! Introduced in Task 13 of the v0.3.0 pinyin rework; the
 //! index-based [`apply_tone_sandhi`] was added in Task 14.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -188,6 +189,7 @@ fn is_counting_digit(ch: char) -> bool {
 /// them to this post-pass. The rewrite fires when `input_chars[i]`
 /// is `不` or `一` and is flanked on both sides by the same
 /// character (e.g. 看不看, 走一走).
+#[allow(dead_code)] // Kept for reference; live paths use the Cow/syllable variants.
 pub(crate) fn apply_neutral_sandhi_strings(input_chars: &[char], out: &mut [String]) {
     let n = out.len();
     if n < 3 {
@@ -226,6 +228,27 @@ pub(crate) fn apply_neutral_sandhi_syllables(
         if input_chars[i - 1] == input_chars[i + 1] {
             let s = if ch == '不' { "bu" } else { "yi" };
             out[i] = PinyinSyllable::owned(s.to_owned());
+        }
+    }
+}
+
+/// Like [`apply_neutral_sandhi_strings`] but for a `Cow<'static, str>`
+/// slice; rewritten slots become `Cow::Borrowed("bu")` / `Cow::Borrowed("yi")`
+/// (no allocation — the two strings are interned into the static blob by
+/// virtue of being string literals).
+pub(crate) fn apply_neutral_sandhi_cows(input_chars: &[char], out: &mut [Cow<'static, str>]) {
+    let n = out.len();
+    if n < 3 {
+        return;
+    }
+    for i in 1..n - 1 {
+        let ch = input_chars[i];
+        if ch != '不' && ch != '一' {
+            continue;
+        }
+        if input_chars[i - 1] == input_chars[i + 1] {
+            let s: &'static str = if ch == '不' { "bu" } else { "yi" };
+            out[i] = Cow::Borrowed(s);
         }
     }
 }

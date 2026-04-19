@@ -44,7 +44,11 @@ fn pinyin_adapter_parity_for_every_style() {
         PinyinStyle::Bopomofo,
         PinyinStyle::BopomofoFirst,
     ] {
-        let legacy: Vec<String> = ju.pinyin(input, style);
+        let legacy: Vec<String> = ju
+            .pinyin(input, style)
+            .into_iter()
+            .map(|c| c.into_owned())
+            .collect();
         let fresh: Vec<String> = ju
             .pinyin_ref(input, style)
             .into_iter()

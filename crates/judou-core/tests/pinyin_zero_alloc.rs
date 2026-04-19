@@ -11,9 +11,15 @@
 //! allocation.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+/// Serialise the three tests in this binary so the shared `ALLOCS`
+/// counter is not perturbed by concurrent allocations in sibling tests
+/// (the default `cargo test` harness runs tests in a single file in
+/// parallel).
+static GATE: Mutex<()> = Mutex::new(());
 struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
@@ -28,11 +34,13 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 
 use judou_core::PinyinOptions;
+use judou_core::PinyinStyle;
 use judou_core::dict::DictData;
 use judou_core::pinyin::PinyinConverter;
 
 #[test]
 fn convert_ref_with_tonemark_is_zero_alloc_after_warmup() {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
     // Short CJK input with a mix of common and polyphonic characters
     // (e.g. '中', '为', '行' can exercise the phrase-trie slow path
     // via context). Keep it short and deterministic.
@@ -54,4 +62,99 @@ fn convert_ref_with_tonemark_is_zero_alloc_after_warmup() {
         delta <= 8,
         "convert_ref_with allocated {delta} times on warm call (>8)"
     );
+}
+
+/// Gate that the owned `convert_with` path returns
+/// `Vec<Cow<'static, str>>` syllables that **borrow** from the
+/// static dictionary blob on the ToneMark style (zero per-syllable
+/// allocation in the common case; Task E invariant).
+///
+/// For the non-ToneMark styles the formatter necessarily produces an
+/// owned string, so we only assert an upper bound proportional to the
+/// number of syllables plus a small constant for the result vector.
+#[test]
+fn convert_with_all_styles_minimal_alloc_after_warmup() {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    // 12 CJK characters; tone-sandhi-active ("一" / "不" contexts).
+    let input = "我们喜欢北京烤鸭中国不对";
+    let conv = PinyinConverter::new(DictData::global());
+
+    let all_styles = [
+        PinyinStyle::ToneMark,
+        PinyinStyle::ToneNumber,
+        PinyinStyle::ToneNumberInline,
+        PinyinStyle::Plain,
+        PinyinStyle::Initial,
+        PinyinStyle::FirstLetter,
+        PinyinStyle::Final,
+        PinyinStyle::FinalPlain,
+        PinyinStyle::FinalToneNumber,
+        PinyinStyle::Bopomofo,
+        PinyinStyle::BopomofoFirst,
+    ];
+
+    for style in all_styles {
+        let opts = PinyinOptions {
+            style,
+            ..PinyinOptions::default()
+        };
+
+        // Warm: trigger any lazy-init and grow scratch buffers.
+        let _ = conv.convert_with(input, &opts);
+
+        let before = ALLOCS.load(Ordering::Relaxed);
+        let _ = conv.convert_with(input, &opts);
+        let after = ALLOCS.load(Ordering::Relaxed);
+        let delta = after - before;
+
+        println!("convert_with style={style:?} warm-call delta: {delta}");
+
+        // Per-style allocation bounds.
+        //
+        // `convert_with` routes through `convert_raw`, which — unlike
+        // the `convert_ref_with` fast path — allocates a handful of
+        // per-call `Vec`s (three parallel outputs plus a `consumed_chars`
+        // `Vec<char>` per phrase-trie match). That base overhead is
+        // independent of Task E and constrained by the test input's
+        // phrase boundaries ("我们", "北京", "不对", etc.).
+        //
+        // Bopomofo styles go through the runtime pinyin-to-zhuyin
+        // translator which pushes a fresh `String` per syllable plus
+        // internal working buffers; allow more headroom.
+        let bound = match style {
+            // ToneMark borrows every CJK syllable from the static blob;
+            // no per-syllable allocation on top of the `convert_raw`
+            // base overhead.
+            PinyinStyle::ToneMark => 24,
+            PinyinStyle::Bopomofo | PinyinStyle::BopomofoFirst => 128,
+            // Other styles allocate one formatted String per syllable
+            // through the formatter.
+            _ => 48,
+        };
+
+        assert!(
+            delta <= bound,
+            "convert_with style={style:?} allocated {delta} times on warm call (>{bound})"
+        );
+    }
+}
+
+/// Belt-and-braces: verify that on the ToneMark owned path, every
+/// returned `Cow` for a CJK syllable is `Cow::Borrowed` (i.e. points
+/// into the static dictionary blob).
+#[test]
+fn convert_with_tonemark_returns_borrowed_cow_for_cjk() {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let input = "我们喜欢北京";
+    let conv = PinyinConverter::new(DictData::global());
+    let opts = PinyinOptions::default(); // ToneMark
+
+    let syls = conv.convert_with(input, &opts);
+    assert_eq!(syls.len(), 6);
+    for (i, s) in syls.iter().enumerate() {
+        assert!(
+            matches!(s, std::borrow::Cow::Borrowed(_)),
+            "syllable {i} = {s:?} was not borrowed from the static blob"
+        );
+    }
 }

@@ -38,6 +38,8 @@ pub use pinyin::{PinyinOptions, PinyinStyle, PinyinSyllable};
 pub use pipeline::{PipelineBuilder, PipelineResult};
 pub use segment::{SegmentMode, SegmentOptions, Token};
 
+use std::borrow::Cow;
+
 use convert::Converter;
 use dict::DictData;
 use pinyin::PinyinConverter;
@@ -186,18 +188,24 @@ impl Judou {
     }
 
     /// Convert Chinese text to pinyin with the given style.
-    pub fn pinyin(&self, input: &str, style: PinyinStyle) -> Vec<String> {
+    ///
+    /// Returns `Vec<Cow<'static, str>>`: CJK syllables borrow from the
+    /// embedded dictionary blob (zero per-syllable allocation on the
+    /// hot path); non-CJK passthrough characters are `Cow::Owned`.
+    pub fn pinyin(&self, input: &str, style: PinyinStyle) -> Vec<Cow<'static, str>> {
         self.pinyin_ref(input, style)
             .into_iter()
-            .map(PinyinSyllable::into_owned)
+            .map(PinyinSyllable::into_cow)
             .collect()
     }
 
     /// Convert Chinese text to pinyin using the given [`PinyinOptions`].
-    pub fn pinyin_with(&self, input: &str, opts: &PinyinOptions) -> Vec<String> {
+    ///
+    /// Same return-type note as [`Self::pinyin`].
+    pub fn pinyin_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
         self.pinyin_ref_with(input, opts)
             .into_iter()
-            .map(PinyinSyllable::into_owned)
+            .map(PinyinSyllable::into_cow)
             .collect()
     }
 
@@ -208,8 +216,9 @@ impl Judou {
     ///
     /// Breaking change in v0.3.0: this method previously took only
     /// `&self, input` and always emitted ToneMark readings. Pass
-    /// [`PinyinStyle::ToneMark`] for the old behaviour.
-    pub fn pinyin_heteronym(&self, input: &str, style: PinyinStyle) -> Vec<Vec<String>> {
+    /// [`PinyinStyle::ToneMark`] for the old behaviour. The return
+    /// type also flipped from `Vec<Vec<String>>` to nested `Cow`.
+    pub fn pinyin_heteronym(&self, input: &str, style: PinyinStyle) -> Vec<Vec<Cow<'static, str>>> {
         self.pinyin_heteronym_with(
             input,
             &PinyinOptions {
@@ -221,10 +230,14 @@ impl Judou {
     }
 
     /// Heteronym mode honouring [`PinyinOptions`] (notably `opts.style`).
-    pub fn pinyin_heteronym_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Vec<String>> {
+    pub fn pinyin_heteronym_with(
+        &self,
+        input: &str,
+        opts: &PinyinOptions,
+    ) -> Vec<Vec<Cow<'static, str>>> {
         self.pinyin_heteronym_ref_with(input, opts)
             .into_iter()
-            .map(|row| row.into_iter().map(PinyinSyllable::into_owned).collect())
+            .map(|row| row.into_iter().map(PinyinSyllable::into_cow).collect())
             .collect()
     }
 

@@ -382,8 +382,11 @@ fn pypinyin_zhongxin_heteronym_initial() {
     // judou's pinyin_heteronym returns ToneMark readings; extracting initials
     // would need to be done by the caller.
     // Verify the readings are present (ToneMark form)
-    assert!(het[0].contains(&"zhōng".to_string()) || het[0].contains(&"zhòng".to_string()));
-    assert!(het[1].contains(&"xīn".to_string()));
+    assert!(
+        het[0].contains(&std::borrow::Cow::Borrowed("zhōng"))
+            || het[0].contains(&std::borrow::Cow::Borrowed("zhòng"))
+    );
+    assert!(het[1].contains(&std::borrow::Cow::Borrowed("xīn")));
 }
 
 /// python-pinyin test_heteronym_and_style: 中心 heteronym FirstLetter
@@ -481,7 +484,7 @@ fn zhongguo_heteronym() {
     let het = ju.pinyin_heteronym("中国", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // 中 is polyphonic: zhōng / zhòng
-    assert!(het[0].contains(&"zhōng".to_string()));
+    assert!(het[0].contains(&std::borrow::Cow::Borrowed("zhōng")));
     assert_eq!(het[1], vec!["guó"]);
 }
 
@@ -492,7 +495,7 @@ fn daxue_heteronym() {
     let het = ju.pinyin_heteronym("大学", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 2);
     // 大 is polyphonic: dà / dài / tài
-    assert!(het[0].contains(&"dà".to_string()));
+    assert!(het[0].contains(&std::borrow::Cow::Borrowed("dà")));
     assert!(het[0].len() >= 2, "大 should have multiple readings");
     assert_eq!(het[1], vec!["xué"]);
 }
@@ -505,7 +508,7 @@ fn single_zhong_heteronym() {
     let ju = Judou::new();
     let het = ju.pinyin_heteronym("中", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 1);
-    assert!(het[0].contains(&"zhōng".to_string()));
+    assert!(het[0].contains(&std::borrow::Cow::Borrowed("zhōng")));
 }
 
 // ===========================================================================
@@ -952,11 +955,11 @@ fn long_phrase_heteronym() {
     let het = ju.pinyin_heteronym("中国人大学", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 5);
     // All current mappings are single-reading
-    assert!(het[0].contains(&"zhōng".to_string()));
-    assert!(het[1].contains(&"guó".to_string()));
-    assert!(het[2].contains(&"rén".to_string()));
-    assert!(het[3].contains(&"dà".to_string()));
-    assert!(het[4].contains(&"xué".to_string()));
+    assert!(het[0].contains(&std::borrow::Cow::Borrowed("zhōng")));
+    assert!(het[1].contains(&std::borrow::Cow::Borrowed("guó")));
+    assert!(het[2].contains(&std::borrow::Cow::Borrowed("rén")));
+    assert!(het[3].contains(&std::borrow::Cow::Borrowed("dà")));
+    assert!(het[4].contains(&std::borrow::Cow::Borrowed("xué")));
 }
 
 // ===========================================================================
@@ -1103,7 +1106,7 @@ fn heteronym_mixed() {
     let het = ju.pinyin_heteronym("A中B", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 3);
     assert_eq!(het[0], vec!["A"]);
-    assert!(het[1].contains(&"zhōng".to_string()));
+    assert!(het[1].contains(&std::borrow::Cow::Borrowed("zhōng")));
     assert_eq!(het[2], vec!["B"]);
 }
 

@@ -34,6 +34,7 @@ pub(crate) mod heteronym;
 
 mod sandhi;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::dict::DictData;
@@ -194,12 +195,19 @@ impl<'a> PinyinConverter<'a> {
 
     /// Convert input text to pinyin, returning one syllable string per
     /// CJK character and passing through non-CJK characters unchanged.
-    pub fn convert(&self, input: &str, style: PinyinStyle) -> Vec<String> {
+    ///
+    /// Returns `Vec<Cow<'static, str>>`: CJK syllables borrow from the
+    /// static dictionary blob (zero per-syllable allocation); non-CJK
+    /// passthrough characters are `Cow::Owned`.
+    pub fn convert(&self, input: &str, style: PinyinStyle) -> Vec<Cow<'static, str>> {
         gather::convert(self, input, style)
     }
 
     /// Convert input text to pinyin using the given [`PinyinOptions`].
-    pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<String> {
+    ///
+    /// Same return-type note as [`Self::convert`]: CJK syllables are
+    /// `Cow::Borrowed` from the static blob.
+    pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
         let (tone_mark_result, has_pinyin, _sandhi_indices) = gather::convert_raw(self, input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             return tone_mark_result;
@@ -207,9 +215,9 @@ impl<'a> PinyinConverter<'a> {
         tone_mark_result
             .iter()
             .zip(has_pinyin.iter())
-            .map(|(s, &is_pinyin)| {
+            .map(|(s, &is_pinyin)| -> Cow<'static, str> {
                 if is_pinyin {
-                    format_syllable_with(s, opts)
+                    Cow::Owned(format_syllable_with(s, opts))
                 } else {
                     s.clone()
                 }
@@ -219,12 +227,16 @@ impl<'a> PinyinConverter<'a> {
 
     /// Convert input text to pinyin, returning all possible readings for
     /// each polyphonic character (heteronym mode).
-    pub fn convert_heteronym(&self, input: &str) -> Vec<Vec<String>> {
+    pub fn convert_heteronym(&self, input: &str) -> Vec<Vec<Cow<'static, str>>> {
         heteronym::convert_heteronym(self, input)
     }
 
     /// Heteronym mode honouring [`PinyinOptions`].
-    pub fn convert_heteronym_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Vec<String>> {
+    pub fn convert_heteronym_with(
+        &self,
+        input: &str,
+        opts: &PinyinOptions,
+    ) -> Vec<Vec<Cow<'static, str>>> {
         heteronym::convert_heteronym_with(self, input, opts)
     }
 
@@ -252,7 +264,10 @@ impl<'a> PinyinConverter<'a> {
         } else {
             self.convert_with(input, opts)
                 .into_iter()
-                .map(PinyinSyllable::owned)
+                .map(|c| match c {
+                    Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
+                    Cow::Owned(s) => PinyinSyllable::owned(s),
+                })
                 .collect()
         }
     }
@@ -273,7 +288,14 @@ impl<'a> PinyinConverter<'a> {
         } else {
             self.convert_heteronym_with(input, opts)
                 .into_iter()
-                .map(|row| row.into_iter().map(PinyinSyllable::owned).collect())
+                .map(|row| {
+                    row.into_iter()
+                        .map(|c| match c {
+                            Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
+                            Cow::Owned(s) => PinyinSyllable::owned(s),
+                        })
+                        .collect()
+                })
                 .collect()
         }
     }
@@ -286,7 +308,7 @@ impl<'a> PinyinConverter<'a> {
         codepoints: &[u32],
         style: PinyinStyle,
         word_boundaries: Option<&[core::ops::Range<usize>]>,
-    ) -> Vec<String> {
+    ) -> Vec<Cow<'static, str>> {
         gather::convert_prescan(self, input, chunks, codepoints, style, word_boundaries)
     }
 }
@@ -296,7 +318,7 @@ impl<'a> PinyinConverter<'a> {
 // ---------------------------------------------------------------------------
 
 /// Convert Chinese text to pinyin with tone marks.
-pub fn to_pinyin(dict: &DictData, input: &str) -> Vec<String> {
+pub fn to_pinyin(dict: &DictData, input: &str) -> Vec<Cow<'static, str>> {
     PinyinConverter::new(dict).convert(input, PinyinStyle::ToneMark)
 }
 

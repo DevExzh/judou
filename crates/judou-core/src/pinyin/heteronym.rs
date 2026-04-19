@@ -31,6 +31,7 @@ use super::{
     gather::{self, Scratch},
 };
 use crate::dict::DictData;
+use std::borrow::Cow;
 
 /// Heteronym borrowed hot loop. Called from
 /// [`PinyinConverter::convert_heteronym_tonemark_borrowed`] (a thin
@@ -185,17 +186,20 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
 
 /// Owned-string heteronym hot loop (mirror of
 /// [`PinyinConverter::convert_heteronym`]).
-pub(super) fn convert_heteronym(conv: &PinyinConverter<'_>, input: &str) -> Vec<Vec<String>> {
+pub(super) fn convert_heteronym(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+) -> Vec<Vec<Cow<'static, str>>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos: usize = 0;
-    let mut result: Vec<Vec<String>> = Vec::with_capacity(input.len() / 2);
+    let mut result: Vec<Vec<Cow<'static, str>>> = Vec::with_capacity(input.len() / 2);
 
     while pos < len {
         let skip = crate::simd::ascii_skip(&bytes[pos..]);
         if skip > 0 {
             for i in 0..skip {
-                result.push(vec![input[pos + i..pos + i + 1].to_owned()]);
+                result.push(vec![Cow::Owned(input[pos + i..pos + i + 1].to_owned())]);
             }
             pos += skip;
             continue;
@@ -215,21 +219,24 @@ pub(super) fn convert_heteronym(conv: &PinyinConverter<'_>, input: &str) -> Vec<
             if syllable_idx == POLYPHONIC {
                 if let Some(readings) = conv.char_trie.all_readings_for_char(ch, conv.syllable_refs)
                 {
-                    result.push(readings);
+                    result.push(readings.into_iter().map(Cow::Owned).collect());
                 } else {
                     let resolved = gather::disambiguate(conv, input, pos, ch);
-                    result.push(vec![resolved]);
+                    result.push(vec![Cow::Owned(resolved)]);
                 }
             } else {
-                result.push(vec![gather::syllable_str(conv, syllable_idx).to_owned()]);
+                result.push(vec![Cow::Borrowed(gather::syllable_str(
+                    conv,
+                    syllable_idx,
+                ))]);
             }
         } else if let Some(readings) = conv.char_trie.all_readings_for_char(ch, conv.syllable_refs)
         {
-            result.push(readings);
+            result.push(readings.into_iter().map(Cow::Owned).collect());
         } else if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
-            result.push(vec![gather::syllable_str(conv, reading_idx).to_owned()]);
+            result.push(vec![Cow::Borrowed(gather::syllable_str(conv, reading_idx))]);
         } else {
-            result.push(vec![ch.to_string()]);
+            result.push(vec![Cow::Owned(ch.to_string())]);
         }
 
         pos += ch_len;
@@ -244,7 +251,7 @@ pub(super) fn convert_heteronym_with(
     conv: &PinyinConverter<'_>,
     input: &str,
     opts: &PinyinOptions,
-) -> Vec<Vec<String>> {
+) -> Vec<Vec<Cow<'static, str>>> {
     let raw = convert_heteronym(conv, input);
     let has_pinyin: Vec<bool> = {
         let mut flags: Vec<bool> = Vec::with_capacity(raw.len());
@@ -270,7 +277,7 @@ pub(super) fn convert_heteronym_with(
             if is_pinyin {
                 group
                     .iter()
-                    .map(|s| format_syllable_with(s, opts))
+                    .map(|s| Cow::Owned(format_syllable_with(s, opts)))
                     .collect()
             } else {
                 group
