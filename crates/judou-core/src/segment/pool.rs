@@ -66,9 +66,16 @@ impl<'a> DerefMut for PooledSegmenter<'a> {
 
 impl<'a> Drop for PooledSegmenter<'a> {
     fn drop(&mut self) {
-        // Safety: `self.inner` is valid (never taken before), and we don't
-        // touch `self.inner` after this call. If the queue is full, the
-        // returned segmenter is dropped normally.
+        // SAFETY: `self.inner` is a `ManuallyDrop<Segmenter<'static>>`:
+        //   - Populated in `SegmenterPool::acquire` and never taken before
+        //     drop, so the inner `Segmenter` is always valid here.
+        //   - `ManuallyDrop::take` moves out without running the wrapped
+        //     destructor; we take ownership once, inside this function,
+        //     and the wrapper is never observed again because the only
+        //     code path after this call ends `Drop::drop`.
+        //   - The `'static` lifetime on the inner Segmenter is honoured:
+        //     it holds references only to `DictData::global()`, also
+        //     `'static`, so re-queueing to the pool cannot dangle.
         let seg = unsafe { ManuallyDrop::take(&mut self.inner) };
         let _ = self.home.queue.push(seg);
     }
