@@ -697,7 +697,7 @@ fn build_pinyin_phrases(
 
 // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET emitter -------------------------
 //
-// Emit a 330-word (2,640-byte) bitset over the CJK block U+4E00..U+A000. For
+// Emit a 328-word (2,624-byte) bitset over the CJK block U+4E00..U+A000. For
 // each multi-character phrase key in the pinyin phrase trie, set the bit at
 // `(first_codepoint - CJK_BASE)`. Consumed at runtime by the Plain fast path
 // (Task 1.3) as an O(1) guard that short-circuits the phrase-trie
@@ -706,7 +706,7 @@ fn build_pinyin_phrases(
 // Governing correctness requirement: spec §6.3 invariant 4. The build-time
 // emitter here is the single source of truth; `dict/mod.rs` just decodes.
 
-const PHRASE_STARTER_BITSET_WORDS: usize = CJK_TABLE_LEN / 64; // 0x5200 / 64 == 330
+const PHRASE_STARTER_BITSET_WORDS: usize = CJK_TABLE_LEN / 64; // 0x5200 / 64 == 328
 
 fn write_phrase_starter_bitset(out_dir: &Path, phrase_keys: &[Vec<u8>]) {
     let mut bits = vec![0u64; PHRASE_STARTER_BITSET_WORDS];
@@ -1438,7 +1438,7 @@ fn generate_dict_data_rs(
 
     // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET -----------------------------
     //
-    // 330 × u64 = 2,640 bytes. Bit `(cp - CJK_BASE)` is set iff the pinyin
+    // 328 × u64 = 2,624 bytes. Bit `(cp - CJK_BASE)` is set iff the pinyin
     // phrase trie contains a multi-char phrase starting at codepoint `cp`.
     // Consumed by the Plain fast path (Task 1.3) as an O(1) phrase-trie guard.
     write_phrase_starter_bitset(out_dir, &pinyin_phrases.phrase_keys);
