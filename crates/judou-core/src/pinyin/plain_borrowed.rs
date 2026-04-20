@@ -94,6 +94,37 @@ pub(crate) fn convert_plain_borrowed(
             continue;
         }
 
+        // CJK lane. Phrase-trie longest-prefix match BEFORE flat-table
+        // classification — mirrors gather::convert_raw (§2.4 hotfix).
+        // Monophonic characters like `银` still need the phrase lookup
+        // so that `银行` resolves to ["yin", "hang"] rather than
+        // defaulting each char independently.
+        let tail = &bytes[pos..];
+        if let Some((matched_len, value_bytes)) =
+            conv.phrase_trie.longest_prefix_match(tail)
+            && matched_len > ch_len
+        {
+            debug_assert!(
+                matched_len % 3 == 0,
+                "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
+            );
+            let char_count = matched_len / 3;
+            let indices = conv
+                .phrase_trie
+                .get_phrase_pinyin_indices(value_bytes, char_count);
+            if !indices.is_empty() {
+                for &pidx in &indices {
+                    if pidx == super::SANDHI_SENTINEL {
+                        out.push(Cow::Borrowed("?"));
+                    } else {
+                        out.push(plain_for_idx(conv, pidx));
+                    }
+                }
+                pos += matched_len;
+                continue;
+            }
+        }
+
         // CJK lane. Flat-table lookup.
         let idx = (cp - CJK_BASE) as usize;
         let sidx = conv.flat_table[idx];

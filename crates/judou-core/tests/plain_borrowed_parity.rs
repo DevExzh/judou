@@ -47,6 +47,9 @@ fn parity_polyphone_heavy() {
     // 重 (zhong/chong), 长 (chang/zhang), 行 (xing/hang) — polyphonic.
     assert_parity("polyphone", "重复的长度不行");
     assert_parity("yibu-sandhi", "不对不是一个");
+    assert_parity("yinhang-bank", "他去银行里存钱");
+    assert_parity("xingwei-behavior", "这个行为不对");
+    assert_parity("xing-nested", "银行行长");
 }
 
 #[test]
