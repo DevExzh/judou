@@ -7,16 +7,19 @@ use judou_core::pinyin::{PinyinConverter, PinyinOptions};
 fn assert_parity(label: &str, input: &str) {
     let conv = PinyinConverter::new(DictData::global());
     let fast = conv.convert_with(input, &PinyinOptions::with_style(PinyinStyle::Plain));
-    let reference =
-        judou_core::pinyin::gather::convert_plain_reference_for_test(&conv, input);
+    let reference = judou_core::pinyin::gather::convert_plain_reference_for_test(&conv, input);
 
     assert_eq!(
-        fast.len(), reference.len(),
-        "{label}: length mismatch ({} vs {})", fast.len(), reference.len()
+        fast.len(),
+        reference.len(),
+        "{label}: length mismatch ({} vs {})",
+        fast.len(),
+        reference.len()
     );
     for (i, (f, r)) in fast.iter().zip(reference.iter()).enumerate() {
         assert_eq!(
-            f.as_ref(), r.as_ref(),
+            f.as_ref(),
+            r.as_ref(),
             "{label}: divergence at element {i}: fast={f:?} reference={r:?}"
         );
     }

@@ -373,7 +373,12 @@ pub(super) fn convert_raw(
 ///     `format_syllable_with(..., Plain)` directly — Stage 2 replaces
 ///     this with a `PLAIN_PTR_BY_CP` table lookup.
 ///
-/// Only called by `convert_with` when `opts.style == Plain && !opts.v_to_u`.
+/// Only called by `convert_with` when `opts.style == Plain && !opts.v_to_u
+/// && opts.neutral_tone_with_five && !opts.strict_initial` (the Stage 1
+/// dispatch quad; see `pinyin/mod.rs` `convert_with`). Spec §5.2 only
+/// mandates the first two flags, but the fast path cannot honor non-default
+/// `neutral_tone_with_five` or `strict_initial` either, so the extra guards
+/// are safe (and will be relaxed as the baked Plain tables land in Stage 2).
 pub(super) fn convert_raw_plain_fast_path(
     conv: &PinyinConverter<'_>,
     input: &str,
@@ -404,7 +409,11 @@ pub(super) fn convert_raw_plain_fast_path(
         run_byte_offsets.clear();
         {
             let mut scratch = conv.scratch.borrow_mut();
-            let Scratch { codepoints, indices, .. } = &mut *scratch;
+            let Scratch {
+                codepoints,
+                indices,
+                ..
+            } = &mut *scratch;
             codepoints.clear();
             let mut scan = pos;
             while scan < len {
@@ -439,8 +448,7 @@ pub(super) fn convert_raw_plain_fast_path(
 
             if (CJK_BASE..CJK_LIMIT).contains(&cp) {
                 let off = (cp - CJK_BASE) as usize;
-                let is_phrase_starter =
-                    (bitset[off >> 6] >> ((off as u64) & 63)) & 1 != 0;
+                let is_phrase_starter = (bitset[off >> 6] >> ((off as u64) & 63)) & 1 != 0;
 
                 if is_phrase_starter {
                     let tail = &bytes[pos..];
@@ -455,9 +463,7 @@ pub(super) fn convert_raw_plain_fast_path(
                         if !indices_slice.is_empty() {
                             for &idx in &indices_slice {
                                 let syl = syllable_str(conv, idx);
-                                result.push(Cow::Owned(format_syllable_with(
-                                    syl, &plain_opts,
-                                )));
+                                result.push(Cow::Owned(format_syllable_with(syl, &plain_opts)));
                             }
                             pos += matched_len;
                             let new_i = run_byte_offsets[i..]
@@ -481,16 +487,13 @@ pub(super) fn convert_raw_plain_fast_path(
                 };
 
                 if syllable_idx == POLYPHONIC {
-                    let (idx_vec, consumed) =
-                        disambiguate_phrase_indexed(conv, input, pos, ch);
+                    let (idx_vec, consumed) = disambiguate_phrase_indexed(conv, input, pos, ch);
                     for &idx in &idx_vec {
                         if idx == SANDHI_SENTINEL {
                             result.push(Cow::Borrowed("?"));
                         } else {
                             let syl = syllable_str(conv, idx);
-                            result.push(Cow::Owned(format_syllable_with(
-                                syl, &plain_opts,
-                            )));
+                            result.push(Cow::Owned(format_syllable_with(syl, &plain_opts)));
                         }
                     }
                     pos += consumed;
