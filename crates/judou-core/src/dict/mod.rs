@@ -125,7 +125,7 @@ pub struct DictData {
 
     // -- Syllable table -------------------------------------------------------
     /// Syllable strings indexed by u16 syllable index.
-    pub syllables: Vec<String>,
+    pub syllables: &'static [&'static str],
 
     // -- String / byte tables -------------------------------------------------
     /// Raw string table for S->T phrase replacements.
@@ -138,9 +138,9 @@ pub struct DictData {
     pub pinyin_phrase_data: &'static [u8],
 }
 
-// SAFETY: All fields are either 'static references, Send+Sync primitives,
-// or Vec<String> (which is Send+Sync). DATrie<'static> borrows only
-// 'static data (include_bytes!) and is thus safe to share across threads.
+// SAFETY: All fields are either 'static references or Send+Sync primitives.
+// DATrie<'static> borrows only 'static data (include_bytes!) and is thus
+// safe to share across threads.
 unsafe impl Send for DictData {}
 unsafe impl Sync for DictData {}
 
@@ -198,8 +198,196 @@ impl DictData {
     }
 
     /// Syllable table.
-    pub fn syllables(&self) -> &[String] {
-        &self.syllables
+    pub fn syllables(&self) -> &'static [&'static str] {
+        self.syllables
+    }
+
+    /// Plain-style form of each syllable (tone marks stripped, `ü` preserved
+    /// as `ü`, matching the default `PinyinStyle::Plain` output with
+    /// `v_to_u = false`). Parallel to [`Self::syllables`]:
+    /// `syllables_plain()[i]` is the Plain form of `syllables()[i]`.
+    ///
+    /// Precomputed at build time via `build.rs` and loaded zero-copy through
+    /// `include_bytes!`. Decoded once on first call and cached.
+    pub fn syllables_plain(&self) -> &'static [&'static str] {
+        SYLLABLES_PLAIN_DECODED
+            .get_or_init(|| decode_offset_blob(SYLLABLES_PLAIN_OFFSETS, SYLLABLES_PLAIN_BYTES))
+            .as_slice()
+    }
+
+    /// Tone number (1..=4) for each tone-marked syllable, 5 for neutral.
+    /// Parallel to [`Self::syllables`].
+    pub fn syllable_tones(&self) -> &'static [u8] {
+        SYLLABLE_TONES
+    }
+
+    /// Initial consonant of each syllable (e.g., `zhōng` → `zh`). Default
+    /// `PinyinOptions` (`strict_initial = false`). Parallel to
+    /// [`Self::syllables`].
+    pub fn syllables_initial(&self) -> &'static [&'static str] {
+        SYLLABLES_INITIAL_DECODED
+            .get_or_init(|| decode_offset_blob(SYLLABLES_INITIAL_OFFSETS, SYLLABLES_INITIAL_BYTES))
+            .as_slice()
+    }
+
+    /// First letter of each syllable, tone-stripped (e.g., `zhōng` → `z`).
+    /// Default `PinyinOptions`. Parallel to [`Self::syllables`].
+    pub fn syllables_first_letter(&self) -> &'static [&'static str] {
+        SYLLABLES_FIRST_LETTER_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_FIRST_LETTER_OFFSETS, SYLLABLES_FIRST_LETTER_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Final (yunmu) of each syllable with tone mark preserved
+    /// (e.g., `zhōng` → `ōng`). Parallel to [`Self::syllables`].
+    pub fn syllables_final(&self) -> &'static [&'static str] {
+        SYLLABLES_FINAL_DECODED
+            .get_or_init(|| decode_offset_blob(SYLLABLES_FINAL_OFFSETS, SYLLABLES_FINAL_BYTES))
+            .as_slice()
+    }
+
+    /// Final with tone mark stripped, `ü` preserved (e.g., `zhōng` → `ong`).
+    /// Parallel to [`Self::syllables`].
+    pub fn syllables_final_plain(&self) -> &'static [&'static str] {
+        SYLLABLES_FINAL_PLAIN_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_FINAL_PLAIN_OFFSETS, SYLLABLES_FINAL_PLAIN_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Final plus trailing tone digit, ü→v (e.g., `zhōng` → `ong1`). Default
+    /// `neutral_tone_with_five = true`. Parallel to [`Self::syllables`].
+    pub fn syllables_final_tone_number(&self) -> &'static [&'static str] {
+        SYLLABLES_FINAL_TONE_NUMBER_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_FINAL_TONE_NUMBER_OFFSETS,
+                    SYLLABLES_FINAL_TONE_NUMBER_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// Full syllable tone-stripped plus trailing tone digit, ü→v
+    /// (e.g., `zhōng` → `zhong1`). Parallel to [`Self::syllables`].
+    pub fn syllables_tone_number(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_TONE_NUMBER_OFFSETS, SYLLABLES_TONE_NUMBER_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Syllable with the tone digit inserted inline after the toned vowel,
+    /// ü→v (e.g., `zhōng` → `zho1ng`). Neutral tone: no digit. Parallel to
+    /// [`Self::syllables`].
+    pub fn syllables_tone_number_inline(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_INLINE_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_TONE_NUMBER_INLINE_OFFSETS,
+                    SYLLABLES_TONE_NUMBER_INLINE_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// Bopomofo (注音) form of each syllable with tone mark suffix
+    /// (e.g., `zhōng` → `ㄓㄨㄥ`). Parallel to [`Self::syllables`].
+    pub fn syllables_bopomofo(&self) -> &'static [&'static str] {
+        SYLLABLES_BOPOMOFO_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_BOPOMOFO_OFFSETS, SYLLABLES_BOPOMOFO_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// First bopomofo symbol of each syllable (e.g., `zhōng` → `ㄓ`).
+    /// Parallel to [`Self::syllables`].
+    pub fn syllables_bopomofo_first(&self) -> &'static [&'static str] {
+        SYLLABLES_BOPOMOFO_FIRST_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_BOPOMOFO_FIRST_OFFSETS,
+                    SYLLABLES_BOPOMOFO_FIRST_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    // -- Task 5: flag-variant style tables -----------------------------------
+    //
+    // Each of the five getters below returns the parallel style table under
+    // the **non-default** value of one `PinyinOptions` flag (defaults:
+    // `v_to_u=false`, `neutral_tone_with_five=true`, `strict_initial=false`
+    // — see `src/pinyin/mod.rs:103-105`). Dispatch (Task 6) picks between
+    // the default blob and the flag-variant blob once per call and then
+    // resolves every syllable via `&[&'static str]`. Parallel to
+    // [`Self::syllables`].
+
+    /// Plain style with `v_to_u=true` (ü→`u:`).
+    pub fn syllables_plain_vtou(&self) -> &'static [&'static str] {
+        SYLLABLES_PLAIN_VTOU_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(SYLLABLES_PLAIN_VTOU_OFFSETS, SYLLABLES_PLAIN_VTOU_BYTES)
+            })
+            .as_slice()
+    }
+
+    /// Initial style with `strict_initial=true` (y/w syllables → "").
+    pub fn syllables_initial_strict(&self) -> &'static [&'static str] {
+        SYLLABLES_INITIAL_STRICT_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_INITIAL_STRICT_OFFSETS,
+                    SYLLABLES_INITIAL_STRICT_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// FirstLetter style with `strict_initial=true` (y/w syllables → "").
+    pub fn syllables_first_letter_strict(&self) -> &'static [&'static str] {
+        SYLLABLES_FIRST_LETTER_STRICT_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_FIRST_LETTER_STRICT_OFFSETS,
+                    SYLLABLES_FIRST_LETTER_STRICT_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// ToneNumber style with `neutral_tone_with_five=false` (omit digit
+    /// for neutral-tone syllables).
+    pub fn syllables_tone_number_neutral5(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_NEUTRAL5_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_TONE_NUMBER_NEUTRAL5_OFFSETS,
+                    SYLLABLES_TONE_NUMBER_NEUTRAL5_BYTES,
+                )
+            })
+            .as_slice()
+    }
+
+    /// ToneNumberInline style with `neutral_tone_with_five=false`. The
+    /// runtime inline branch never emits a digit for neutral-tone
+    /// syllables regardless of the flag, so this blob is byte-identical
+    /// to [`Self::syllables_tone_number_inline`]; emitted for dispatch
+    /// symmetry (§4.4).
+    pub fn syllables_tone_number_inline_neutral5(&self) -> &'static [&'static str] {
+        SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_DECODED
+            .get_or_init(|| {
+                decode_offset_blob(
+                    SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_OFFSETS,
+                    SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_BYTES,
+                )
+            })
+            .as_slice()
     }
 
     /// Look up the S->T character mapping for a codepoint.
@@ -248,6 +436,54 @@ impl DictData {
         let si = self.pinyin_char_table[idx];
         if si == 0xFFFF { None } else { Some(si) }
     }
+
+    /// Look up every pinyin syllable-index reading for a polyphonic codepoint.
+    ///
+    /// Returns `&[]` if the codepoint is monophonic (a single reading —
+    /// served by the faster direct-index [`Self::pinyin_index`]) or has no
+    /// pinyin entry at all. Otherwise returns an ordered list of indices
+    /// into [`Self::syllables`] — one entry per reading in the order they
+    /// appear in `data/pinyin/chars.txt`.
+    ///
+    /// Backed by three build-time blobs
+    /// (`heteronym_codepoints.bin`, `heteronym_offsets.bin`,
+    /// `heteronym_indices.bin`) — see the module-level comment above the
+    /// static declarations for the wire format. Lookup is a binary search
+    /// into the codepoint array, so the cost is `O(log N)` in the number
+    /// of distinct polyphonic codepoints (~2k entries).
+    pub fn heteronym_indices(&self, cp: u32) -> &'static [u16] {
+        let codepoints = HETERONYM_CODEPOINTS_DECODED
+            .get_or_init(|| decode_heteronym_codepoints(HETERONYM_CODEPOINTS_BYTES));
+        let offsets = HETERONYM_OFFSETS_DECODED
+            .get_or_init(|| decode_heteronym_offsets(HETERONYM_OFFSETS_BYTES));
+        let indices = HETERONYM_INDICES_DECODED
+            .get_or_init(|| decode_heteronym_indices(HETERONYM_INDICES_BYTES));
+
+        debug_assert_eq!(
+            codepoints.len() + 1,
+            offsets.len(),
+            "heteronym offsets length must be codepoints.len() + 1"
+        );
+
+        match codepoints.binary_search(&cp) {
+            Ok(k) => {
+                let lo = offsets[k] as usize;
+                let hi = offsets[k + 1] as usize;
+                &indices[lo..hi]
+            },
+            Err(_) => &[],
+        }
+    }
+
+    /// Test-only accessor exposing the decoded codepoint key array so the
+    /// ascending-order invariant can be asserted at runtime. Not part of
+    /// the public API — Task 18 tests only.
+    #[cfg(test)]
+    pub(crate) fn heteronym_codepoints_for_test(&self) -> &'static [u32] {
+        HETERONYM_CODEPOINTS_DECODED
+            .get_or_init(|| decode_heteronym_codepoints(HETERONYM_CODEPOINTS_BYTES))
+            .as_slice()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +492,297 @@ impl DictData {
 
 // Pull in the generated `_build_dict_data()` function from the build script.
 include!(concat!(env!("OUT_DIR"), "/dict_data.rs"));
+
+// ---------------------------------------------------------------------------
+// 4.3a  Task 3 + Task 4: precomputed style tables
+//
+// Parallel to the `syllables` list: each entry at index `i` corresponds to
+// the same syllable as `syllables[i]`. Tables:
+//   * syllables_plain          — PinyinStyle::Plain, ü preserved.
+//   * syllable_tones           — 1..=4 for tone-marked, 5 for neutral.
+//   * syllables_initial        — PinyinStyle::Initial.
+//   * syllables_first_letter   — PinyinStyle::FirstLetter.
+//   * syllables_final          — PinyinStyle::Final (tone mark kept).
+//   * syllables_final_plain    — PinyinStyle::FinalPlain.
+//   * syllables_final_tone_number — PinyinStyle::FinalToneNumber (ü→v).
+//   * syllables_tone_number    — PinyinStyle::ToneNumber (ü→v).
+//   * syllables_tone_number_inline — PinyinStyle::ToneNumberInline (ü→v).
+//   * syllables_bopomofo       — PinyinStyle::Bopomofo.
+//   * syllables_bopomofo_first — PinyinStyle::BopomofoFirst.
+//
+// All under default `PinyinOptions` (`v_to_u = false`,
+// `neutral_tone_with_five = true`, `strict_initial = false`). Flag variants
+// arrive in Task 5.
+// ---------------------------------------------------------------------------
+
+static SYLLABLES_PLAIN_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_plain_offsets.bin"));
+static SYLLABLES_PLAIN_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_plain_bytes.bin"));
+static SYLLABLE_TONES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/syllable_tones.bin"));
+
+static SYLLABLES_INITIAL_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_initial_offsets.bin"));
+static SYLLABLES_INITIAL_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_initial_bytes.bin"));
+
+static SYLLABLES_FIRST_LETTER_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_offsets.bin"
+));
+static SYLLABLES_FIRST_LETTER_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_bytes.bin"
+));
+
+static SYLLABLES_FINAL_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_final_offsets.bin"));
+static SYLLABLES_FINAL_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_final_bytes.bin"));
+
+static SYLLABLES_FINAL_PLAIN_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_final_plain_offsets.bin"
+));
+static SYLLABLES_FINAL_PLAIN_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_final_plain_bytes.bin"));
+
+static SYLLABLES_FINAL_TONE_NUMBER_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_final_tone_number_offsets.bin"
+));
+static SYLLABLES_FINAL_TONE_NUMBER_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_final_tone_number_bytes.bin"
+));
+
+static SYLLABLES_TONE_NUMBER_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_tone_number_bytes.bin"));
+
+static SYLLABLES_TONE_NUMBER_INLINE_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_INLINE_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_bytes.bin"
+));
+
+static SYLLABLES_BOPOMOFO_OFFSETS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_bopomofo_offsets.bin"));
+static SYLLABLES_BOPOMOFO_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_bopomofo_bytes.bin"));
+
+static SYLLABLES_BOPOMOFO_FIRST_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_bopomofo_first_offsets.bin"
+));
+static SYLLABLES_BOPOMOFO_FIRST_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_bopomofo_first_bytes.bin"
+));
+
+// -- Task 5: flag-variant blob refs -----------------------------------------
+static SYLLABLES_PLAIN_VTOU_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_plain_vtou_offsets.bin"
+));
+static SYLLABLES_PLAIN_VTOU_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/syllables_plain_vtou_bytes.bin"));
+
+static SYLLABLES_INITIAL_STRICT_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_initial_strict_offsets.bin"
+));
+static SYLLABLES_INITIAL_STRICT_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_initial_strict_bytes.bin"
+));
+
+static SYLLABLES_FIRST_LETTER_STRICT_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_strict_offsets.bin"
+));
+static SYLLABLES_FIRST_LETTER_STRICT_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_first_letter_strict_bytes.bin"
+));
+
+static SYLLABLES_TONE_NUMBER_NEUTRAL5_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_neutral5_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_NEUTRAL5_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_neutral5_bytes.bin"
+));
+
+static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_OFFSETS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_neutral5_offsets.bin"
+));
+static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/syllables_tone_number_inline_neutral5_bytes.bin"
+));
+
+// -- Task 18: heteronym codepoint → syllable-index lookup blobs --------------
+//
+// Three parallel arrays (LE on disk, decoded once on first access):
+//
+//   * `heteronym_codepoints` — `[u32]`, length N, sorted ascending.
+//   * `heteronym_offsets`    — `[u32]`, length N+1; `offsets[0] = 0` and
+//                              `offsets[N] = indices.len()`. The reading
+//                              list for the codepoint at slot `k` is
+//                              `indices[offsets[k]..offsets[k+1]]`.
+//   * `heteronym_indices`    — `[u16]`, flat syllable-index concatenation.
+//
+// Built from `data/pinyin/chars.txt` by `build.rs::build_pinyin_chars`. Only
+// polyphonic entries (2+ readings) are indexed here — monophonic chars are
+// already served by the direct-index `pinyin_char_table` flat array, and
+// keeping them out keeps this blob set comfortably inside the 400 KiB
+// dict-size budget.
+
+static HETERONYM_CODEPOINTS_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_codepoints.bin"));
+static HETERONYM_OFFSETS_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_offsets.bin"));
+static HETERONYM_INDICES_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_indices.bin"));
+
+static SYLLABLES_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_INITIAL_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FIRST_LETTER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FINAL_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FINAL_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FINAL_TONE_NUMBER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_INLINE_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_BOPOMOFO_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_BOPOMOFO_FIRST_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+// -- Task 5 decoded caches --
+static SYLLABLES_PLAIN_VTOU_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_INITIAL_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_FIRST_LETTER_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+// -- Task 18 decoded caches --
+// All three arrays are decoded from their LE-on-disk `include_bytes!` blobs
+// into owned `Vec`s on first access and then served as `&'static` slices.
+// Decoding into typed `Vec`s (rather than reinterpreting the unaligned byte
+// blob in place) keeps lookups branch-free and gives the decoder a natural
+// place to hoist the invariant `debug_assert!`s.
+static HETERONYM_CODEPOINTS_DECODED: OnceLock<Vec<u32>> = OnceLock::new();
+static HETERONYM_OFFSETS_DECODED: OnceLock<Vec<u32>> = OnceLock::new();
+static HETERONYM_INDICES_DECODED: OnceLock<Vec<u16>> = OnceLock::new();
+
+/// Decode a `(offsets, bytes)` blob pair into a `Vec<&'static str>`.
+///
+/// `offsets_bytes` is `(N+1)` little-endian `u32`s where `offsets[0] = 0` and
+/// `offsets[N] = data.len()`. Each entry is `&data[offsets[i]..offsets[i+1]]`.
+/// Bytes are guaranteed UTF-8 because they were written from `&str` at build
+/// time.
+fn decode_offset_blob(offsets_bytes: &'static [u8], data: &'static [u8]) -> Vec<&'static str> {
+    assert!(
+        offsets_bytes.len() >= 4 && offsets_bytes.len().is_multiple_of(4),
+        "offsets blob size must be a non-empty multiple of 4"
+    );
+    let n_entries = offsets_bytes.len() / 4 - 1;
+    let mut out = Vec::with_capacity(n_entries);
+
+    // Read offset i as u32-LE.
+    let read_off = |i: usize| -> usize {
+        let base = i * 4;
+        u32::from_le_bytes([
+            offsets_bytes[base],
+            offsets_bytes[base + 1],
+            offsets_bytes[base + 2],
+            offsets_bytes[base + 3],
+        ]) as usize
+    };
+
+    for i in 0..n_entries {
+        let a = read_off(i);
+        let b = read_off(i + 1);
+        let slice = &data[a..b];
+        out.push(std::str::from_utf8(slice).expect("syllable style blob must be valid UTF-8"));
+    }
+    out
+}
+
+/// Decode the `heteronym_codepoints.bin` LE-u32 blob into an owned `Vec<u32>`
+/// and verify the strict-ascending invariant baked in at build time. The
+/// returned slice is used as the key array for binary-search lookup by
+/// [`DictData::heteronym_indices`].
+fn decode_heteronym_codepoints(data: &'static [u8]) -> Vec<u32> {
+    assert!(
+        data.len().is_multiple_of(4),
+        "heteronym_codepoints blob size must be a multiple of 4"
+    );
+    let n = data.len() / 4;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = i * 4;
+        out.push(u32::from_le_bytes([
+            data[base],
+            data[base + 1],
+            data[base + 2],
+            data[base + 3],
+        ]));
+    }
+    debug_assert!(
+        out.windows(2).all(|w| w[0] < w[1]),
+        "heteronym_codepoints must be strictly ascending"
+    );
+    out
+}
+
+/// Decode the `heteronym_offsets.bin` LE-u32 blob into an owned `Vec<u32>`.
+/// Parallel (by index) to [`decode_heteronym_codepoints`]; length is
+/// `codepoints.len() + 1`.
+fn decode_heteronym_offsets(data: &'static [u8]) -> Vec<u32> {
+    assert!(
+        data.len().is_multiple_of(4),
+        "heteronym_offsets blob size must be a multiple of 4"
+    );
+    let n = data.len() / 4;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = i * 4;
+        out.push(u32::from_le_bytes([
+            data[base],
+            data[base + 1],
+            data[base + 2],
+            data[base + 3],
+        ]));
+    }
+    debug_assert!(
+        out.windows(2).all(|w| w[0] <= w[1]),
+        "heteronym_offsets must be monotonically non-decreasing"
+    );
+    out
+}
+
+/// Decode the `heteronym_indices.bin` LE-u16 blob into an owned `Vec<u16>`.
+/// Each element is an index into [`DictData::syllables`].
+fn decode_heteronym_indices(data: &'static [u8]) -> Vec<u16> {
+    assert!(
+        data.len().is_multiple_of(2),
+        "heteronym_indices blob size must be a multiple of 2"
+    );
+    let n = data.len() / 2;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = i * 2;
+        out.push(u16::from_le_bytes([data[base], data[base + 1]]));
+    }
+    out
+}
 
 /// Global singleton for dictionary data.
 static GLOBAL_DICT: OnceLock<DictData> = OnceLock::new();
@@ -442,6 +969,203 @@ mod tests {
             si < dd.syllables.len(),
             "syllable index {} out of range",
             si
+        );
+    }
+
+    // -- 4.3a Tests (Task 3: syllables_plain + syllable_tones) ---------------
+
+    #[test]
+    fn plain_and_tones_tables_shape() {
+        let d = DictData::global();
+        assert_eq!(d.syllables_plain().len(), d.syllables().len());
+        assert_eq!(d.syllable_tones().len(), d.syllables().len());
+        let idx = d.syllables().iter().position(|s| *s == "zhōng").unwrap();
+        assert_eq!(d.syllables_plain()[idx], "zhong");
+        assert_eq!(d.syllable_tones()[idx], 1);
+    }
+
+    #[test]
+    fn plain_and_tones_decode_is_cached() {
+        let d = DictData::global();
+        let a = d.syllables_plain().as_ptr();
+        let b = d.syllables_plain().as_ptr();
+        assert_eq!(a, b, "decoded plain table must be cached");
+    }
+
+    #[test]
+    fn plain_preserves_umlaut() {
+        let d = DictData::global();
+        // Any ü-containing syllable must retain `ü` in the Plain form
+        // (default PinyinOptions has v_to_u = false).
+        if let Some(idx) = d.syllables().iter().position(|s| {
+            s.contains('ü')
+                || s.contains('ǖ')
+                || s.contains('ǘ')
+                || s.contains('ǚ')
+                || s.contains('ǜ')
+        }) {
+            assert!(
+                d.syllables_plain()[idx].contains('ü'),
+                "Plain form of {:?} must preserve ü, got {:?}",
+                d.syllables()[idx],
+                d.syllables_plain()[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn tones_in_range() {
+        let d = DictData::global();
+        for (i, &t) in d.syllable_tones().iter().enumerate() {
+            assert!(
+                (1..=5).contains(&t),
+                "tone for syllable {} ({:?}) out of range: {}",
+                i,
+                d.syllables()[i],
+                t
+            );
+        }
+    }
+
+    // -- 4.3b Tests (Task 4: all 10 non-ToneMark style tables) ---------------
+
+    #[test]
+    fn all_style_tables_present() {
+        let d = DictData::global();
+        let n = d.syllables().len();
+        for (name, table) in [
+            ("plain", d.syllables_plain()),
+            ("initial", d.syllables_initial()),
+            ("first_letter", d.syllables_first_letter()),
+            ("final_", d.syllables_final()),
+            ("final_plain", d.syllables_final_plain()),
+            ("final_tone_number", d.syllables_final_tone_number()),
+            ("tone_number", d.syllables_tone_number()),
+            ("tone_number_inline", d.syllables_tone_number_inline()),
+            ("bopomofo", d.syllables_bopomofo()),
+            ("bopomofo_first", d.syllables_bopomofo_first()),
+        ] {
+            assert_eq!(table.len(), n, "{name} length mismatch");
+        }
+    }
+
+    // -- 4.3c Tests (Task 5: 5 flag-variant style tables) --------------------
+
+    #[test]
+    fn flag_variant_tables_present() {
+        let d = DictData::global();
+        let n = d.syllables().len();
+        assert_eq!(d.syllables_plain_vtou().len(), n);
+        assert_eq!(d.syllables_initial_strict().len(), n);
+        assert_eq!(d.syllables_first_letter_strict().len(), n);
+        assert_eq!(d.syllables_tone_number_neutral5().len(), n);
+        assert_eq!(d.syllables_tone_number_inline_neutral5().len(), n);
+        let nuu = d.syllables().iter().position(|s| *s == "nǚ").unwrap();
+        // `v_to_u=true` rewrites ü (the stripped base of ǚ) to `u:` per
+        // `push_vowel_plainstyle` at `src/pinyin/mod.rs:1321`. The plan
+        // spelled this assertion as `"nü"` as a placeholder; the correct
+        // runtime output under the flipped flag is `"nu:"`.
+        assert_eq!(d.syllables_plain_vtou()[nuu], "nu:");
+
+        // Spot-check `strict_initial`: a y/w syllable collapses to "" under
+        // the non-default flag (mirrors `src/pinyin/mod.rs:1243,1251`).
+        if let Some(yi) = d.syllables().iter().position(|s| *s == "yī") {
+            assert_eq!(d.syllables_initial_strict()[yi], "");
+            assert_eq!(d.syllables_first_letter_strict()[yi], "");
+            // Default tables still produce the usual outputs.
+            assert_eq!(d.syllables_initial()[yi], "y");
+            assert_eq!(d.syllables_first_letter()[yi], "y");
+        }
+
+        // Spot-check `neutral_tone_with_five=false`: a neutral-tone syllable
+        // omits the trailing digit (mirrors `src/pinyin/mod.rs:1196`).
+        if let Some(idx) = d.syllable_tones().iter().position(|&t| t == 5) {
+            assert!(
+                !d.syllables_tone_number_neutral5()[idx].ends_with('5'),
+                "neutral5 must drop the trailing 5 for syllable {:?}, got {:?}",
+                d.syllables()[idx],
+                d.syllables_tone_number_neutral5()[idx]
+            );
+            assert!(
+                d.syllables_tone_number()[idx].ends_with('5'),
+                "default tone_number table must keep the 5"
+            );
+        }
+    }
+
+    // -- 4.3d Tests (Task 18: heteronym codepoint → indices table) ------------
+
+    #[test]
+    fn heteronym_lookup_for_重() {
+        let dd = DictData::global();
+        let list = dd.heteronym_indices(0x91CD /* 重 */);
+        let syls = dd.syllables();
+        let words: Vec<&str> = list.iter().map(|&i| syls[i as usize]).collect();
+        assert!(
+            words.contains(&"zhòng"),
+            "重 heteronym list missing 'zhòng'; got {:?}",
+            words
+        );
+        assert!(
+            words.contains(&"chóng"),
+            "重 heteronym list missing 'chóng'; got {:?}",
+            words
+        );
+        assert!(
+            words.contains(&"tóng"),
+            "重 heteronym list missing 'tóng'; got {:?}",
+            words
+        );
+    }
+
+    #[test]
+    fn heteronym_lookup_non_polyphonic_returns_empty() {
+        let dd = DictData::global();
+        // 'a' (U+0061) is not a CJK char, must return empty.
+        assert!(dd.heteronym_indices(0x0061).is_empty());
+        // '我' (U+6211) is monophonic — only one reading — the table either
+        // omits it or lists it with a single-entry row. Either way must not
+        // contain multiple conflicting readings.
+        let wo = dd.heteronym_indices(0x6211);
+        assert!(
+            wo.len() <= 1,
+            "monophonic '我' should have <= 1 heteronym entry, got {}",
+            wo.len()
+        );
+    }
+
+    #[test]
+    fn heteronym_codepoints_are_sorted_ascending() {
+        let dd = DictData::global();
+        let cps = dd.heteronym_codepoints_for_test();
+        for w in cps.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "codepoints must be strictly ascending: {:#X} !< {:#X}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn heteronym_lookup_at_table_boundaries() {
+        // Exercise the first and last codepoint in the sorted table so a
+        // regression in the `offsets[k..=k+1]` slicing (off-by-one at either
+        // end of `binary_search`'s output range) would fail loudly.
+        let dd = DictData::global();
+        let cps = dd.heteronym_codepoints_for_test();
+        assert!(!cps.is_empty(), "heteronym table must not be empty");
+
+        let first = cps[0];
+        let last = *cps.last().unwrap();
+        assert!(
+            !dd.heteronym_indices(first).is_empty(),
+            "first codepoint {first:#X} must resolve to a non-empty reading list",
+        );
+        assert!(
+            !dd.heteronym_indices(last).is_empty(),
+            "last codepoint {last:#X} must resolve to a non-empty reading list",
         );
     }
 }

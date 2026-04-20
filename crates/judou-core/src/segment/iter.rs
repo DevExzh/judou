@@ -93,7 +93,7 @@ impl<'a> Iterator for TokenIter<'a> {
         let r = &self.ranges[self.idx];
         self.idx += 1;
         Some(Token {
-            text: &self.input[r.start..r.end],
+            text: std::borrow::Cow::Borrowed(&self.input[r.start..r.end]),
             start: r.start,
             end: r.end,
         })

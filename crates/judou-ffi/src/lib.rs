@@ -293,7 +293,7 @@ pub unsafe extern "C" fn judou_pinyin(
         let syllables: Vec<CString> = ju
             .pinyin(input_str, py_style)
             .into_iter()
-            .filter_map(|s| CString::new(s).ok())
+            .filter_map(|s| CString::new(s.into_owned()).ok())
             .collect();
         Some(Box::new(JudouPinyin { syllables }))
     });
@@ -383,11 +383,11 @@ pub unsafe extern "C" fn judou_pinyin_heteronym(
         let c_str = unsafe { CStr::from_ptr(input) };
         let input_str = c_str.to_str().ok()?;
         let readings: Vec<Vec<CString>> = ju
-            .pinyin_heteronym(input_str)
+            .pinyin_heteronym(input_str, judou_core::PinyinStyle::ToneMark)
             .into_iter()
             .map(|alts| {
                 alts.into_iter()
-                    .filter_map(|s| CString::new(s).ok())
+                    .filter_map(|s| CString::new(s.into_owned()).ok())
                     .collect()
             })
             .collect();

@@ -10,6 +10,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+// Shared offset/bytes blob writer helpers (Task 2). Included inline so the
+// same source file is re-used verbatim by `tests/build_blobs.rs` under
+// `cargo test -p judou-core`. The helpers are dead-code at end of Task 2;
+// Tasks 3-5 will call `write_blob` for the syllable-style precomputed tables.
+include!("build/blobs.rs");
+
 // ============================================================================
 // Self-contained trie builder (copied from src/trie/build.rs)
 //
@@ -428,6 +434,16 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
 struct PinyinCharsResult {
     char_table: Vec<u8>,      // CJK_TABLE_LEN * 2 bytes (u16 LE per entry)
     char_trie_bytes: Vec<u8>, // single-char trie for heteronym lookup
+    /// Sorted-ascending codepoints that have one or more pinyin readings in
+    /// `chars.txt`. Parallel to `heteronym_offsets`. Used by Task 18's
+    /// `DictData::heteronym_indices` for O(log N) polyphonic lookup.
+    heteronym_codepoints: Vec<u32>,
+    /// Length `heteronym_codepoints.len() + 1`. `heteronym_indices[offsets[k]
+    /// ..offsets[k+1]]` gives every syllable index for codepoint `k`.
+    heteronym_offsets: Vec<u32>,
+    /// Flat concatenation of all per-codepoint syllable-index lists in
+    /// `heteronym_codepoints` order.
+    heteronym_indices: Vec<u16>,
 }
 
 fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> PinyinCharsResult {
@@ -439,6 +455,12 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
     let mut trie_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     // We'll also store phrase-style data for chars with multiple readings.
     let mut phrase_data: Vec<u8> = Vec::new();
+
+    // Task 18: collect per-codepoint reading index lists for the
+    // build-time `heteronym_*` tables. BTreeMap gives us the ascending-
+    // codepoint order required by `DictData::heteronym_indices` binary
+    // search without an extra sort pass.
+    let mut het_map: std::collections::BTreeMap<u32, Vec<u16>> = std::collections::BTreeMap::new();
 
     for line in content.lines() {
         let line = line.trim();
@@ -470,6 +492,31 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
             && ((cp - CJK_BASE) as usize) < CJK_TABLE_LEN
         {
             char_table[(cp - CJK_BASE) as usize] = default_idx;
+        }
+
+        // Task 18: record every reading's syllable index under `cp`. Readings
+        // whose syllable is unknown (shouldn't happen with a clean dict, but
+        // we match the trie code path's 0xFFFF fallback) are skipped so the
+        // table always yields a valid syllable index on lookup.
+        //
+        // Only polyphonic characters (`readings.len() > 1`) are indexed:
+        // monophonic chars are already handled by `pinyin_char_table`'s
+        // direct-index flat array (see the `readings.len() == 1` branch
+        // above). Skipping them keeps the build-time table under the
+        // 400 KiB pinyin blob budget (see `PINYIN_BLOB_BUDGET`).
+        if readings.len() > 1 {
+            let mut idx_list: Vec<u16> = Vec::with_capacity(readings.len());
+            for reading in &readings {
+                if let Some(&si) = syllable_map.get(*reading) {
+                    idx_list.push(si);
+                }
+            }
+            if !idx_list.is_empty() {
+                // Multiple lines for the same codepoint would lose data
+                // under `insert`; use `entry().or_default()` and extend so
+                // the input file's line order is preserved per reading.
+                het_map.entry(cp).or_default().extend(idx_list);
+            }
         }
 
         // Trie entry: char -> phrase-data offset.
@@ -518,9 +565,56 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
         char_table_bytes.extend_from_slice(&si.to_le_bytes());
     }
 
+    // -- Task 18: flatten heteronym map into parallel arrays ------------------
+    //
+    // `heteronym_codepoints` is sorted ascending by BTreeMap iteration order.
+    // `heteronym_offsets` has length N+1 with `offsets[0] = 0` and
+    // `offsets[N] = heteronym_indices.len()`; the list for codepoint at
+    // position `k` is `heteronym_indices[offsets[k]..offsets[k+1]]`.
+    let n_cps = het_map.len();
+    let mut heteronym_codepoints: Vec<u32> = Vec::with_capacity(n_cps);
+    let mut heteronym_offsets: Vec<u32> = Vec::with_capacity(n_cps + 1);
+    let mut heteronym_indices: Vec<u16> = Vec::new();
+    heteronym_offsets.push(0);
+    for (cp, idxs) in &het_map {
+        heteronym_codepoints.push(*cp);
+        heteronym_indices.extend_from_slice(idxs);
+        heteronym_offsets.push(heteronym_indices.len() as u32);
+    }
+
+    // Build-time invariants: codepoints strictly ascending, offsets
+    // monotonically non-decreasing, last offset == indices.len().
+    for w in heteronym_codepoints.windows(2) {
+        assert!(
+            w[0] < w[1],
+            "heteronym_codepoints must be strictly ascending ({:#X} vs {:#X})",
+            w[0],
+            w[1]
+        );
+    }
+    for w in heteronym_offsets.windows(2) {
+        assert!(
+            w[0] <= w[1],
+            "heteronym_offsets must be monotonically non-decreasing"
+        );
+    }
+    assert_eq!(
+        heteronym_offsets.last().copied().unwrap_or(0) as usize,
+        heteronym_indices.len(),
+        "heteronym terminator offset must equal indices.len()"
+    );
+    assert_eq!(
+        heteronym_offsets.len(),
+        heteronym_codepoints.len() + 1,
+        "heteronym_offsets length must be codepoints.len() + 1"
+    );
+
     PinyinCharsResult {
         char_table: char_table_bytes,
         char_trie_bytes,
+        heteronym_codepoints,
+        heteronym_offsets,
+        heteronym_indices,
     }
 }
 
@@ -590,6 +684,537 @@ fn build_pinyin_phrases(
     PinyinPhrasesResult {
         phrase_trie_bytes,
         phrase_data,
+    }
+}
+
+// -- Style-transform helpers (Task 3; Task 4 will extend) --------------------
+//
+// Copied verbatim (in logic) from `src/pinyin/mod.rs` so we can precompute
+// Plain / tone tables at build time. Per design doc §4.1, once Task 4 lands
+// all 14 blobs the runtime `strip_tone` / `syllable_tone` / format helpers
+// will be deleted. For Task 3 we keep both copies so the golden gate stays
+// green while the first two tables are wired end-to-end.
+
+/// Return the tone number (1..=4) for a tone-marked letter, or `None`.
+fn build_tone_number(c: char) -> Option<u8> {
+    match c {
+        'ā' | 'ē' | 'ī' | 'ō' | 'ū' | 'ǖ' => Some(1),
+        'á' | 'é' | 'í' | 'ó' | 'ú' | 'ǘ' | 'ń' | 'ḿ' => Some(2),
+        'ǎ' | 'ě' | 'ǐ' | 'ǒ' | 'ǔ' | 'ǚ' | 'ň' => Some(3),
+        'à' | 'è' | 'ì' | 'ò' | 'ù' | 'ǜ' | 'ǹ' => Some(4),
+        '\u{0304}' => Some(1), // combining macron
+        '\u{0301}' => Some(2), // combining acute accent
+        '\u{030C}' => Some(3), // combining caron
+        '\u{0300}' => Some(4), // combining grave accent
+        _ => None,
+    }
+}
+
+/// Strip the tone diacritic from a letter, returning the base letter.
+/// For combining diacritical marks returns `None` (the char is dropped).
+fn build_strip_tone(c: char) -> Option<char> {
+    match c {
+        'ā' | 'á' | 'ǎ' | 'à' => Some('a'),
+        'ē' | 'é' | 'ě' | 'è' => Some('e'),
+        'ī' | 'í' | 'ǐ' | 'ì' => Some('i'),
+        'ō' | 'ó' | 'ǒ' | 'ò' => Some('o'),
+        'ū' | 'ú' | 'ǔ' | 'ù' => Some('u'),
+        'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => Some('ü'),
+        'ń' | 'ň' | 'ǹ' => Some('n'),
+        'ḿ' => Some('m'),
+        'ê' => Some('ê'),
+        '\u{0300}' | '\u{0301}' | '\u{0304}' | '\u{030C}' => None,
+        _ => Some(c),
+    }
+}
+
+/// Plain style with default `PinyinOptions` (`v_to_u = false`): strip tone
+/// marks, preserve `ü` as `ü`. Matches `strip_to_plain_keep_umlaut` in
+/// `src/pinyin/mod.rs` under the default options.
+fn strip_tone_marks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if let Some(base) = build_strip_tone(c) {
+            out.push(base);
+        }
+        // combining marks -> dropped (None)
+    }
+    out
+}
+
+/// Return 1..=4 for tone-marked syllables, 5 for neutral.
+fn syllable_tone(s: &str) -> u8 {
+    for c in s.chars() {
+        if let Some(t) = build_tone_number(c) {
+            return t;
+        }
+    }
+    5
+}
+
+// -- Task 4: per-style transforms -------------------------------------------
+//
+// Pure functions, one per non-ToneMark style, mirroring the runtime helpers
+// in `src/pinyin/mod.rs` under default `PinyinOptions` (`v_to_u = false`,
+// `neutral_tone_with_five = true`, `strict_initial = false`). Flag variants
+// are Task 5's job. Per the plan these live under `mod style_transforms`
+// so Task 23 (runtime cleanup) can delete them as a single block once all
+// call sites have migrated to the precomputed tables.
+mod style_transforms {
+    use super::{build_strip_tone, build_tone_number};
+
+    // -- Initial / final extraction ------------------------------------------
+
+    /// Known initial consonants, ordered longest-first so "zh", "ch", "sh"
+    /// are matched before "z", "c", "s". Verbatim from
+    /// `src/pinyin/mod.rs::INITIALS`.
+    const INITIALS: &[&str] = &[
+        "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
+        "r", "z", "c", "s", "y", "w",
+    ];
+
+    /// Extract the initial consonant(s) from a ToneMark syllable.
+    fn extract_initial(syllable: &str) -> &str {
+        for initial in INITIALS {
+            if syllable.starts_with(initial) {
+                return initial;
+            }
+        }
+        ""
+    }
+
+    // -- Plain-like stripping -------------------------------------------------
+
+    /// Plain-style vowel push: ü kept as ü by default; `v_to_u` rewrites to
+    /// `u:`. Mirrors `push_vowel_plainstyle` in `src/pinyin/mod.rs:1321`.
+    fn push_vowel_plainstyle(out: &mut String, base: char, v_to_u: bool) {
+        if base == 'ü' {
+            if v_to_u {
+                out.push('u');
+                out.push(':');
+            } else {
+                out.push('ü');
+            }
+        } else {
+            out.push(base);
+        }
+    }
+
+    /// Number-style vowel push: ü → v by default; `v_to_u` rewrites to `u:`.
+    /// Mirrors `push_vowel_numstyle` in `src/pinyin/mod.rs:1306`.
+    fn push_vowel_numstyle(out: &mut String, base: char, v_to_u: bool) {
+        if base == 'ü' {
+            if v_to_u {
+                out.push('u');
+                out.push(':');
+            } else {
+                out.push('v');
+            }
+        } else {
+            out.push(base);
+        }
+    }
+
+    /// Strip tone marks, preserve `ü` as `ü` (default `v_to_u=false`).
+    /// Matches `strip_to_plain_keep_umlaut` under default options.
+    fn strip_plain_keep_umlaut(s: &str) -> String {
+        strip_plain_keep_umlaut_with(s, false)
+    }
+
+    /// Flag-aware variant used by Task 5. Mirrors
+    /// `strip_to_plain_keep_umlaut` in `src/pinyin/mod.rs:1355`.
+    fn strip_plain_keep_umlaut_with(s: &str, v_to_u: bool) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if build_tone_number(c).is_some() {
+                if let Some(base) = build_strip_tone(c) {
+                    push_vowel_plainstyle(&mut out, base, v_to_u);
+                }
+            } else if c == 'ü' {
+                push_vowel_plainstyle(&mut out, 'ü', v_to_u);
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Number-style strip: ü→v, returns (plain, tone). Matches
+    /// `strip_to_plain_and_tone_numstyle` under default options.
+    fn strip_plain_and_tone_numstyle(s: &str) -> (String, u8) {
+        strip_plain_and_tone_numstyle_with(s, false)
+    }
+
+    /// Flag-aware variant used by Task 5. Mirrors
+    /// `strip_to_plain_and_tone_numstyle` in `src/pinyin/mod.rs:1336`.
+    fn strip_plain_and_tone_numstyle_with(s: &str, v_to_u: bool) -> (String, u8) {
+        let mut out = String::with_capacity(s.len());
+        let mut tone: u8 = 5;
+        for c in s.chars() {
+            if let Some(t) = build_tone_number(c) {
+                tone = t;
+                if let Some(base) = build_strip_tone(c) {
+                    push_vowel_numstyle(&mut out, base, v_to_u);
+                }
+            } else if c == 'ü' {
+                push_vowel_numstyle(&mut out, 'ü', v_to_u);
+            } else {
+                out.push(c);
+            }
+        }
+        (out, tone)
+    }
+
+    /// True if syllable begins with y/w (pypinyin-strict: no initial).
+    /// Mirrors `syllable_is_semivowel_initial` in `src/pinyin/mod.rs:1395`.
+    fn is_semivowel_initial(syllable: &str) -> bool {
+        matches!(syllable.chars().next(), Some('y' | 'w'))
+    }
+
+    // -- Public per-style transforms -----------------------------------------
+
+    pub fn to_initial(syl: &str) -> String {
+        extract_initial(syl).to_owned()
+    }
+
+    pub fn to_first_letter(syl: &str) -> String {
+        syl.chars()
+            .next()
+            .and_then(|c| build_strip_tone(c).map(|base| base.to_string()))
+            .unwrap_or_default()
+    }
+
+    pub fn to_final(syl: &str) -> String {
+        let initial = extract_initial(syl);
+        syl[initial.len()..].to_owned()
+    }
+
+    pub fn to_final_plain(syl: &str) -> String {
+        let initial = extract_initial(syl);
+        strip_plain_keep_umlaut(&syl[initial.len()..])
+    }
+
+    pub fn to_final_tone_number(syl: &str) -> String {
+        let initial = extract_initial(syl);
+        let final_part = &syl[initial.len()..];
+        let (plain, tone) = strip_plain_and_tone_numstyle(final_part);
+        let mut result = plain;
+        // Default neutral_tone_with_five = true.
+        result.push(char::from(b'0' + tone));
+        result
+    }
+
+    pub fn to_tone_number(syl: &str) -> String {
+        let (plain, tone) = strip_plain_and_tone_numstyle(syl);
+        let mut result = plain;
+        result.push(char::from(b'0' + tone));
+        result
+    }
+
+    pub fn to_tone_number_inline(syl: &str) -> String {
+        // Matches the ToneNumberInline branch of `format_syllable_with`
+        // under default options.
+        let mut result = String::with_capacity(syl.len() + 1);
+        let mut inserted = false;
+        for c in syl.chars() {
+            if let Some(t) = build_tone_number(c) {
+                if let Some(base) = build_strip_tone(c) {
+                    // default options: ü → v
+                    if base == 'ü' {
+                        result.push('v');
+                    } else {
+                        result.push(base);
+                    }
+                    if !inserted {
+                        result.push(char::from(b'0' + t));
+                        inserted = true;
+                    }
+                } else {
+                    // Combining mark — previous char is the vowel.
+                    if !inserted {
+                        result.push(char::from(b'0' + t));
+                        inserted = true;
+                    }
+                }
+            } else if c == 'ü' {
+                result.push('v');
+            } else {
+                result.push(c);
+            }
+        }
+        // Neutral tone → no digit (matches pypinyin TONE2).
+        result
+    }
+
+    // -- Task 5: flag-variant transforms -------------------------------------
+    //
+    // Each function represents the **non-default** setting for one
+    // `PinyinOptions` flag (defaults: `v_to_u=false`,
+    // `neutral_tone_with_five=true`, `strict_initial=false` — see
+    // `src/pinyin/mod.rs:103-105`). Output is byte-identical to
+    // `format_syllable_with` under the flipped flag value.
+
+    /// Plain with `v_to_u=true`: ü→u:. Mirrors
+    /// `src/pinyin/mod.rs:1240,1321` (`Plain` + `push_vowel_plainstyle`).
+    pub fn to_plain_vtou(syl: &str) -> String {
+        strip_plain_keep_umlaut_with(syl, true)
+    }
+
+    /// Initial with `strict_initial=true`: y/w syllables return "".
+    /// Mirrors `src/pinyin/mod.rs:1242-1248`.
+    pub fn to_initial_strict(syl: &str) -> String {
+        if is_semivowel_initial(syl) {
+            String::new()
+        } else {
+            extract_initial(syl).to_owned()
+        }
+    }
+
+    /// FirstLetter with `strict_initial=true`: y/w syllables return "".
+    /// Mirrors `src/pinyin/mod.rs:1250-1260`.
+    pub fn to_first_letter_strict(syl: &str) -> String {
+        if is_semivowel_initial(syl) {
+            String::new()
+        } else {
+            syl.chars()
+                .next()
+                .and_then(|c| build_strip_tone(c).map(|base| base.to_string()))
+                .unwrap_or_default()
+        }
+    }
+
+    /// ToneNumber with `neutral_tone_with_five=false`: omit trailing digit
+    /// on neutral-tone syllables. Mirrors `src/pinyin/mod.rs:1193-1200`.
+    pub fn to_tone_number_neutral5(syl: &str) -> String {
+        let (plain, tone) = strip_plain_and_tone_numstyle(syl);
+        let mut result = plain;
+        if tone != 5 {
+            result.push(char::from(b'0' + tone));
+        }
+        result
+    }
+
+    /// ToneNumberInline with `neutral_tone_with_five=false`. The runtime
+    /// `ToneNumberInline` branch at `src/pinyin/mod.rs:1202-1238` never
+    /// emits a digit for neutral tones (regardless of the flag), so this
+    /// variant is byte-identical to `to_tone_number_inline` under default
+    /// options. Emitted for dispatch symmetry (§4.4): pick-the-blob at
+    /// call time without branching on the flag inside the hot loop.
+    pub fn to_tone_number_inline_neutral5(syl: &str) -> String {
+        to_tone_number_inline(syl)
+    }
+
+    // -- Bopomofo tables (verbatim from src/pinyin/mod.rs) --------------------
+
+    fn initial_to_bopomofo(initial: &str) -> &'static str {
+        match initial {
+            "b" => "ㄅ",
+            "p" => "ㄆ",
+            "m" => "ㄇ",
+            "f" => "ㄈ",
+            "d" => "ㄉ",
+            "t" => "ㄊ",
+            "n" => "ㄋ",
+            "l" => "ㄌ",
+            "g" => "ㄍ",
+            "k" => "ㄎ",
+            "h" => "ㄏ",
+            "j" => "ㄐ",
+            "q" => "ㄑ",
+            "x" => "ㄒ",
+            "zh" => "ㄓ",
+            "ch" => "ㄔ",
+            "sh" => "ㄕ",
+            "r" => "ㄖ",
+            "z" => "ㄗ",
+            "c" => "ㄘ",
+            "s" => "ㄙ",
+            _ => "",
+        }
+    }
+
+    fn final_to_bopomofo(final_part: &str) -> &'static str {
+        match final_part {
+            "a" => "ㄚ",
+            "o" => "ㄛ",
+            "e" => "ㄜ",
+            "ê" => "ㄝ",
+            "ai" => "ㄞ",
+            "ei" => "ㄟ",
+            "ao" => "ㄠ",
+            "ou" => "ㄡ",
+            "an" => "ㄢ",
+            "en" => "ㄣ",
+            "ang" => "ㄤ",
+            "eng" => "ㄥ",
+            "er" => "ㄦ",
+            "i" => "ㄧ",
+            "u" => "ㄨ",
+            "ü" => "ㄩ",
+            "ia" => "ㄧㄚ",
+            "ie" => "ㄧㄝ",
+            "iao" => "ㄧㄠ",
+            "iu" => "ㄧㄡ",
+            "iou" => "ㄧㄡ",
+            "ian" => "ㄧㄢ",
+            "in" => "ㄧㄣ",
+            "iang" => "ㄧㄤ",
+            "ing" => "ㄧㄥ",
+            "ua" => "ㄨㄚ",
+            "uo" => "ㄨㄛ",
+            "uai" => "ㄨㄞ",
+            "ui" => "ㄨㄟ",
+            "uei" => "ㄨㄟ",
+            "uan" => "ㄨㄢ",
+            "un" => "ㄨㄣ",
+            "uen" => "ㄨㄣ",
+            "uang" => "ㄨㄤ",
+            "ueng" => "ㄨㄥ",
+            "ong" => "ㄨㄥ",
+            "üe" => "ㄩㄝ",
+            "üan" => "ㄩㄢ",
+            "ün" => "ㄩㄣ",
+            "iong" => "ㄩㄥ",
+            _ => "",
+        }
+    }
+
+    fn tone_to_bopomofo_suffix(tone: u8) -> &'static str {
+        match tone {
+            1 => "",
+            2 => "ˊ",
+            3 => "ˇ",
+            4 => "ˋ",
+            _ => "",
+        }
+    }
+
+    fn apply_bopomofo_tone(body: &str, tone: u8) -> String {
+        if tone == 5 {
+            let mut s = String::with_capacity(body.len() + 3);
+            s.push('˙');
+            s.push_str(body);
+            s
+        } else {
+            let mut s = String::with_capacity(body.len() + 2);
+            s.push_str(body);
+            s.push_str(tone_to_bopomofo_suffix(tone));
+            s
+        }
+    }
+
+    fn normalise_yw(s: &str) -> String {
+        match s {
+            "yi" => "i".into(),
+            "ya" => "ia".into(),
+            "ye" => "ie".into(),
+            "yao" => "iao".into(),
+            "you" => "iu".into(),
+            "yan" => "ian".into(),
+            "yin" => "in".into(),
+            "yang" => "iang".into(),
+            "ying" => "ing".into(),
+            "yong" => "iong".into(),
+            "yu" => "ü".into(),
+            "yue" => "üe".into(),
+            "yuan" => "üan".into(),
+            "yun" => "ün".into(),
+            "wu" => "u".into(),
+            "wa" => "ua".into(),
+            "wo" => "uo".into(),
+            "wai" => "uai".into(),
+            "wei" => "ui".into(),
+            "wan" => "uan".into(),
+            "wen" => "un".into(),
+            "wang" => "uang".into(),
+            "weng" => "ueng".into(),
+            _ => s.to_string(),
+        }
+    }
+
+    fn split_initial_final(s: &str) -> (&str, &str) {
+        let initial = extract_initial(s);
+        (initial, &s[initial.len()..])
+    }
+
+    fn promote_u_to_umlaut(final_part: &str) -> String {
+        let mut chars = final_part.chars();
+        let mut out = String::with_capacity(final_part.len() + 2);
+        if let Some(first) = chars.next() {
+            if first == 'u' {
+                out.push('ü');
+            } else {
+                out.push(first);
+            }
+        }
+        for c in chars {
+            out.push(c);
+        }
+        out
+    }
+
+    pub fn to_bopomofo(syllable: &str) -> String {
+        if syllable.is_empty() {
+            return String::new();
+        }
+        let (plain_syllable, tone) = strip_plain_and_tone_numstyle(syllable);
+        // plain_syllable has ü rendered as 'v' (numstyle default). Re-normalise
+        // back to 'ü' for the bopomofo lookup tables.
+        let plain_syllable: String = plain_syllable
+            .chars()
+            .map(|c| if c == 'v' { 'ü' } else { c })
+            .collect();
+
+        // Apical cases: map directly to the initial bopomofo symbol.
+        match plain_syllable.as_str() {
+            "zhi" => return apply_bopomofo_tone("ㄓ", tone),
+            "chi" => return apply_bopomofo_tone("ㄔ", tone),
+            "shi" => return apply_bopomofo_tone("ㄕ", tone),
+            "ri" => return apply_bopomofo_tone("ㄖ", tone),
+            "zi" => return apply_bopomofo_tone("ㄗ", tone),
+            "ci" => return apply_bopomofo_tone("ㄘ", tone),
+            "si" => return apply_bopomofo_tone("ㄙ", tone),
+            "er" => return apply_bopomofo_tone("ㄦ", tone),
+            _ => {},
+        }
+
+        let normalised = normalise_yw(&plain_syllable);
+        let (initial_part, final_part) = split_initial_final(&normalised);
+
+        let initial_bpm = if initial_part.is_empty() {
+            ""
+        } else {
+            initial_to_bopomofo(initial_part)
+        };
+
+        let final_part_adjusted: String = if matches!(initial_part, "j" | "q" | "x") {
+            promote_u_to_umlaut(final_part)
+        } else {
+            final_part.to_string()
+        };
+
+        let final_bpm = final_to_bopomofo(&final_part_adjusted);
+
+        if (!initial_part.is_empty() && initial_bpm.is_empty())
+            || (!final_part_adjusted.is_empty() && final_bpm.is_empty())
+        {
+            return syllable.to_owned();
+        }
+
+        let mut body = String::with_capacity(initial_bpm.len() + final_bpm.len() + 2);
+        body.push_str(initial_bpm);
+        body.push_str(final_bpm);
+        apply_bopomofo_tone(&body, tone)
+    }
+
+    pub fn to_bopomofo_first(syllable: &str) -> String {
+        let bpm = to_bopomofo(syllable);
+        let trimmed = bpm.trim_start_matches('˙');
+        trimmed
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_default()
     }
 }
 
@@ -765,6 +1390,176 @@ fn generate_dict_data_rs(
     write_bin("pinyin_phrase_data.bin", &pinyin_phrases.phrase_data);
     write_bin("hmm.bin", hmm_blob);
 
+    // -- Task 18: heteronym codepoint → syllable-index lookup tables ---------
+    //
+    // Three parallel blobs enable O(log N) polyphonic lookup at runtime
+    // (replacing the O(N) `syllables.iter().find(...)` scan that was in the
+    // convert_raw / convert_tonemark_borrowed hot paths).
+    //
+    //   * `heteronym_codepoints.bin` — `[u32]`, length N, sorted ascending.
+    //   * `heteronym_offsets.bin`    — `[u32]`, length N+1, offset into
+    //                                   `heteronym_indices`. `offsets[0] = 0`
+    //                                   and `offsets[N] = indices.len()`.
+    //   * `heteronym_indices.bin`    — `[u16]`, flat concatenation of every
+    //                                   codepoint's syllable-index list in
+    //                                   `heteronym_codepoints` order.
+    //
+    // Lookup: binary-search `codepoints` for `cp`; on hit at slot `k`, return
+    // `indices[offsets[k]..offsets[k+1]]`. Miss returns `&[]`.
+    write_u32_blob(
+        out_dir,
+        "heteronym_codepoints",
+        &pinyin_chars.heteronym_codepoints,
+    )
+    .expect("cannot write heteronym_codepoints blob");
+    write_u32_blob(
+        out_dir,
+        "heteronym_offsets",
+        &pinyin_chars.heteronym_offsets,
+    )
+    .expect("cannot write heteronym_offsets blob");
+    write_u16_blob(
+        out_dir,
+        "heteronym_indices",
+        &pinyin_chars.heteronym_indices,
+    )
+    .expect("cannot write heteronym_indices blob");
+
+    // -- Task 3 + Task 4: plain + tones + 9 other style tables ---------------
+    //
+    // Derive parallel arrays from `syllables`:
+    //   * `syllables_plain`:              default-Plain form (ü preserved).
+    //   * `syllable_tones`:               1..=4 / 5 per syllable.
+    //   * 9 additional style tables (Task 4) one per non-ToneMark style,
+    //     each under default `PinyinOptions`.
+    //
+    // Flag-variant blobs (v_to_u, strict_initial, neutral_tone_with_five)
+    // are Task 5's job. Bopomofo conversion duplicates the runtime tables
+    // in `src/pinyin/mod.rs` — deliberate per design §4.1; removed by
+    // Task 23 once all runtime call sites migrate.
+    let plain: Vec<String> = syllables.iter().map(|s| strip_tone_marks(s)).collect();
+    let plain_refs: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let (plain_offs, plain_bytes) = build_offset_blob(&plain_refs);
+    write_blob(out_dir, "syllables_plain", &plain_offs, &plain_bytes)
+        .expect("cannot write syllables_plain blob");
+
+    let tones: Vec<u8> = syllables.iter().map(|s| syllable_tone(s)).collect();
+    write_u8_blob(out_dir, "syllable_tones", &tones).expect("cannot write syllable_tones blob");
+
+    // Emit the 9 remaining non-ToneMark style tables.
+    let emit_style = |name: &str, values: Vec<String>| {
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let (offs, bytes) = build_offset_blob(&refs);
+        write_blob(out_dir, name, &offs, &bytes)
+            .unwrap_or_else(|e| panic!("cannot write {name} blob: {e}"));
+    };
+
+    emit_style(
+        "syllables_initial",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_initial(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_first_letter",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_first_letter(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_final",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_final(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_final_plain",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_final_plain(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_final_tone_number",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_final_tone_number(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_tone_number",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_tone_number_inline",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number_inline(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_bopomofo",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_bopomofo(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_bopomofo_first",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_bopomofo_first(s))
+            .collect(),
+    );
+
+    // -- Task 5: 5 flag-variant style tables ---------------------------------
+    //
+    // Each blob stores the transform under the **non-default** setting of
+    // one `PinyinOptions` flag (see design §4.4). Dispatch (Task 6) picks
+    // between the default and flag blob at call time — no per-syllable
+    // branching inside the hot loop.
+    emit_style(
+        "syllables_plain_vtou",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_plain_vtou(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_initial_strict",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_initial_strict(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_first_letter_strict",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_first_letter_strict(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_tone_number_neutral5",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number_neutral5(s))
+            .collect(),
+    );
+    emit_style(
+        "syllables_tone_number_inline_neutral5",
+        syllables
+            .iter()
+            .map(|s| style_transforms::to_tone_number_inline_neutral5(s))
+            .collect(),
+    );
+
     // Generate dict_data.rs.
     let rs_path = out_dir.join("dict_data.rs");
     let mut f = fs::File::create(&rs_path)
@@ -933,8 +1728,6 @@ fn generate_dict_data_rs(
 
     let hmm = parse_hmm(HMM_DATA_BYTES);
 
-    let syllables: Vec<String> = SYLLABLE_LIST.iter().map(|s| s.to_string()).collect();
-
     DictData {{
         seg_trie,
         st_phrase_trie,
@@ -946,7 +1739,7 @@ fn generate_dict_data_rs(
         pinyin_char_table,
         hmm,
         total_freq: TOTAL_FREQ,
-        syllables,
+        syllables: SYLLABLE_LIST,
         st_string_table: ST_STRING_TABLE_DATA_BYTES,
         ts_string_table: TS_STRING_TABLE_DATA_BYTES,
         pinyin_phrase_data: PINYIN_PHRASE_DATA_BYTES,
@@ -960,24 +1753,73 @@ fn generate_dict_data_rs(
 // Verification
 // ============================================================================
 
+/// Filenames of the v0.3.0 pinyin style blob pair outputs (offsets + bytes) and
+/// the shared tone table. Single source of truth shared by `verify_output` and
+/// `enforce_pinyin_budget` so the budget check stays in sync when new styles
+/// are added. See design doc §4.1 (400 KiB growth budget).
+const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
+    "syllable_tones.bin",
+    "syllables_plain_offsets.bin",
+    "syllables_plain_bytes.bin",
+    "syllables_initial_offsets.bin",
+    "syllables_initial_bytes.bin",
+    "syllables_first_letter_offsets.bin",
+    "syllables_first_letter_bytes.bin",
+    "syllables_final_offsets.bin",
+    "syllables_final_bytes.bin",
+    "syllables_final_plain_offsets.bin",
+    "syllables_final_plain_bytes.bin",
+    "syllables_final_tone_number_offsets.bin",
+    "syllables_final_tone_number_bytes.bin",
+    "syllables_tone_number_offsets.bin",
+    "syllables_tone_number_bytes.bin",
+    "syllables_tone_number_inline_offsets.bin",
+    "syllables_tone_number_inline_bytes.bin",
+    "syllables_bopomofo_offsets.bin",
+    "syllables_bopomofo_bytes.bin",
+    "syllables_bopomofo_first_offsets.bin",
+    "syllables_bopomofo_first_bytes.bin",
+    "syllables_plain_vtou_offsets.bin",
+    "syllables_plain_vtou_bytes.bin",
+    "syllables_initial_strict_offsets.bin",
+    "syllables_initial_strict_bytes.bin",
+    "syllables_first_letter_strict_offsets.bin",
+    "syllables_first_letter_strict_bytes.bin",
+    "syllables_tone_number_neutral5_offsets.bin",
+    "syllables_tone_number_neutral5_bytes.bin",
+    "syllables_tone_number_inline_neutral5_offsets.bin",
+    "syllables_tone_number_inline_neutral5_bytes.bin",
+    // -- Task 18: heteronym codepoint → indices table ------------------------
+    "heteronym_codepoints.bin",
+    "heteronym_offsets.bin",
+    "heteronym_indices.bin",
+];
+
+/// Non-pinyin-style output files covered by `verify_output` (pre-existing dict
+/// blobs + the generated Rust source). Not subject to the pinyin growth
+/// budget.
+const OTHER_OUTPUT_FILES: &[&str] = &[
+    "seg_trie.bin",
+    "st_char_table.bin",
+    "st_phrase_trie.bin",
+    "st_string_table.bin",
+    "ts_char_table.bin",
+    "ts_phrase_trie.bin",
+    "ts_string_table.bin",
+    "pinyin_char_table.bin",
+    "pinyin_char_trie.bin",
+    "pinyin_phrase_trie.bin",
+    "pinyin_phrase_data.bin",
+    "hmm.bin",
+    "dict_data.rs",
+];
+
 fn verify_output(out_dir: &Path) {
     // Verify all expected binary files exist and are non-empty.
-    let files = [
-        "seg_trie.bin",
-        "st_char_table.bin",
-        "st_phrase_trie.bin",
-        "st_string_table.bin",
-        "ts_char_table.bin",
-        "ts_phrase_trie.bin",
-        "ts_string_table.bin",
-        "pinyin_char_table.bin",
-        "pinyin_char_trie.bin",
-        "pinyin_phrase_trie.bin",
-        "pinyin_phrase_data.bin",
-        "hmm.bin",
-        "dict_data.rs",
-    ];
-    for name in &files {
+    for name in OTHER_OUTPUT_FILES
+        .iter()
+        .chain(PINYIN_STYLE_BLOB_NAMES.iter())
+    {
         let path = out_dir.join(name);
         let meta = fs::metadata(&path)
             .unwrap_or_else(|e| panic!("missing output file {}: {}", path.display(), e));
@@ -1040,6 +1882,50 @@ fn verify_output(out_dir: &Path) {
     }
 }
 
+/// Enforce the 400 KiB growth budget for the v0.3.0 pinyin style tables.
+///
+/// Sums the on-disk size of every blob in `PINYIN_STYLE_BLOB_NAMES` and panics
+/// if the total exceeds `PINYIN_BLOB_BUDGET`. Emits a `cargo:warning` with the
+/// measured total, headroom, and percentage used so drift is visible in every
+/// build. Design budget: §4.1.
+fn enforce_pinyin_budget(out_dir: &Path) {
+    const PINYIN_BLOB_BUDGET: usize = 400 * 1024;
+
+    let sizes: Vec<(&&str, usize)> = PINYIN_STYLE_BLOB_NAMES
+        .iter()
+        .map(|name| {
+            let path = out_dir.join(name);
+            let bytes = fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("missing pinyin blob {}: {}", path.display(), e))
+                .len() as usize;
+            (name, bytes)
+        })
+        .collect();
+    let total: usize = sizes.iter().map(|(_, b)| *b).sum();
+
+    if total > PINYIN_BLOB_BUDGET {
+        let mut sorted = sizes.clone();
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
+        let breakdown: String = sorted
+            .iter()
+            .map(|(name, bytes)| format!("  {name}: {bytes} bytes"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!(
+            "pinyin style blobs = {total} bytes, over budget {PINYIN_BLOB_BUDGET} bytes \
+             (overage {overage} bytes)\nper-blob breakdown (largest first):\n{breakdown}",
+            overage = total - PINYIN_BLOB_BUDGET,
+        );
+    }
+
+    let pct = (total * 100) / PINYIN_BLOB_BUDGET;
+    let headroom = PINYIN_BLOB_BUDGET - total;
+    println!(
+        "cargo:warning=pinyin style blobs: {total} bytes ({pct}% of {PINYIN_BLOB_BUDGET} budget, \
+         {headroom} bytes free)"
+    );
+}
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -1088,4 +1974,5 @@ fn main() {
 
     // Post-generation integrity checks.
     verify_output(&out_dir);
+    enforce_pinyin_budget(&out_dir);
 }

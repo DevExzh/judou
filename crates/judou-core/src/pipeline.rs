@@ -6,6 +6,7 @@
 //! single builder pattern. Each operation is optional.
 
 use core::ops::Range;
+use std::borrow::Cow;
 
 use crate::convert::{ConvertDirection, Converter};
 use crate::dict::DictData;
@@ -189,7 +190,7 @@ impl<'a> PipelineBuilder<'a> {
             } else {
                 None
             };
-            let pinyin: Option<Vec<String>> = config.pinyin.map(|_| Vec::new());
+            let pinyin: Option<Vec<Cow<'static, str>>> = config.pinyin.map(|_| Vec::new());
 
             return PipelineResult {
                 input,
@@ -238,7 +239,7 @@ impl<'a> PipelineBuilder<'a> {
         };
 
         // Phase 3: Pinyin (using pre-scanned chunks + optional word boundaries).
-        let pinyin: Option<Vec<String>> = config.pinyin.map(|style| {
+        let pinyin: Option<Vec<Cow<'static, str>>> = config.pinyin.map(|style| {
             let s = scan.as_ref().unwrap();
             PinyinConverter::new(dict).convert_prescan(
                 input,
@@ -268,7 +269,7 @@ pub struct PipelineResult<'a> {
     input: &'a str,
     segments: Option<Vec<Range<usize>>>,
     converted: Option<String>,
-    pinyin: Option<Vec<String>>,
+    pinyin: Option<Vec<Cow<'static, str>>>,
     pinyin_style: Option<PinyinStyle>,
 }
 
@@ -290,8 +291,10 @@ impl<'a> PipelineResult<'a> {
         self.converted.as_deref()
     }
 
-    /// Returns pinyin strings if pinyin was requested.
-    pub fn pinyin(&self) -> Option<&[String]> {
+    /// Returns pinyin syllables if pinyin was requested. CJK syllables
+    /// are `Cow::Borrowed` from the static dictionary blob; non-CJK
+    /// passthrough characters are `Cow::Owned`.
+    pub fn pinyin(&self) -> Option<&[Cow<'static, str>]> {
         self.pinyin.as_deref()
     }
 

@@ -29,7 +29,12 @@ fn threaded_stress_matches_single_threaded() {
         .collect();
     let oracle_py: Vec<Vec<String>> = INPUTS
         .iter()
-        .map(|s| ju.pinyin(s, PinyinStyle::ToneMark))
+        .map(|s| {
+            ju.pinyin(s, PinyinStyle::ToneMark)
+                .into_iter()
+                .map(|c| c.into_owned())
+                .collect()
+        })
         .collect();
 
     let handles: Vec<_> = (0..16)

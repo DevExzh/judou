@@ -35,9 +35,9 @@ fn tokenize_parity() {
     let ju = Judou::new();
     for s in SAMPLES {
         let t = ju.tokenize(s, SegmentMode::Dag);
-        let reconstructed: String = t.iter().map(|tk| tk.text).collect();
+        let reconstructed: String = t.iter().map(|tk| tk.text.as_ref()).collect();
         for tk in &t {
-            assert_eq!(&s[tk.start..tk.end], tk.text);
+            assert_eq!(&s[tk.start..tk.end], tk.text.as_ref());
         }
         assert_eq!(reconstructed, *s);
     }

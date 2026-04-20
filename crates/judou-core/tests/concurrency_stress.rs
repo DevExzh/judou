@@ -52,12 +52,7 @@ fn stress_segment_32_threads_round_robin_modes() {
         .map(|s| {
             MODES
                 .iter()
-                .map(|&m| {
-                    ju.segment(s, m)
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect()
-                })
+                .map(|&m| ju.segment(s, m).iter().map(|x| x.to_string()).collect())
                 .collect()
         })
         .collect();
@@ -158,7 +153,7 @@ fn stress_pipeline_8_threads() {
                 .map(|x| x.to_string())
                 .collect();
             let conv = r.converted().unwrap().to_string();
-            let py: Vec<String> = r.pinyin().unwrap().to_vec();
+            let py: Vec<String> = r.pinyin().unwrap().iter().map(|c| c.to_string()).collect();
             (segs, conv, py)
         })
         .collect();
@@ -186,7 +181,8 @@ fn stress_pipeline_8_threads() {
                         .map(|x| x.to_string())
                         .collect();
                     let conv = r.converted().unwrap().to_string();
-                    let py: Vec<String> = r.pinyin().unwrap().to_vec();
+                    let py: Vec<String> =
+                        r.pinyin().unwrap().iter().map(|c| c.to_string()).collect();
                     let (eseg, econv, epy) = &oracle[idx];
                     assert_eq!(&segs, eseg, "pipeline segs mismatch tid={} i={}", tid, i);
                     assert_eq!(&conv, econv, "pipeline conv mismatch tid={} i={}", tid, i);
@@ -280,8 +276,7 @@ fn stress_panic_recovery_pool_guard_drop_sound() {
     let j_panic = Arc::clone(&ju);
     let panic_handle = thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut iter =
-                j_panic.segment_iter("我们喜欢北京烤鸭和上海小笼包", SegmentMode::Dag);
+            let mut iter = j_panic.segment_iter("我们喜欢北京烤鸭和上海小笼包", SegmentMode::Dag);
             let _ = iter.next();
             panic!("simulated panic with live pool guard");
         }));

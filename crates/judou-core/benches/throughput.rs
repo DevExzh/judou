@@ -5,7 +5,7 @@
 //!
 //! All benchmarks use 1 MB+ inputs to amortize dictionary initialisation.
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
 use judou_core::simd::{self, scalar};
 use judou_core::{Judou, PinyinStyle, SegmentMode};
@@ -300,6 +300,55 @@ fn bench_segment_threaded(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
+//  v0.3 per-style pinyin sweep + ref vs owned zero-alloc
+// ---------------------------------------------------------------------------
+
+fn bench_pinyin_all_styles(c: &mut Criterion) {
+    let ju = Judou::new();
+    let input = make_pure_cjk();
+    let mut g = c.benchmark_group("pinyin/styles_cjk_1MiB");
+    g.throughput(Throughput::Bytes(input.len() as u64));
+    for &style in &[
+        PinyinStyle::Plain,
+        PinyinStyle::ToneMark,
+        PinyinStyle::ToneNumber,
+        PinyinStyle::ToneNumberInline,
+        PinyinStyle::Initial,
+        PinyinStyle::FirstLetter,
+        PinyinStyle::Final,
+        PinyinStyle::FinalPlain,
+        PinyinStyle::FinalToneNumber,
+        PinyinStyle::Bopomofo,
+        PinyinStyle::BopomofoFirst,
+    ] {
+        g.bench_function(format!("{style:?}"), |b| {
+            b.iter(|| {
+                black_box(ju.pinyin(black_box(&input), style));
+            })
+        });
+    }
+    g.finish();
+}
+
+fn bench_pinyin_ref_zero_alloc(c: &mut Criterion) {
+    let ju = Judou::new();
+    let input = make_pure_cjk();
+    let mut g = c.benchmark_group("pinyin/ref_vs_owned_1MiB");
+    g.throughput(Throughput::Bytes(input.len() as u64));
+    g.bench_function("tonemark_ref", |b| {
+        b.iter(|| {
+            black_box(ju.pinyin_ref(black_box(&input), PinyinStyle::ToneMark));
+        })
+    });
+    g.bench_function("tonemark_owned", |b| {
+        b.iter(|| {
+            black_box(ju.pinyin(black_box(&input), PinyinStyle::ToneMark));
+        })
+    });
+    g.finish();
+}
+
+// ---------------------------------------------------------------------------
 //  Criterion harness
 // ---------------------------------------------------------------------------
 
@@ -312,5 +361,7 @@ criterion_group!(
     bench_simd,
     bench_pinyin_vs_pinyin_ref,
     bench_segment_threaded,
+    bench_pinyin_all_styles,
+    bench_pinyin_ref_zero_alloc,
 );
 criterion_main!(benches);

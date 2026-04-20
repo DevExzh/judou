@@ -58,7 +58,10 @@ fn exercise_all(ju: &Judou, input: &str, label: &str) {
             "[{label}] tokenize_iter len != tokenize for {mode:?}"
         );
         for (a, b) in lazy_tok.iter().zip(toks.iter()) {
-            assert_eq!((a.text, a.start, a.end), (b.text, b.start, b.end));
+            assert_eq!(
+                (a.text.as_ref(), a.start, a.end),
+                (b.text.as_ref(), b.start, b.end)
+            );
         }
     }
     for &style in STYLES {
@@ -72,7 +75,7 @@ fn exercise_all(ju: &Judou, input: &str, label: &str) {
             },
         );
     }
-    let _h = ju.pinyin_heteronym(input);
+    let _h = ju.pinyin_heteronym(input, PinyinStyle::ToneMark);
     for &style in STYLES {
         let _h = ju.pinyin_heteronym_with(
             input,
@@ -190,10 +193,7 @@ fn byte_offset_correctness_all_modes() {
                 // CutForSearch intentionally emits overlapping sub-tokens
                 // alongside full words; skip strict ordering for it.
                 if mode != SegmentMode::CutForSearch {
-                    assert!(
-                        t.start >= prev_end,
-                        "tokens overlap/unordered in {mode:?}"
-                    );
+                    assert!(t.start >= prev_end, "tokens overlap/unordered in {mode:?}");
                     prev_end = t.end;
                 }
             }
@@ -220,7 +220,7 @@ fn iterator_parity_all_modes() {
 fn heteronym_non_polyphonic_shape() {
     let ju = Judou::new();
     let input = "天气好";
-    let het = ju.pinyin_heteronym(input);
+    let het = ju.pinyin_heteronym(input, PinyinStyle::ToneMark);
     let cjk_count = input.chars().filter(|c| (*c as u32) >= 0x4E00).count();
     assert_eq!(het.len(), cjk_count, "heteronym row count mismatch");
     for row in &het {
@@ -231,7 +231,7 @@ fn heteronym_non_polyphonic_shape() {
 #[test]
 fn heteronym_includes_polyphone_readings() {
     let ju = Judou::new();
-    let het = ju.pinyin_heteronym("行");
+    let het = ju.pinyin_heteronym("行", PinyinStyle::ToneMark);
     assert_eq!(het.len(), 1);
     assert!(!het[0].is_empty());
 }
@@ -245,9 +245,7 @@ fn simplified_traditional_round_trip_informational() {
         let t = ju.to_traditional(s);
         let back = ju.to_simplified(&t);
         if back != s {
-            eprintln!(
-                "[info] round-trip diverged for {s:?}: -> trad {t:?} -> simp {back:?}"
-            );
+            eprintln!("[info] round-trip diverged for {s:?}: -> trad {t:?} -> simp {back:?}");
         }
         assert!(!t.is_empty());
         assert!(!back.is_empty());

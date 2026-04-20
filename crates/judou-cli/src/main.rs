@@ -2,6 +2,7 @@
 
 //! `judou` CLI -- command-line interface for Chinese text processing.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 
@@ -157,7 +158,7 @@ struct PipelineOutput {
     converted: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pinyin: Option<Vec<String>>,
+    pinyin: Option<Vec<Cow<'static, str>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -245,10 +246,16 @@ fn main() -> io::Result<()> {
             let reader = open_input(&io_args.input)?;
             let writer = open_output(&io_args.output)?;
             if heteronym {
+                let py_style = style.to_style();
                 process_lines(reader, writer, |line| {
-                    ju.pinyin_heteronym(line)
+                    ju.pinyin_heteronym(line, py_style)
                         .into_iter()
-                        .map(|alts| alts.join(","))
+                        .map(|alts| {
+                            alts.iter()
+                                .map(|c| c.as_ref())
+                                .collect::<Vec<&str>>()
+                                .join(",")
+                        })
                         .collect::<Vec<_>>()
                         .join(" ")
                 })?;
@@ -311,7 +318,12 @@ fn main() -> io::Result<()> {
                         parts.push(format!("converted: {conv}"));
                     }
                     if let Some(py) = result.pinyin() {
-                        parts.push(format!("pinyin: {}", py.join(" ")));
+                        let joined = py
+                            .iter()
+                            .map(|c| c.as_ref())
+                            .collect::<Vec<&str>>()
+                            .join(" ");
+                        parts.push(format!("pinyin: {joined}"));
                     }
 
                     parts.join("\n")
