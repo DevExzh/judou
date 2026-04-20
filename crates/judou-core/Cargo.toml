@@ -17,6 +17,11 @@ serde_json = "1"
 [features]
 default = []
 serde = ["dep:serde"]
+# Exposes internal hooks (e.g. the baked Stage-2 Plain tables via
+# `pinyin::plain_borrowed::__test_hooks`) so integration tests can
+# re-verify spec §6.3 invariants at runtime. Not intended for
+# production use.
+test-hooks = []
 
 [[bench]]
 name = "throughput"

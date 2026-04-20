@@ -171,3 +171,13 @@ pub(crate) fn convert_plain_borrowed(
 
     out
 }
+
+/// Test-only surface re-exporting the baked Stage-2 Plain tables so
+/// integration tests (see `tests/plain_tables_invariants.rs`) can
+/// re-verify spec §6.3 invariants 1, 2, 3, 5 at runtime. Gated behind
+/// the `test-hooks` Cargo feature; the production build keeps the
+/// statics crate-private via `plain_tables`' `pub(crate)` module gate.
+#[cfg(feature = "test-hooks")]
+pub mod __test_hooks {
+    pub use crate::pinyin::plain_tables::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL};
+}

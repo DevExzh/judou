@@ -29,8 +29,15 @@ pub mod gather;
 
 pub(crate) mod tonemark_borrowed;
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod plain_borrowed;
+#[cfg(feature = "test-hooks")]
+pub mod plain_borrowed;
+
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod plain_tables;
+#[cfg(feature = "test-hooks")]
+pub mod plain_tables;
 
 pub(crate) mod format;
 pub use format::{format_syllable, format_syllable_with};
