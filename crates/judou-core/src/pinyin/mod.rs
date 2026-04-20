@@ -25,7 +25,7 @@ pub use syllable::PinyinSyllable;
 
 pub(crate) mod tables;
 
-pub(crate) mod gather;
+pub mod gather;
 
 pub(crate) mod tonemark_borrowed;
 

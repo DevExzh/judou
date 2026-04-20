@@ -129,6 +129,13 @@ fn convert_with_all_styles_minimal_alloc_after_warmup() {
             // no per-syllable allocation on top of the `convert_raw`
             // base overhead. Observed: 17.
             PinyinStyle::ToneMark => 19,
+            // Stage 1 (Task 1.3) routes Plain through
+            // `convert_raw_plain_fast_path`, which rebuilds plain
+            // strings from tone-mark via `format_syllable_with` for
+            // each syllable until Stage 2 (Task 2.5) wires the blob-pool
+            // lookup. Observed on Stage 1: 21. Budget is re-tightened
+            // in Task 2.8 (Stage 2 zero-alloc gate).
+            PinyinStyle::Plain => 23,
             // All other baked styles (including Bopomofo /
             // BopomofoFirst) share the same `convert_raw` base cost
             // plus one additional slot for the result `Vec`. Observed: 18.

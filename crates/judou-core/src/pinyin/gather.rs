@@ -578,6 +578,41 @@ pub(super) fn convert(
 // `convert_raw` / `convert_prescan` in this compilation unit.
 
 // ---------------------------------------------------------------------------
+// Stage 1 parity test helper
+// ---------------------------------------------------------------------------
+
+/// Test-only reference path: runs the pre-Stage-1 recipe (tone-mark
+/// `convert_raw` + per-syllable `format_syllable_with`) so an
+/// integration test can diff it against `convert_raw_plain_fast_path`.
+///
+/// Exposed as `#[doc(hidden)] pub` because integration tests
+/// (`crates/judou-core/tests/pinyin_plain_fast_path_parity.rs`) compile
+/// as a separate crate that only sees `pub` items, and `#[cfg(test)]`
+/// does NOT apply to the library when integration tests build it.
+/// Not part of the stable API; callers outside this crate must not
+/// depend on it.
+#[doc(hidden)]
+pub fn convert_plain_reference_for_test(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+) -> Vec<Cow<'static, str>> {
+    use super::format::format_syllable_with;
+    let plain_opts = PinyinOptions::with_style(PinyinStyle::Plain);
+    let (tone_mark_result, has_pinyin, _sandhi_indices) = convert_raw(conv, input);
+    tone_mark_result
+        .iter()
+        .zip(has_pinyin.iter())
+        .map(|(s, &is_pinyin)| -> Cow<'static, str> {
+            if is_pinyin {
+                Cow::Owned(format_syllable_with(s, &plain_opts))
+            } else {
+                s.clone()
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // convert_prescan (pipeline fusion path)
 // ---------------------------------------------------------------------------
 
