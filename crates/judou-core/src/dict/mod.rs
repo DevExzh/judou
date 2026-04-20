@@ -821,12 +821,13 @@ fn decode_phrase_starter_bitset(data: &'static [u8]) -> [u64; 328] {
         "pinyin_phrase_starter_bitset blob must be exactly 328 * 8 bytes"
     );
     let mut out = [0u64; 328];
-    for i in 0..328 {
+    for (i, word) in out.iter_mut().enumerate() {
         let base = i * 8;
-        out[i] = u64::from_le_bytes([
-            data[base], data[base + 1], data[base + 2], data[base + 3],
-            data[base + 4], data[base + 5], data[base + 6], data[base + 7],
-        ]);
+        *word = u64::from_le_bytes(
+            data[base..base + 8]
+                .try_into()
+                .expect("slice of 8 bytes fits into [u8; 8]"),
+        );
     }
     out
 }
