@@ -210,6 +210,19 @@ impl<'a> PinyinConverter<'a> {
     /// Same return-type note as [`Self::convert`]: CJK syllables are
     /// `Cow::Borrowed` from the static blob.
     pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
+        // Stage 1 fast path: Plain with default ü handling. Spec §7.1 +
+        // §6.3 invariant 5 allow us to skip both sandhi passes and the
+        // blob-pick step. `convert_ref_with` mirrors this for the
+        // borrowed surface in a later stage; Stage 1 only wires the
+        // owned path.
+        if opts.style == PinyinStyle::Plain
+            && !opts.v_to_u
+            && opts.neutral_tone_with_five
+            && !opts.strict_initial
+        {
+            return gather::convert_raw_plain_fast_path(self, input);
+        }
+
         let (tone_mark_result, has_pinyin, sandhi_indices) = gather::convert_raw(self, input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             return tone_mark_result;
