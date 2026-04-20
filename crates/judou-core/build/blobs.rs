@@ -83,9 +83,8 @@ fn write_u32_blob(
 }
 
 /// Write a flat `u64` blob (LE) to `{name}.bin` inside `out_dir`. Used by
-/// Stage 1's `PHRASE_STARTER_BITSET` (330-word bitset covering
+/// Stage 1's `PHRASE_STARTER_BITSET` (328-word bitset covering
 /// U+4E00..U+A000, one bit per CJK codepoint).
-#[allow(dead_code)]
 fn write_u64_blob(
     out_dir: &std::path::Path,
     name: &str,
