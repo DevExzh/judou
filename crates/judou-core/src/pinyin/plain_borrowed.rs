@@ -9,10 +9,6 @@
 //! Sandhi is skipped outright: spec §6.3 invariant 5 guarantees Plain
 //! is sandhi-invariant, enforced at build time in `write_plain_tables`.
 
-// Task 2.4 ships the module; Task 2.5 wires it into `convert_with`.
-// Until then the symbols (and the baked tables they reference) are
-// compiled but unreferenced — silence dead_code for the interim.
-#![allow(dead_code)]
 
 use super::plain_tables::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL};
 

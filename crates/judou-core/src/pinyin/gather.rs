@@ -379,6 +379,11 @@ pub(super) fn convert_raw(
 /// mandates the first two flags, but the fast path cannot honor non-default
 /// `neutral_tone_with_five` or `strict_initial` either, so the extra guards
 /// are safe (and will be relaxed as the baked Plain tables land in Stage 2).
+//
+// Task 2.5 superseded this Stage 1 fast path with the scalar direct-gather
+// module `plain_borrowed`. The function is left in place for Task 2.8 to
+// tombstone; silence dead_code until then.
+#[allow(dead_code)]
 pub(super) fn convert_raw_plain_fast_path(
     conv: &PinyinConverter<'_>,
     input: &str,
