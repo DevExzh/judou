@@ -29,6 +29,9 @@ pub mod gather;
 
 pub(crate) mod tonemark_borrowed;
 
+pub(crate) mod plain_borrowed;
+pub(crate) mod plain_tables;
+
 pub(crate) mod format;
 pub use format::{format_syllable, format_syllable_with};
 
