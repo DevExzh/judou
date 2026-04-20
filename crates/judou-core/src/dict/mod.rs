@@ -484,6 +484,15 @@ impl DictData {
             .get_or_init(|| decode_heteronym_codepoints(HETERONYM_CODEPOINTS_BYTES))
             .as_slice()
     }
+
+    /// Bit `(cp - CJK_BASE)` is set iff the pinyin phrase trie contains a
+    /// multi-character phrase starting at codepoint `cp`. Invariant 4 of
+    /// spec §6.3. Used by the Plain fast path to skip the
+    /// `longest_prefix_match` call on ~95% of characters.
+    pub fn pinyin_phrase_starter_bitset(&self) -> &'static [u64; 328] {
+        PINYIN_PHRASE_STARTER_BITSET_DECODED
+            .get_or_init(|| decode_phrase_starter_bitset(PINYIN_PHRASE_STARTER_BITSET_BYTES))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +663,22 @@ static HETERONYM_OFFSETS_BYTES: &[u8] =
 static HETERONYM_INDICES_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_indices.bin"));
 
+// -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET ---------------------------------
+//
+// 328 × u64 = 2,624-byte bitset covering U+4E00..U+A000, one bit per CJK
+// codepoint. Bit `(cp - CJK_BASE)` is set iff the pinyin phrase trie contains
+// a multi-character phrase starting at codepoint `cp` (spec §6.3 invariant 4).
+// Consumed by the Plain fast path (Task 1.3) as an O(1) phrase-trie guard.
+//
+// Size derivation: `CJK_TABLE_LEN / 64 = 0x5200 / 64 = 20_992 / 64 = 328`.
+// (Plan doc says "330" but the arithmetic is 328 — the build emitter and
+// this decoder agree on the derived value.)
+static PINYIN_PHRASE_STARTER_BITSET_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/pinyin_phrase_starter_bitset.bin"
+));
+static PINYIN_PHRASE_STARTER_BITSET_DECODED: OnceLock<[u64; 328]> = OnceLock::new();
+
 static SYLLABLES_PLAIN_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_INITIAL_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_FIRST_LETTER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -780,6 +805,28 @@ fn decode_heteronym_indices(data: &'static [u8]) -> Vec<u16> {
     for i in 0..n {
         let base = i * 2;
         out.push(u16::from_le_bytes([data[base], data[base + 1]]));
+    }
+    out
+}
+
+/// Decode the `pinyin_phrase_starter_bitset.bin` blob (Stage 1 Task 1.2) into
+/// a fixed-size `[u64; 328]` array. The bitset covers the CJK block
+/// U+4E00..U+A000 with one bit per codepoint: bit `(cp - CJK_BASE)` is set
+/// iff the pinyin phrase trie contains a multi-character phrase starting at
+/// codepoint `cp` (spec §6.3 invariant 4).
+fn decode_phrase_starter_bitset(data: &'static [u8]) -> [u64; 328] {
+    assert_eq!(
+        data.len(),
+        328 * 8,
+        "pinyin_phrase_starter_bitset blob must be exactly 328 * 8 bytes"
+    );
+    let mut out = [0u64; 328];
+    for i in 0..328 {
+        let base = i * 8;
+        out[i] = u64::from_le_bytes([
+            data[base], data[base + 1], data[base + 2], data[base + 3],
+            data[base + 4], data[base + 5], data[base + 6], data[base + 7],
+        ]);
     }
     out
 }
@@ -1166,6 +1213,21 @@ mod tests {
         assert!(
             !dd.heteronym_indices(last).is_empty(),
             "last codepoint {last:#X} must resolve to a non-empty reading list",
+        );
+    }
+
+    // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET spot check -------------------
+
+    #[test]
+    fn phrase_starter_bitset_matches_trie() {
+        let d = DictData::global();
+        let bitset = d.pinyin_phrase_starter_bitset();
+        // "中国" is a phrase, "中" is its starter codepoint. Bit must be set.
+        let cp = '中' as u32 - CJK_BASE;
+        assert_ne!(
+            bitset[(cp >> 6) as usize] & (1u64 << (cp & 63)),
+            0,
+            "中 must be marked as a phrase starter"
         );
     }
 }

@@ -623,6 +623,10 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
 struct PinyinPhrasesResult {
     phrase_trie_bytes: Vec<u8>,
     phrase_data: Vec<u8>,
+    /// Stage 1 Task 1.2: every key inserted into the phrase trie. Consumed
+    /// by `write_phrase_starter_bitset` to emit invariant 4 of spec §6.3
+    /// (bit set iff a multi-char phrase starts at the given codepoint).
+    phrase_keys: Vec<Vec<u8>>,
 }
 
 fn build_pinyin_phrases(
@@ -635,6 +639,7 @@ fn build_pinyin_phrases(
 
     let mut phrase_data: Vec<u8> = Vec::new();
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut phrase_keys: Vec<Vec<u8>> = Vec::new();
 
     for line in content.lines() {
         let line = line.trim();
@@ -658,7 +663,9 @@ fn build_pinyin_phrases(
             phrase_data.extend_from_slice(&idx.to_le_bytes());
         }
 
-        entries.push((phrase.as_bytes().to_vec(), offset.to_le_bytes().to_vec()));
+        let key_bytes = phrase.as_bytes().to_vec();
+        phrase_keys.push(key_bytes.clone());
+        entries.push((key_bytes, offset.to_le_bytes().to_vec()));
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -684,7 +691,46 @@ fn build_pinyin_phrases(
     PinyinPhrasesResult {
         phrase_trie_bytes,
         phrase_data,
+        phrase_keys,
     }
+}
+
+// -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET emitter -------------------------
+//
+// Emit a 330-word (2,640-byte) bitset over the CJK block U+4E00..U+A000. For
+// each multi-character phrase key in the pinyin phrase trie, set the bit at
+// `(first_codepoint - CJK_BASE)`. Consumed at runtime by the Plain fast path
+// (Task 1.3) as an O(1) guard that short-circuits the phrase-trie
+// `longest_prefix_match` on ~95% of codepoints.
+//
+// Governing correctness requirement: spec §6.3 invariant 4. The build-time
+// emitter here is the single source of truth; `dict/mod.rs` just decodes.
+
+const PHRASE_STARTER_BITSET_WORDS: usize = CJK_TABLE_LEN / 64; // 0x5200 / 64 == 330
+
+fn write_phrase_starter_bitset(out_dir: &Path, phrase_keys: &[Vec<u8>]) {
+    let mut bits = vec![0u64; PHRASE_STARTER_BITSET_WORDS];
+    for key in phrase_keys {
+        let s = std::str::from_utf8(key).expect("phrase key must be UTF-8");
+        // Invariant 4: only multi-char phrase keys set a starter bit.
+        // The single-char `pinyin_char_trie` is out of scope here —
+        // its bit would cost the fast path a trie probe on every
+        // monophonic codepoint.
+        if s.chars().count() < 2 {
+            continue;
+        }
+        let first_cp = s.chars().next().unwrap() as u32;
+        if first_cp < CJK_BASE {
+            continue;
+        }
+        let off = (first_cp - CJK_BASE) as usize;
+        if off >= CJK_TABLE_LEN {
+            continue;
+        }
+        bits[off >> 6] |= 1u64 << (off & 63);
+    }
+    write_u64_blob(out_dir, "pinyin_phrase_starter_bitset", &bits)
+        .expect("cannot write pinyin_phrase_starter_bitset blob");
 }
 
 // -- Style-transform helpers (Task 3; Task 4 will extend) --------------------
@@ -1390,6 +1436,13 @@ fn generate_dict_data_rs(
     write_bin("pinyin_phrase_data.bin", &pinyin_phrases.phrase_data);
     write_bin("hmm.bin", hmm_blob);
 
+    // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET -----------------------------
+    //
+    // 330 × u64 = 2,640 bytes. Bit `(cp - CJK_BASE)` is set iff the pinyin
+    // phrase trie contains a multi-char phrase starting at codepoint `cp`.
+    // Consumed by the Plain fast path (Task 1.3) as an O(1) phrase-trie guard.
+    write_phrase_starter_bitset(out_dir, &pinyin_phrases.phrase_keys);
+
     // -- Task 18: heteronym codepoint → syllable-index lookup tables ---------
     //
     // Three parallel blobs enable O(log N) polyphonic lookup at runtime
@@ -1793,6 +1846,8 @@ const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
     "heteronym_codepoints.bin",
     "heteronym_offsets.bin",
     "heteronym_indices.bin",
+    // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET (330 × u64 = 2,640 bytes) ---
+    "pinyin_phrase_starter_bitset.bin",
 ];
 
 /// Non-pinyin-style output files covered by `verify_output` (pre-existing dict
