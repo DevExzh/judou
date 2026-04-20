@@ -9,7 +9,6 @@
 //! Sandhi is skipped outright: spec §6.3 invariant 5 guarantees Plain
 //! is sandhi-invariant, enforced at build time in `write_plain_tables`.
 
-
 use super::plain_tables::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL};
 
 use super::format::format_syllable_with;
@@ -100,8 +99,7 @@ pub(crate) fn convert_plain_borrowed(
         // so that `银行` resolves to ["yin", "hang"] rather than
         // defaulting each char independently.
         let tail = &bytes[pos..];
-        if let Some((matched_len, value_bytes)) =
-            conv.phrase_trie.longest_prefix_match(tail)
+        if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
             && matched_len > ch_len
         {
             debug_assert!(

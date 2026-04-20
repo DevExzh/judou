@@ -1,3 +1,4 @@
+#![cfg(feature = "test-hooks")]
 //! Stage 2 invariants gate (spec §6.3 nos. 1, 2, 3, 5).
 //!
 //! The same invariants are enforced at build time inside
@@ -13,9 +14,7 @@ use judou_core::{
     PinyinOptions, PinyinStyle,
     dict::DictData,
     pinyin::format_syllable_with,
-    pinyin::plain_borrowed::__test_hooks::{
-        PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL,
-    },
+    pinyin::plain_borrowed::__test_hooks::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL},
 };
 
 const CJK_BASE: u32 = 0x4E00;
@@ -42,7 +41,8 @@ fn invariant_1_pool_equals_plain_form() {
         let got = std::str::from_utf8(slice).expect("inv.1: pool slice not UTF-8");
         let expected = format_syllable_with(syllables[sidx as usize], &opts);
         assert_eq!(
-            got, expected,
+            got,
+            expected,
             "inv.1 violated at i={i:#X} sidx={sidx} cp={:#X}",
             CJK_BASE + i as u32
         );
