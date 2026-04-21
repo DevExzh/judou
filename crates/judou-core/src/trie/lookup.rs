@@ -281,6 +281,24 @@ impl<'a> DATrie<'a> {
         }
 
         for (i, &byte) in input.iter().enumerate() {
+            // DATrie reserves byte 0x00 as the null-child terminal encoding
+            // for "internal terminal" states (Case 2 below: a stored key
+            // whose suffix is a proper prefix of another stored key). An
+            // input byte of 0x00 must never be consumed as a real
+            // transition, otherwise a user-supplied NUL could walk into a
+            // terminal slot and cause `last_match` to be overwritten with
+            // a semantically invalid longer match (a match length not
+            // corresponding to any actually-stored key).
+            //
+            // Callers that want to support arbitrary binary keys must
+            // escape 0x00 before insertion; the phrase/char tries used by
+            // pinyin only contain CJK UTF-8 keys which never include 0x00,
+            // so breaking at NUL is always correct for them. Preserve the
+            // last valid terminal (if any) by breaking before the NUL is
+            // consumed.
+            if byte == 0 {
+                break;
+            }
             let next = self.base[state] as isize + byte as isize;
             if next < 0 || next as usize >= self.base.len() {
                 break;
