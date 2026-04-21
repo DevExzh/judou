@@ -46,6 +46,8 @@ pub(crate) mod heteronym;
 
 mod sandhi;
 
+pub(crate) mod plain_cow_writer;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 
