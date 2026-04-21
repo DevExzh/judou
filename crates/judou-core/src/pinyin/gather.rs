@@ -126,7 +126,11 @@ pub(super) fn disambiguate_phrase_indexed(
     if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
         && matched_len > 0
     {
-        let char_count = input[byte_pos..byte_pos + matched_len].chars().count();
+        debug_assert!(
+            matched_len % 3 == 0,
+            "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
+        );
+        let char_count = matched_len / 3;
         let indices = conv
             .phrase_trie
             .get_phrase_pinyin_indices(value_bytes, char_count);
@@ -230,7 +234,11 @@ pub(super) fn convert_raw(
                     conv.phrase_trie.longest_prefix_match(tail)
                     && matched_len > ch_len
                 {
-                    let char_count = input[pos..pos + matched_len].chars().count();
+                    debug_assert!(
+                        matched_len % 3 == 0,
+                        "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
+                    );
+                    let char_count = matched_len / 3;
                     let indices = conv
                         .phrase_trie
                         .get_phrase_pinyin_indices(value_bytes, char_count);
@@ -898,6 +906,7 @@ mod tests {
             syllables: SYLLABLES,
             syllable_refs: SYLLABLES,
             scratch: RefCell::new(Scratch::default()),
+            plain_fn: crate::pinyin::plain_borrowed::select_plain_fn(),
         };
         let result = disambiguate(&conv, "\u{4E2D}", 0, '\u{4E2D}');
         assert_eq!(result, "?");

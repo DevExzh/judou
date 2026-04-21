@@ -17,7 +17,28 @@ serde_json = "1"
 [features]
 default = []
 serde = ["dep:serde"]
+# Exposes internal hooks (e.g. the baked Stage-2 Plain tables via
+# `pinyin::plain_borrowed_scalar::__test_hooks`) so integration tests can
+# re-verify spec §6.3 invariants at runtime. Not intended for
+# production use.
+test-hooks = []
+# Opt-in AVX-512 Plain borrowed variant (Task 3.5, spec §5.1 / §7.3).
+# Default OFF — AVX-512 adoption is uneven on consumer x86-64-v3 hosts,
+# so the widened 32-char/iter pipeline only compiles in when explicitly
+# requested. Task 3.6's runtime dispatcher is responsible for picking
+# this variant only when `is_x86_feature_detected!` confirms the host
+# advertises avx512vl + avx512bw + avx512f + bmi2.
+plain-avx512 = []
+# Gates the Stage 4 PGO training harness bench (`benches/pgo_train.rs`).
+# Default OFF so `cargo bench` never picks it up accidentally; enabled
+# only by `scripts/build-pgo.sh` during `-Cprofile-generate` training.
+pgo-training = []
 
 [[bench]]
 name = "throughput"
 harness = false
+
+[[bench]]
+name = "pgo_train"
+harness = false
+required-features = ["pgo-training"]

@@ -281,6 +281,24 @@ impl<'a> DATrie<'a> {
         }
 
         for (i, &byte) in input.iter().enumerate() {
+            // DATrie reserves byte 0x00 as the null-child terminal encoding
+            // for "internal terminal" states (Case 2 below: a stored key
+            // whose suffix is a proper prefix of another stored key). An
+            // input byte of 0x00 must never be consumed as a real
+            // transition, otherwise a user-supplied NUL could walk into a
+            // terminal slot and cause `last_match` to be overwritten with
+            // a semantically invalid longer match (a match length not
+            // corresponding to any actually-stored key).
+            //
+            // Callers that want to support arbitrary binary keys must
+            // escape 0x00 before insertion; the phrase/char tries used by
+            // pinyin only contain CJK UTF-8 keys which never include 0x00,
+            // so breaking at NUL is always correct for them. Preserve the
+            // last valid terminal (if any) by breaking before the NUL is
+            // consumed.
+            if byte == 0 {
+                break;
+            }
             let next = self.base[state] as isize + byte as isize;
             if next < 0 || next as usize >= self.base.len() {
                 break;
@@ -454,10 +472,29 @@ impl<'a> DATrie<'a> {
         Some(u16::from_le_bytes([self.vals[pos], self.vals[pos + 1]]))
     }
 
-    /// Get syllable indices for a phrase entry.
-    pub fn get_phrase_pinyin_indices(&self, value_bytes: &[u8], expected_count: usize) -> Vec<u16> {
+    /// Borrow the raw LE-`u16` byte slice holding the syllable indices
+    /// for a phrase entry, without allocating.
+    ///
+    /// Returns `Some(slice)` where `slice.len() == count * 2` (each
+    /// syllable index is two little-endian bytes inside `self.vals`),
+    /// or `None` if `value_bytes` or the decoded offset is malformed.
+    /// The returned slice borrows from the trie's value region, whose
+    /// lifetime is tied to `&self` and ultimately to `DictData::global()`
+    /// (i.e. `'static` for the production converter).
+    ///
+    /// Used by the Stage-2 `convert_plain_borrowed_scalar` hot path to avoid
+    /// the per-match `Vec<u16>` allocation that
+    /// [`Self::get_phrase_pinyin_indices`] incurs; callers are expected
+    /// to iterate the slice two bytes at a time with
+    /// `u16::from_le_bytes`.
+    #[inline]
+    pub fn phrase_pinyin_indices_bytes(
+        &self,
+        value_bytes: &[u8],
+        expected_count: usize,
+    ) -> Option<&'a [u8]> {
         if value_bytes.len() < 4 {
-            return Vec::new();
+            return None;
         }
         let offset = u32::from_le_bytes([
             value_bytes[0],
@@ -467,18 +504,37 @@ impl<'a> DATrie<'a> {
         ]) as usize;
 
         if offset >= self.vals.len() {
-            return Vec::new();
+            return None;
         }
         let char_count = self.vals[offset] as usize;
         let count = char_count.min(expected_count);
+        let start = offset + 1;
+        let end = start + count * 2;
+        if end > self.vals.len() {
+            return None;
+        }
+        Some(&self.vals[start..end])
+    }
+
+    /// Get syllable indices for a phrase entry.
+    ///
+    /// Thin shim over [`Self::phrase_pinyin_indices_bytes`]: decodes the
+    /// borrowed LE-`u16` byte slice into an owned `Vec<u16>`. Returns an
+    /// empty `Vec` when the value region is malformed or truncated — the
+    /// same fall-through the zero-alloc reader uses, so Plain /
+    /// tone-mark / heteronym lanes all agree on truncation semantics
+    /// (treat a truncated value region as empty rather than returning a
+    /// partial prefix). In practice the baked blob's build-time
+    /// invariants make the malformed case unreachable; this keeps the
+    /// two readers consistent on defensive behaviour.
+    pub fn get_phrase_pinyin_indices(&self, value_bytes: &[u8], expected_count: usize) -> Vec<u16> {
+        let Some(slice) = self.phrase_pinyin_indices_bytes(value_bytes, expected_count) else {
+            return Vec::new();
+        };
+        let count = slice.len() / 2;
         let mut result = Vec::with_capacity(count);
-        let mut pos = offset + 1;
-        for _ in 0..count {
-            if pos + 2 > self.vals.len() {
-                break;
-            }
-            result.push(u16::from_le_bytes([self.vals[pos], self.vals[pos + 1]]));
-            pos += 2;
+        for c in slice.chunks_exact(2) {
+            result.push(u16::from_le_bytes([c[0], c[1]]));
         }
         result
     }

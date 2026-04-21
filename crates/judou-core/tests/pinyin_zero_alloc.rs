@@ -129,6 +129,16 @@ fn convert_with_all_styles_minimal_alloc_after_warmup() {
             // no per-syllable allocation on top of the `convert_raw`
             // base overhead. Observed: 17.
             PinyinStyle::ToneMark => 19,
+            // Stage 2 (Task 2.5 + 2.8) rewires Plain+!v_to_u through
+            // the scalar direct-gather `convert_plain_borrowed_scalar`, which
+            // never calls `format_syllable_with` and never runs
+            // `apply_tone_sandhi` on the hot path. The phrase-trie /
+            // polyphone slow path also borrows from
+            // `syllables_plain()` (Task 2.8) so even phrase-heavy
+            // input stays `Cow::Borrowed`. Allocations collapse to
+            // the outer result `Vec` plus a small amount of per-call
+            // phrase-trie scratch. Observed: 6.
+            PinyinStyle::Plain => 8,
             // All other baked styles (including Bopomofo /
             // BopomofoFirst) share the same `convert_raw` base cost
             // plus one additional slot for the result `Vec`. Observed: 18.

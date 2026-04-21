@@ -25,9 +25,44 @@ pub use syllable::PinyinSyllable;
 
 pub(crate) mod tables;
 
-pub(crate) mod gather;
+pub mod gather;
 
 pub(crate) mod tonemark_borrowed;
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) mod plain_borrowed_scalar;
+#[cfg(feature = "test-hooks")]
+pub mod plain_borrowed_scalar;
+
+// Task 3.4: AVX2 variant of `convert_plain_borrowed`, defined standalone
+// here. Task 3.6 wires the runtime dispatcher that selects between
+// scalar / AVX2 / AVX-512 at `convert_with` entry.
+#[cfg(all(target_arch = "x86_64", not(feature = "test-hooks")))]
+pub(crate) mod plain_borrowed_avx2;
+#[cfg(all(target_arch = "x86_64", feature = "test-hooks"))]
+pub mod plain_borrowed_avx2;
+
+// Task 3.5: AVX-512 widened (32 char/iter) variant. Feature-gated via
+// `plain-avx512` (default OFF — AVX-512 adoption is uneven on consumer
+// Zen, spec §5.1). Like plain_borrowed_avx2, the module is defined
+// standalone here; Task 3.6's runtime dispatcher wires it in.
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "plain-avx512",
+    not(feature = "test-hooks")
+))]
+pub(crate) mod plain_borrowed_avx512;
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "plain-avx512",
+    feature = "test-hooks"
+))]
+pub mod plain_borrowed_avx512;
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) mod plain_tables;
+#[cfg(feature = "test-hooks")]
+pub mod plain_tables;
 
 pub(crate) mod format;
 pub use format::{format_syllable, format_syllable_with};
@@ -35,6 +70,10 @@ pub use format::{format_syllable, format_syllable_with};
 pub(crate) mod heteronym;
 
 mod sandhi;
+
+pub(crate) mod plain_cow_writer;
+
+pub(crate) mod plain_borrowed;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -161,6 +200,7 @@ pub struct PinyinConverter<'a> {
     pub(super) syllable_refs: &'static [&'static str],
     #[allow(dead_code)]
     pub(super) scratch: RefCell<Scratch>,
+    pub(super) plain_fn: plain_borrowed::PlainFn,
 }
 
 impl<'a> PinyinConverter<'a> {
@@ -177,6 +217,7 @@ impl<'a> PinyinConverter<'a> {
             syllables,
             syllable_refs: syllables,
             scratch: RefCell::new(Scratch::default()),
+            plain_fn: plain_borrowed::select_plain_fn(),
         }
     }
 
@@ -210,6 +251,11 @@ impl<'a> PinyinConverter<'a> {
     /// Same return-type note as [`Self::convert`]: CJK syllables are
     /// `Cow::Borrowed` from the static blob.
     pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
+        // Stage 2 (spec §5.2): scalar direct-gather for Plain under default flags.
+        // All other style/flag combos stay on the Task-B/G tone-mark path below.
+        if opts.style == PinyinStyle::Plain && !opts.v_to_u {
+            return (self.plain_fn)(self, input);
+        }
         let (tone_mark_result, has_pinyin, sandhi_indices) = gather::convert_raw(self, input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             return tone_mark_result;
@@ -287,6 +333,14 @@ impl<'a> PinyinConverter<'a> {
     ) -> Vec<PinyinSyllable<'static>> {
         if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
             tonemark_borrowed::convert_tonemark_borrowed(self, input)
+        } else if matches!(opts.style, PinyinStyle::Plain) && !opts.v_to_u {
+            (self.plain_fn)(self, input)
+                .into_iter()
+                .map(|c| match c {
+                    Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
+                    Cow::Owned(s) => PinyinSyllable::owned(s),
+                })
+                .collect()
         } else {
             self.convert_with(input, opts)
                 .into_iter()

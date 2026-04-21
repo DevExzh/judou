@@ -66,6 +66,21 @@ fn write_u8_blob(
     f.sync_all()
 }
 
+/// Write a raw byte blob to `{name}.bin` inside `out_dir`. Used for the
+/// Stage 2 Plain string pool, where offsets live in a parallel `u32`
+/// table keyed by CJK codepoint instead of a dense entry index.
+#[allow(dead_code)]
+fn write_bytes_blob(
+    out_dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(out_dir.join(format!("{name}.bin")))?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
 /// Write a flat `u32` blob (LE) to `{name}.bin` inside `out_dir`. Used by
 /// Task 18's `heteronym_codepoints` + `heteronym_offsets` tables.
 #[allow(dead_code)]
@@ -73,6 +88,22 @@ fn write_u32_blob(
     out_dir: &std::path::Path,
     name: &str,
     values: &[u32],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(out_dir.join(format!("{name}.bin")))?;
+    for v in values {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    f.sync_all()
+}
+
+/// Write a flat `u64` blob (LE) to `{name}.bin` inside `out_dir`. Used by
+/// Stage 1's `PHRASE_STARTER_BITSET` (328-word bitset covering
+/// U+4E00..U+A000, one bit per CJK codepoint).
+fn write_u64_blob(
+    out_dir: &std::path::Path,
+    name: &str,
+    values: &[u64],
 ) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(out_dir.join(format!("{name}.bin")))?;

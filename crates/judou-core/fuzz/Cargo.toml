@@ -1,0 +1,24 @@
+[package]
+name = "judou-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.judou-core]
+path = ".."
+features = ["test-hooks"]
+
+[[bin]]
+name = "pinyin_plain_parity"
+path = "fuzz_targets/pinyin_plain_parity.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,17 @@
+target
+coverage
+Cargo.lock
+# Fuzz artifacts: ignore all fuzzer-produced crash/leak files by default,
+# but preserve the directory structure and allow explicit regression seeds
+# to be committed (see Task 3.8 crash-22a7c538…).
+artifacts/*
+!artifacts/pinyin_plain_parity/
+artifacts/pinyin_plain_parity/*
+!artifacts/pinyin_plain_parity/crash-22a7c538f6a47c1028c630c0f13fe16b16faca36
+# Corpus: preserve the pinyin_plain_parity seed directory but ignore
+# fuzzer-generated hash-named inputs. Only the curated seed_* files are
+# committed — libFuzzer will repopulate the corpus on first run.
+corpus/*
+!corpus/pinyin_plain_parity/
+corpus/pinyin_plain_parity/*
+!corpus/pinyin_plain_parity/seed_*
