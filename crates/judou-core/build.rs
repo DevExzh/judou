@@ -1270,10 +1270,11 @@ mod style_transforms {
 /// include!()'d `plain_tables.rs` shell that wires them into
 /// `pinyin/plain_borrowed.rs`.
 ///
-/// Layout (spec §6.1):
+/// Layout (spec §6.1, Task 3.1 packed form):
 ///   PLAIN_STRING_POOL:   deduplicated UTF-8 bytes of every Plain form.
-///   PLAIN_PTR_BY_CP[i]:  byte offset into pool, u32::MAX for polyphonic/unmapped.
-///   PLAIN_LEN_BY_CP[i]:  byte length, 0 iff ptr is sentinel.
+///   PLAIN_PTR_BY_CP[i]:  packed `u32` — low 24 bits = byte offset into pool,
+///                        high 8 bits = byte length. `u32::MAX` sentinel for
+///                        polyphonic/unmapped slots.
 ///
 /// Invariants enforced here (spec §6.3 nos. 1, 2, 3, 5). Panic on violation.
 fn write_plain_tables(
@@ -1298,9 +1299,9 @@ fn write_plain_tables(
         dedup.insert(p.as_str(), (off, len));
     }
 
-    // -- 2.2: emit PLAIN_PTR_BY_CP / PLAIN_LEN_BY_CP ----------------------
-    let mut ptr_by_cp = vec![u32::MAX; CJK_TABLE_LEN];
-    let mut len_by_cp = vec![0u8; CJK_TABLE_LEN];
+    // -- 2.2: emit packed PLAIN_PTR_BY_CP (24:8 offset:len) ----------------
+    const PLAIN_SENTINEL: u32 = u32::MAX;
+    let mut ptr_by_cp: Vec<u32> = vec![PLAIN_SENTINEL; CJK_TABLE_LEN];
     for i in 0..CJK_TABLE_LEN {
         let sidx = flat_table[i];
         if sidx == 0xFFFFu16 {
@@ -1316,8 +1317,13 @@ fn write_plain_tables(
         let (off, len) = *dedup.get(plain).unwrap_or_else(|| {
             panic!("Plain form {plain:?} missing from dedup pool (Stage 2 invariant 1)")
         });
-        ptr_by_cp[i] = off;
-        len_by_cp[i] = len;
+        assert!(
+            off < (1u32 << 24),
+            "PLAIN_STRING_POOL offset {off} exceeds 24-bit field at cp_off=0x{i:04X}"
+        );
+        // `len` is `u8` — the 8-bit high field always holds it. Guarded at
+        // dedup construction via `u8::try_from(p.len())`.
+        ptr_by_cp[i] = (off & 0x00FF_FFFF) | ((len as u32) << 24);
 
         let slice = &pool[off as usize..off as usize + len as usize];
         let s =
@@ -1328,14 +1334,42 @@ fn write_plain_tables(
         );
     }
 
-    // -- 2.3: invariant 3 cross-check -------------------------------------
+    // -- 2.3: invariant 3 cross-check (packed variant) --------------------
+    // Post-Task-3.1: the sentinel is u32::MAX (high byte 0xFF, low 24 bits
+    // 0xFFFFFF). The `len==0 ↔ ptr==u32::MAX` biconditional from the parallel
+    // layout becomes: "entry is either `u32::MAX` (sentinel) or
+    // `offset + len <= pool.len()` with a live flat-table slot". Check that
+    // explicitly — any live entry must produce a valid pool slice; any
+    // flat-table-polyphonic slot must be the sentinel.
+    let pool_len = pool.len() as u32;
     for i in 0..CJK_TABLE_LEN {
-        let is_sentinel_ptr = ptr_by_cp[i] == u32::MAX;
-        let is_zero_len = len_by_cp[i] == 0;
-        assert_eq!(
-            is_sentinel_ptr, is_zero_len,
-            "Stage 2 invariant 3 violated at i={i}: ptr_sentinel={is_sentinel_ptr} len_zero={is_zero_len}"
+        let packed = ptr_by_cp[i];
+        let is_sentinel = packed == PLAIN_SENTINEL;
+        let is_flat_polyphonic = flat_table[i] == 0xFFFFu16;
+        if is_sentinel {
+            assert!(
+                is_flat_polyphonic,
+                "Stage 2 invariant 3 violated at i={i}: sentinel packed entry on live flat slot"
+            );
+            continue;
+        }
+        assert!(
+            !is_flat_polyphonic,
+            "Stage 2 invariant 3 violated at i={i}: non-sentinel packed entry on polyphonic slot"
         );
+        let offset = packed & 0x00FF_FFFF;
+        let len = packed >> 24;
+        assert!(
+            offset + len <= pool_len,
+            "Stage 2 invariant 3 violated at i={i}: offset={offset} len={len} exceeds pool_len={pool_len}"
+        );
+        // Invariant 1 (packed): the pool slice at this entry must be valid
+        // UTF-8 matching the expected Plain form — already checked in the
+        // per-entry loop above via `pool[off..off+len]`. Re-read here to guard
+        // against encoding slippage between compute and storage.
+        let slice = &pool[offset as usize..(offset + len) as usize];
+        std::str::from_utf8(slice)
+            .expect("Stage 2 invariant 3: packed pool slice not valid UTF-8");
     }
 
     // -- 2.3: invariant 5 (sandhi invariance of Plain) --------------------
@@ -1363,8 +1397,6 @@ fn write_plain_tables(
         .expect("cannot write plain_string_pool blob");
     write_u32_blob(out_dir, "plain_ptr_by_cp", &ptr_by_cp)
         .expect("cannot write plain_ptr_by_cp blob");
-    write_u8_blob(out_dir, "plain_len_by_cp", &len_by_cp)
-        .expect("cannot write plain_len_by_cp blob");
 
     let rs = out_dir.join("plain_tables.rs");
     let mut f = std::fs::File::create(&rs)
@@ -1394,9 +1426,17 @@ fn write_plain_tables(
     )
     .unwrap();
     writeln!(f).unwrap();
+    // Task 3.1 accessors — packed 24:8 (offset:len) with `u32::MAX` sentinel.
     writeln!(
         f,
-        r#"pub static PLAIN_LEN_BY_CP: &[u8; 0x5200] = include_bytes!(concat!(env!("OUT_DIR"), "/plain_len_by_cp.bin"));"#
+        r#"#[inline(always)]
+pub const fn plain_ptr_is_sentinel(packed: u32) -> bool {{ packed == u32::MAX }}
+
+#[inline(always)]
+pub const fn plain_ptr_offset(packed: u32) -> u32 {{ packed & 0x00FF_FFFF }}
+
+#[inline(always)]
+pub const fn plain_ptr_len(packed: u32) -> u32 {{ packed >> 24 }}"#
     )
     .unwrap();
 }
@@ -2003,7 +2043,6 @@ const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
     // -- Stage 2: Plain direct-gather tables (spec §6.1) ---------------------
     "plain_string_pool.bin",
     "plain_ptr_by_cp.bin",
-    "plain_len_by_cp.bin",
     // -- Task 18: heteronym codepoint → indices table ------------------------
     "heteronym_codepoints.bin",
     "heteronym_offsets.bin",

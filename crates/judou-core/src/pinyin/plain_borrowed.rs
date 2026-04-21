@@ -1,15 +1,17 @@
 //! Stage 2 (spec §12): scalar direct-gather hot loop for Plain.
 //!
-//! Consumes the three baked tables emitted by `build.rs`:
-//! `PLAIN_PTR_BY_CP`, `PLAIN_LEN_BY_CP`, `PLAIN_STRING_POOL`. Outer-layer
-//! structure mirrors `tonemark_borrowed.rs` (ASCII fast-skip via
-//! `simd::ascii_skip`, CJK-run gather); inner layer is scalar pending
-//! the Stage 3 SIMD pipeline.
+//! Consumes the two baked tables emitted by `build.rs`:
+//! `PLAIN_PTR_BY_CP` (packed 24:8 offset:len per slot) and
+//! `PLAIN_STRING_POOL`. Outer-layer structure mirrors
+//! `tonemark_borrowed.rs` (ASCII fast-skip via `simd::ascii_skip`, CJK-run
+//! gather); inner layer is scalar pending the Stage 3 SIMD pipeline.
 //!
 //! Sandhi is skipped outright: spec §6.3 invariant 5 guarantees Plain
 //! is sandhi-invariant, enforced at build time in `write_plain_tables`.
 
-use super::plain_tables::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL};
+use super::plain_tables::{
+    PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len, plain_ptr_offset,
+};
 
 use super::format::format_syllable_with;
 use super::{
@@ -63,17 +65,19 @@ fn emit_phrase_indices_from_bytes(out: &mut Vec<Cow<'static, str>>, index_bytes:
     }
 }
 
-/// Borrow the Plain form for a CJK codepoint whose flat-table entry is
-/// concrete (non-sentinel) and whose baked ptr/len slot is non-sentinel.
+/// Decode a non-sentinel packed 24:8 (offset:len) entry into a borrowed
+/// Plain slice in `PLAIN_STRING_POOL`. Callers load `PLAIN_PTR_BY_CP[idx]`
+/// once on the hot path — the monophonic CJK lane reuses the already-probed
+/// `u32` (avoids a second table load inside the sentinel branch).
 #[inline]
-fn plain_from_cp(cp: u32) -> Cow<'static, str> {
-    debug_assert!((CJK_BASE..CJK_LIMIT).contains(&cp));
-    let idx = (cp - CJK_BASE) as usize;
-    let ptr = PLAIN_PTR_BY_CP[idx];
-    debug_assert!(ptr != u32::MAX, "plain_from_cp called on sentinel slot");
-    let len = PLAIN_LEN_BY_CP[idx] as usize;
-    let start = ptr as usize;
-    let slice = &PLAIN_STRING_POOL[start..start + len];
+fn plain_from_cp_packed(packed: u32) -> Cow<'static, str> {
+    debug_assert!(
+        !plain_ptr_is_sentinel(packed),
+        "plain_from_cp_packed called on sentinel slot"
+    );
+    let offset = plain_ptr_offset(packed) as usize;
+    let len = plain_ptr_len(packed) as usize;
+    let slice = &PLAIN_STRING_POOL[offset..offset + len];
     // Safety: build-time invariant 1 guarantees this slice is valid UTF-8.
     Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(slice) })
 }
@@ -206,14 +210,15 @@ pub(crate) fn convert_plain_borrowed(
             continue;
         }
 
-        // Monophonic CJK lane. Direct gather from the baked tables.
+        // Monophonic CJK lane. Direct gather from the baked table.
         // Spec §6.3 invariant 1 guarantees PLAIN_PTR_BY_CP[idx] is a
-        // real offset whenever the flat table is non-POLYPHONIC.
+        // non-sentinel packed entry whenever the flat table is non-POLYPHONIC.
+        let packed = PLAIN_PTR_BY_CP[idx];
         debug_assert!(
-            PLAIN_PTR_BY_CP[idx] != u32::MAX,
+            !plain_ptr_is_sentinel(packed),
             "spec §6.3 invariant 1 violated at cp={cp:#X} (flat={sidx})"
         );
-        if PLAIN_PTR_BY_CP[idx] == u32::MAX {
+        if plain_ptr_is_sentinel(packed) {
             // Defence-in-depth: spec §6.2 calls out "unmapped" (char-trie
             // readings) as also reaching the sentinel. Format via the
             // runtime formatter rather than UB on a bogus slice.
@@ -223,7 +228,7 @@ pub(crate) fn convert_plain_borrowed(
                 &PinyinOptions::with_style(PinyinStyle::Plain),
             )));
         } else {
-            out.push(plain_from_cp(cp));
+            out.push(plain_from_cp_packed(packed));
         }
         pos += ch_len;
     }
@@ -238,5 +243,8 @@ pub(crate) fn convert_plain_borrowed(
 /// statics crate-private via `plain_tables`' `pub(crate)` module gate.
 #[cfg(feature = "test-hooks")]
 pub mod __test_hooks {
-    pub use crate::pinyin::plain_tables::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL};
+    pub use crate::pinyin::plain_tables::{
+        PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len,
+        plain_ptr_offset,
+    };
 }

@@ -14,7 +14,9 @@ use judou_core::{
     PinyinOptions, PinyinStyle,
     dict::DictData,
     pinyin::format_syllable_with,
-    pinyin::plain_borrowed::__test_hooks::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL},
+    pinyin::plain_borrowed::__test_hooks::{
+        PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len, plain_ptr_offset,
+    },
 };
 
 const CJK_BASE: u32 = 0x4E00;
@@ -34,10 +36,14 @@ fn invariant_1_pool_equals_plain_form() {
         if sidx == POLYPHONIC {
             continue;
         }
-        let ptr = PLAIN_PTR_BY_CP[i];
-        let len = PLAIN_LEN_BY_CP[i] as usize;
-        assert_ne!(ptr, u32::MAX, "inv.1: concrete slot {i} has sentinel ptr");
-        let slice = &PLAIN_STRING_POOL[ptr as usize..ptr as usize + len];
+        let packed = PLAIN_PTR_BY_CP[i];
+        assert!(
+            !plain_ptr_is_sentinel(packed),
+            "inv.1: concrete slot {i} has sentinel ptr"
+        );
+        let off = plain_ptr_offset(packed) as usize;
+        let len = plain_ptr_len(packed) as usize;
+        let slice = &PLAIN_STRING_POOL[off..off + len];
         let got = std::str::from_utf8(slice).expect("inv.1: pool slice not UTF-8");
         let expected = format_syllable_with(syllables[sidx as usize], &opts);
         assert_eq!(
@@ -49,34 +55,36 @@ fn invariant_1_pool_equals_plain_form() {
     }
 }
 
-/// Spec §6.3 invariant 2: POLYPHONIC slots carry `u32::MAX` ptr + 0 len.
+/// Spec §6.3 invariant 2: POLYPHONIC slots carry the `u32::MAX` sentinel.
+/// (Under the packed 24:8 layout, `plain_ptr_len(u32::MAX) == 0xFF` — the
+/// per-field meaning is undefined on the sentinel, so this invariant now
+/// checks the sentinel biconditional directly rather than the len field.)
 #[test]
 fn invariant_2_polyphonic_is_sentinel() {
     let flat = DictData::global().pinyin_char_table();
     for i in 0..CJK_TABLE_LEN {
         if flat[i] == POLYPHONIC {
-            assert_eq!(
-                PLAIN_PTR_BY_CP[i],
-                u32::MAX,
+            assert!(
+                plain_ptr_is_sentinel(PLAIN_PTR_BY_CP[i]),
                 "inv.2: polyphonic slot {i} has non-sentinel ptr"
-            );
-            assert_eq!(
-                PLAIN_LEN_BY_CP[i], 0,
-                "inv.2: polyphonic slot {i} has non-zero len"
             );
         }
     }
 }
 
-/// Spec §6.3 invariant 3: `len == 0 ↔ ptr == u32::MAX`.
+/// Spec §6.3 invariant 3: a slot is sentinel iff its flat-table entry is
+/// POLYPHONIC. (Pre-Task-3.1 this was phrased as the `len == 0 ↔ ptr ==
+/// u32::MAX` biconditional across two parallel tables; after the repack
+/// the only well-defined check is the sentinel ↔ flat-POLYPHONIC one.)
 #[test]
 fn invariant_3_sentinel_biconditional() {
+    let flat = DictData::global().pinyin_char_table();
     for i in 0..CJK_TABLE_LEN {
-        let is_sentinel_ptr = PLAIN_PTR_BY_CP[i] == u32::MAX;
-        let is_zero_len = PLAIN_LEN_BY_CP[i] == 0;
+        let is_sentinel = plain_ptr_is_sentinel(PLAIN_PTR_BY_CP[i]);
+        let is_flat_polyphonic = flat[i] == POLYPHONIC;
         assert_eq!(
-            is_sentinel_ptr, is_zero_len,
-            "inv.3 violated at i={i:#X}: ptr_sentinel={is_sentinel_ptr} len_zero={is_zero_len}"
+            is_sentinel, is_flat_polyphonic,
+            "inv.3 violated at i={i:#X}: sentinel={is_sentinel} flat_polyphonic={is_flat_polyphonic}"
         );
     }
 }
