@@ -40,6 +40,13 @@ pub mod plain_borrowed_scalar;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod plain_borrowed_avx2;
 
+// Task 3.5: AVX-512 widened (32 char/iter) variant. Feature-gated via
+// `plain-avx512` (default OFF — AVX-512 adoption is uneven on consumer
+// Zen, spec §5.1). Like plain_borrowed_avx2, the module is defined
+// standalone here; Task 3.6's runtime dispatcher wires it in.
+#[cfg(all(target_arch = "x86_64", feature = "plain-avx512"))]
+pub(crate) mod plain_borrowed_avx512;
+
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod plain_tables;
 #[cfg(feature = "test-hooks")]

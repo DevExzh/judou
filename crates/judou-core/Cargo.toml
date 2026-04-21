@@ -22,6 +22,13 @@ serde = ["dep:serde"]
 # re-verify spec §6.3 invariants at runtime. Not intended for
 # production use.
 test-hooks = []
+# Opt-in AVX-512 Plain borrowed variant (Task 3.5, spec §5.1 / §7.3).
+# Default OFF — AVX-512 adoption is uneven on consumer x86-64-v3 hosts,
+# so the widened 32-char/iter pipeline only compiles in when explicitly
+# requested. Task 3.6's runtime dispatcher is responsible for picking
+# this variant only when `is_x86_feature_detected!` confirms the host
+# advertises avx512vl + avx512bw + avx512f + bmi2.
+plain-avx512 = []
 
 [[bench]]
 name = "throughput"
