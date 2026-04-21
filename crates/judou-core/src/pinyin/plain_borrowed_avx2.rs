@@ -626,8 +626,7 @@ unsafe fn avx2_cjk_run(
             // Replay chars [0..starter_lane) via scalar (none of those
             // are phrase starters, so no phrase match can begin there),
             // then hand the starter char to `resolve_polyphonic` which
-            // consumes the full matched_len and returns control to the
-            // outer loop so the pipeline re-aligns on fresh blocks.
+            // consumes the full matched_len.
             if starter_lane > 0 {
                 let prefix_end = pos + starter_lane * 3;
                 let prefix_consumed = scalar_tail(conv, input, pos, prefix_end, writer, out_idx);
@@ -645,10 +644,20 @@ unsafe fn avx2_cjk_run(
             let tail = &bytes[pos..];
             let resolved = resolve_polyphonic(conv, tail, ch, ch_len, writer, out_idx);
             writer.commit_up_to(*out_idx);
+            pos += resolved;
             consumed_chars += resolved / 3;
-            // Return to outer loop to re-align on fresh 16-char blocks
-            // (spec §7.2 Stage B').
-            return consumed_chars;
+            // Continue the SIMD loop from the new `pos` instead of
+            // returning. Returning forces the outer
+            // `convert_plain_borrowed_avx2_inner` loop to re-run
+            // `classify_cjk_run_end` from scratch on every starter
+            // hit, which is O(remaining run) per char. For a
+            // pure-starter input (e.g. `的的的…`) that collapses to
+            // O(n²) and drops throughput by four orders of magnitude.
+            // The `end` bound stays valid: the classified run is a
+            // contiguous block of 3-byte CJK UTF-8 and
+            // `resolve_polyphonic` only consumes whole CJK chars
+            // within that block.
+            continue;
         }
 
         // Stages C + D — gather 16 packed pointers and write them.
