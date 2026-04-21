@@ -368,10 +368,6 @@ pub fn convert_plain_borrowed_scalar(
             // for this one codepoint instead of panicking in debug or
             // emitting garbage in release.
             if matched_len.is_multiple_of(3) {
-                debug_assert!(
-                    matched_len % 3 == 0,
-                    "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
-                );
                 let char_count = matched_len / 3;
                 if let Some(index_bytes) = conv
                     .phrase_trie
@@ -383,6 +379,11 @@ pub fn convert_plain_borrowed_scalar(
                     pos += matched_len;
                     continue;
                 }
+            } else {
+                debug_assert!(
+                    false,
+                    "ragged phrase-trie match len={matched_len} (DATrie upstream should reject 0x00 input)"
+                );
             }
         }
 
