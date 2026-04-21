@@ -26,8 +26,9 @@ fn main() {
     assert_eq!(syls[1].as_str(), "guó");
     assert_eq!(syls[2].as_str(), "rén");
 
-    // Syllables are `'static` — we can keep them after `input` is gone.
-    drop(input);
+    // Syllables are `'static` — they can outlive the reference we
+    // originally handed in. Stop using `input` to make that explicit.
+    let _ = input;
     let joined: String = syls.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
     println!("joined (after input dropped): {joined}");
 }
