@@ -36,7 +36,7 @@ use std::borrow::Cow;
 /// dictionary blob, matching the monophonic lane's borrowedness
 /// contract (tests/pinyin_ref.rs::plain_syllables_borrow_from_baked_table).
 #[inline]
-fn plain_for_idx(idx: u16) -> Cow<'static, str> {
+pub(crate) fn plain_for_idx(idx: u16) -> Cow<'static, str> {
     let table = DictData::global().syllables_plain();
     match table.get(idx as usize) {
         Some(&s) => Cow::Borrowed(s),
@@ -61,7 +61,7 @@ fn plain_for_idx(idx: u16) -> Cow<'static, str> {
 /// Task 3.3: writes go through [`PlainCowWriter`] so the scalar and
 /// SIMD Plain paths share one audited `unsafe` writer (spec §11).
 #[inline]
-fn emit_phrase_indices_from_bytes(
+pub(crate) fn emit_phrase_indices_from_bytes(
     writer: &mut PlainCowWriter,
     out_idx: &mut usize,
     index_bytes: &[u8],
@@ -103,6 +103,118 @@ fn plain_from_cp_packed(packed: u32) -> &'static str {
     let slice = &PLAIN_STRING_POOL[offset..offset + len];
     // Safety: build-time invariant 1 guarantees this slice is valid UTF-8.
     unsafe { std::str::from_utf8_unchecked(slice) }
+}
+
+/// Resolve one POLYPHONIC CJK codepoint starting at the head of `tail`
+/// (a byte slice rooted at the codepoint's UTF-8 lead byte). Writes one
+/// or more slots into `writer` starting at `*out_idx` (advancing it),
+/// and returns the number of **input bytes** consumed. Shared by the
+/// scalar Plain hot loop (`convert_plain_borrowed_scalar`) and the
+/// AVX2 Stage-E sentinel slow path (`plain_borrowed_avx2.rs`).
+///
+/// Semantics mirror the original inline block extracted in Task 3.4:
+/// (a) probe the phrase trie for a longest-prefix match; if the match
+/// is multi-char, emit each phrase reading and consume `matched_len`
+/// bytes; (b) otherwise fall through to a single-char phrase-first-index
+/// lookup; (c) otherwise char-trie default; (d) otherwise `"?"`.
+///
+/// Caller is responsible for calling `writer.commit_up_to` after this
+/// returns (kept out of the helper so AVX2 Stage E can batch commits).
+#[inline]
+pub(crate) fn resolve_polyphonic(
+    conv: &PinyinConverter<'_>,
+    tail: &[u8],
+    ch: char,
+    ch_len: usize,
+    writer: &mut PlainCowWriter,
+    out_idx: &mut usize,
+) -> usize {
+    if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
+        && matched_len > 0
+    {
+        debug_assert!(
+            matched_len % 3 == 0,
+            "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
+        );
+        let char_count = matched_len / 3;
+        if let Some(index_bytes) = conv
+            .phrase_trie
+            .phrase_pinyin_indices_bytes(value_bytes, char_count)
+            && !index_bytes.is_empty()
+        {
+            emit_phrase_indices_from_bytes(writer, out_idx, index_bytes);
+            return matched_len;
+        }
+        // Fall through to single-char phrase-first-index lookup.
+        if let Some(single_idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes) {
+            // SAFETY: *out_idx < writer.capacity() (caller's capacity bound).
+            if single_idx == SANDHI_SENTINEL {
+                unsafe { writer.write_borrowed(*out_idx, "?"); }
+            } else {
+                match plain_for_idx(single_idx) {
+                    Cow::Borrowed(s) => unsafe { writer.write_borrowed(*out_idx, s) },
+                    Cow::Owned(s) => unsafe { writer.write_owned(*out_idx, s) },
+                }
+            }
+            *out_idx += 1;
+            return ch_len;
+        }
+    }
+    // SAFETY: *out_idx < writer.capacity() (caller's capacity bound).
+    if let Some(single_idx) = conv.char_trie.default_reading(ch) {
+        if single_idx == SANDHI_SENTINEL {
+            unsafe { writer.write_borrowed(*out_idx, "?"); }
+        } else {
+            match plain_for_idx(single_idx) {
+                Cow::Borrowed(s) => unsafe { writer.write_borrowed(*out_idx, s) },
+                Cow::Owned(s) => unsafe { writer.write_owned(*out_idx, s) },
+            }
+        }
+    } else {
+        unsafe { writer.write_borrowed(*out_idx, "?"); }
+    }
+    *out_idx += 1;
+    ch_len
+}
+
+/// Resolve a single sentinel lane encountered by the AVX2 pipeline's
+/// Stage E. The sentinel is at byte offset `cp_off` inside `input`; the
+/// corresponding slot `slot_idx` was skipped by Stage D, so this helper
+/// writes it now. Only used by the AVX2 path — the scalar path calls
+/// `resolve_polyphonic` directly inside its main loop.
+///
+/// The AVX2 pipeline's Stage B' already consumes every phrase-starter
+/// sentinel (via a full scalar bail-out), so by the time Stage E runs
+/// every sentinel is either (a) a non-phrase-starter POLYPHONIC char,
+/// or (b) a lane where the packed-ptr gather just happened to produce
+/// `u32::MAX` (defence-in-depth). Both cases resolve to exactly one
+/// output slot via `resolve_polyphonic`, which advances `*out_idx`.
+///
+/// Caller must hold `slot_idx == *out_idx` before calling — we reuse
+/// `resolve_polyphonic` which treats `*out_idx` as the write cursor.
+/// Advancement of the running AVX2 `out_idx` happens inside the
+/// 16-lane `commit_lane_block`; here we only want to patch the single
+/// sentinel slot, so the caller must save/restore the cursor.
+#[inline]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn resolve_sentinel(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    cp_off: usize,
+    writer: &mut PlainCowWriter,
+    slot_idx: usize,
+) {
+    let bytes = input.as_bytes();
+    let tail = &bytes[cp_off..];
+    // SAFETY: cp_off is the start of a CJK char (3-byte UTF-8), validated
+    // by the caller's UTF-8 decode + CJK classification.
+    let ch = unsafe { input[cp_off..].chars().next().unwrap_unchecked() };
+    let ch_len = ch.len_utf8();
+    let mut cursor = slot_idx;
+    let _consumed = resolve_polyphonic(conv, tail, ch, ch_len, writer, &mut cursor);
+    // `cursor` advanced by exactly 1 in practice (Stage B' handles
+    // multi-char phrases), but we only promise to patch slot_idx.
+    debug_assert!(cursor >= slot_idx + 1);
 }
 
 /// Stage 2 entry point — scalar direct-gather for Plain under default
@@ -210,61 +322,16 @@ pub(crate) fn convert_plain_borrowed_scalar(
 
         if sidx == POLYPHONIC {
             // Phrase-trie slow path: inline zero-alloc disambiguation.
-            // Mirrors `gather::disambiguate_phrase_indexed` but emits
-            // directly into the writer without constructing a `Vec<u16>`
-            // intermediate. Tone-mark / heteronym lanes still use the
-            // owned-Vec variant; this inline copy is Plain-specific.
-            if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
-                && matched_len > 0
-            {
-                debug_assert!(
-                    matched_len % 3 == 0,
-                    "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
-                );
-                let char_count = matched_len / 3;
-                if let Some(index_bytes) = conv
-                    .phrase_trie
-                    .phrase_pinyin_indices_bytes(value_bytes, char_count)
-                    && !index_bytes.is_empty()
-                {
-                    emit_phrase_indices_from_bytes(&mut writer, &mut out_idx, index_bytes);
-                    writer.commit_up_to(out_idx);
-                    pos += matched_len;
-                    continue;
-                }
-                // Fall through to single-char phrase-first-index lookup.
-                if let Some(single_idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes) {
-                    // SAFETY: out_idx < writer.capacity().
-                    if single_idx == SANDHI_SENTINEL {
-                        unsafe { writer.write_borrowed(out_idx, "?"); }
-                    } else {
-                        match plain_for_idx(single_idx) {
-                            Cow::Borrowed(s) => unsafe { writer.write_borrowed(out_idx, s) },
-                            Cow::Owned(s) => unsafe { writer.write_owned(out_idx, s) },
-                        }
-                    }
-                    out_idx += 1;
-                    writer.commit_up_to(out_idx);
-                    pos += ch_len;
-                    continue;
-                }
-            }
-            // SAFETY: out_idx < writer.capacity().
-            if let Some(single_idx) = conv.char_trie.default_reading(ch) {
-                if single_idx == SANDHI_SENTINEL {
-                    unsafe { writer.write_borrowed(out_idx, "?"); }
-                } else {
-                    match plain_for_idx(single_idx) {
-                        Cow::Borrowed(s) => unsafe { writer.write_borrowed(out_idx, s) },
-                        Cow::Owned(s) => unsafe { writer.write_owned(out_idx, s) },
-                    }
-                }
-            } else {
-                unsafe { writer.write_borrowed(out_idx, "?"); }
-            }
-            out_idx += 1;
+            let consumed = resolve_polyphonic(
+                conv,
+                tail,
+                ch,
+                ch_len,
+                &mut writer,
+                &mut out_idx,
+            );
             writer.commit_up_to(out_idx);
-            pos += ch_len;
+            pos += consumed;
             continue;
         }
 

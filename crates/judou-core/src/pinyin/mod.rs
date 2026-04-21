@@ -34,6 +34,12 @@ pub(crate) mod plain_borrowed_scalar;
 #[cfg(feature = "test-hooks")]
 pub mod plain_borrowed_scalar;
 
+// Task 3.4: AVX2 variant of `convert_plain_borrowed`, defined standalone
+// here. Task 3.6 wires the runtime dispatcher that selects between
+// scalar / AVX2 / AVX-512 at `convert_with` entry.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod plain_borrowed_avx2;
+
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod plain_tables;
 #[cfg(feature = "test-hooks")]
