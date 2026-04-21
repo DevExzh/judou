@@ -499,30 +499,24 @@ impl<'a> DATrie<'a> {
     }
 
     /// Get syllable indices for a phrase entry.
+    ///
+    /// Thin shim over [`Self::phrase_pinyin_indices_bytes`]: decodes the
+    /// borrowed LE-`u16` byte slice into an owned `Vec<u16>`. Returns an
+    /// empty `Vec` when the value region is malformed or truncated — the
+    /// same fall-through the zero-alloc reader uses, so Plain /
+    /// tone-mark / heteronym lanes all agree on truncation semantics
+    /// (treat a truncated value region as empty rather than returning a
+    /// partial prefix). In practice the baked blob's build-time
+    /// invariants make the malformed case unreachable; this keeps the
+    /// two readers consistent on defensive behaviour.
     pub fn get_phrase_pinyin_indices(&self, value_bytes: &[u8], expected_count: usize) -> Vec<u16> {
-        if value_bytes.len() < 4 {
+        let Some(slice) = self.phrase_pinyin_indices_bytes(value_bytes, expected_count) else {
             return Vec::new();
-        }
-        let offset = u32::from_le_bytes([
-            value_bytes[0],
-            value_bytes[1],
-            value_bytes[2],
-            value_bytes[3],
-        ]) as usize;
-
-        if offset >= self.vals.len() {
-            return Vec::new();
-        }
-        let char_count = self.vals[offset] as usize;
-        let count = char_count.min(expected_count);
+        };
+        let count = slice.len() / 2;
         let mut result = Vec::with_capacity(count);
-        let mut pos = offset + 1;
-        for _ in 0..count {
-            if pos + 2 > self.vals.len() {
-                break;
-            }
-            result.push(u16::from_le_bytes([self.vals[pos], self.vals[pos + 1]]));
-            pos += 2;
+        for c in slice.chunks_exact(2) {
+            result.push(u16::from_le_bytes([c[0], c[1]]));
         }
         result
     }

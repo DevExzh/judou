@@ -27,7 +27,7 @@ use std::borrow::Cow;
 /// dictionary blob, matching the monophonic lane's borrowedness
 /// contract (tests/pinyin_ref.rs::plain_syllables_borrow_from_baked_table).
 #[inline]
-fn plain_for_idx(_conv: &PinyinConverter<'_>, idx: u16) -> Cow<'static, str> {
+fn plain_for_idx(idx: u16) -> Cow<'static, str> {
     let table = DictData::global().syllables_plain();
     match table.get(idx as usize) {
         Some(&s) => Cow::Borrowed(s),
@@ -49,11 +49,7 @@ fn plain_for_idx(_conv: &PinyinConverter<'_>, idx: u16) -> Cow<'static, str> {
 /// (`DictData::global()`), so this avoids the per-match `Vec<u16>`
 /// allocation that `get_phrase_pinyin_indices` used to return.
 #[inline]
-fn emit_phrase_indices_from_bytes(
-    out: &mut Vec<Cow<'static, str>>,
-    conv: &PinyinConverter<'_>,
-    index_bytes: &[u8],
-) {
+fn emit_phrase_indices_from_bytes(out: &mut Vec<Cow<'static, str>>, index_bytes: &[u8]) {
     debug_assert!(index_bytes.len().is_multiple_of(2));
     let mut i = 0;
     while i + 2 <= index_bytes.len() {
@@ -61,7 +57,7 @@ fn emit_phrase_indices_from_bytes(
         if idx == SANDHI_SENTINEL {
             out.push(Cow::Borrowed("?"));
         } else {
-            out.push(plain_for_idx(conv, idx));
+            out.push(plain_for_idx(idx));
         }
         i += 2;
     }
@@ -153,7 +149,7 @@ pub(crate) fn convert_plain_borrowed(
                 .phrase_pinyin_indices_bytes(value_bytes, char_count)
                 && !index_bytes.is_empty()
             {
-                emit_phrase_indices_from_bytes(&mut out, conv, index_bytes);
+                emit_phrase_indices_from_bytes(&mut out, index_bytes);
                 pos += matched_len;
                 continue;
             }
@@ -182,7 +178,7 @@ pub(crate) fn convert_plain_borrowed(
                     .phrase_pinyin_indices_bytes(value_bytes, char_count)
                     && !index_bytes.is_empty()
                 {
-                    emit_phrase_indices_from_bytes(&mut out, conv, index_bytes);
+                    emit_phrase_indices_from_bytes(&mut out, index_bytes);
                     pos += matched_len;
                     continue;
                 }
@@ -191,7 +187,7 @@ pub(crate) fn convert_plain_borrowed(
                     if single_idx == SANDHI_SENTINEL {
                         out.push(Cow::Borrowed("?"));
                     } else {
-                        out.push(plain_for_idx(conv, single_idx));
+                        out.push(plain_for_idx(single_idx));
                     }
                     pos += ch_len;
                     continue;
@@ -201,7 +197,7 @@ pub(crate) fn convert_plain_borrowed(
                 if single_idx == SANDHI_SENTINEL {
                     out.push(Cow::Borrowed("?"));
                 } else {
-                    out.push(plain_for_idx(conv, single_idx));
+                    out.push(plain_for_idx(single_idx));
                 }
             } else {
                 out.push(Cow::Borrowed("?"));
