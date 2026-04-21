@@ -196,7 +196,11 @@ pub(crate) fn resolve_polyphonic(
 /// 16-lane `commit_lane_block`; here we only want to patch the single
 /// sentinel slot, so the caller must save/restore the cursor.
 #[inline]
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// Retained for scalar callers that legitimately want phrase-trie
+// traversal at a single sentinel; Stage E itself uses the single-slot
+// sibling `resolve_sentinel_single_slot` (which cannot clobber
+// downstream lanes already filled by `commit_lane_block`).
+#[allow(dead_code)]
 pub(crate) fn resolve_sentinel(
     conv: &PinyinConverter<'_>,
     input: &str,
@@ -215,6 +219,49 @@ pub(crate) fn resolve_sentinel(
     // `cursor` advanced by exactly 1 in practice (Stage B' handles
     // multi-char phrases), but we only promise to patch slot_idx.
     debug_assert!(cursor >= slot_idx + 1);
+}
+
+/// Variant of [`resolve_sentinel`] used by the AVX2 Stage E slow path
+/// that patches a single sentinel lane WITHOUT touching the phrase
+/// trie. This guarantees the write cursor advances by exactly one
+/// slot, so the helper can never clobber downstream lanes that
+/// `commit_lane_block` has already filled.
+///
+/// Decoupling Stage E from the phrase trie (rather than relying on the
+/// Stage B' bail-out to have pre-filtered phrase starters) keeps the
+/// invariant local and defends against any future change that might
+/// weaken B's exhaustiveness. It also avoids the (otherwise redundant)
+/// phrase-trie traversal in the SIMD hot path.
+///
+/// Resolution order (single-char only): char-trie `default_reading` →
+/// `"?"` passthrough. Multi-char phrase matches are intentionally
+/// *not* consulted here; Stage B' is responsible for those.
+#[inline]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn resolve_sentinel_single_slot(
+    conv: &PinyinConverter<'_>,
+    input: &str,
+    cp_off: usize,
+    writer: &mut PlainCowWriter,
+    slot_idx: usize,
+) {
+    // SAFETY: cp_off is the start of a CJK char (3-byte UTF-8), validated
+    // by the caller's UTF-8 decode + CJK classification.
+    let ch = unsafe { input[cp_off..].chars().next().unwrap_unchecked() };
+    // SAFETY: slot_idx < writer.capacity() (caller's capacity bound —
+    // the AVX2 pipeline pre-reserves `input.len()` slots).
+    if let Some(single_idx) = conv.char_trie.default_reading(ch) {
+        if single_idx == SANDHI_SENTINEL {
+            unsafe { writer.write_borrowed(slot_idx, "?"); }
+        } else {
+            match plain_for_idx(single_idx) {
+                Cow::Borrowed(s) => unsafe { writer.write_borrowed(slot_idx, s) },
+                Cow::Owned(s) => unsafe { writer.write_owned(slot_idx, s) },
+            }
+        }
+    } else {
+        unsafe { writer.write_borrowed(slot_idx, "?"); }
+    }
 }
 
 /// Stage 2 entry point — scalar direct-gather for Plain under default

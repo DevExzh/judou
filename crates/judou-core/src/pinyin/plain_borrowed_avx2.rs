@@ -2,10 +2,14 @@
 //! pipeline from design spec §7.2 at 16 chars/iter.
 //!
 //! # Safety
-//! The entry function `convert_plain_borrowed_avx2` is safe; it is
-//! installed by `select_plain_fn` only after runtime
-//! `is_x86_feature_detected!("avx2")`. The inner `#[target_feature]` worker
-//! is `unsafe` and must not be called directly.
+//! The entry function `convert_plain_borrowed_avx2` is itself `unsafe`:
+//! its body executes `#[target_feature(enable = "avx2,bmi2,fma")]` code
+//! unconditionally, so the caller must have already runtime-verified
+//! that the host CPU advertises `avx2`, `bmi2`, and `fma`. The inner
+//! `#[target_feature]` worker stays `unsafe` and is invoked only from
+//! inside the trampoline. Keeping the feature gate in the caller
+//! (Task 3.6's runtime dispatcher) instead of the trampoline body keeps
+//! the is-enabled check out of the hot path.
 
 #![cfg(target_arch = "x86_64")]
 // Task 3.4: this module is defined standalone and unit-tested in
@@ -25,7 +29,7 @@ use std::borrow::Cow;
 
 use crate::dict::DictData;
 use crate::pinyin::PinyinConverter;
-use crate::pinyin::plain_borrowed_scalar::{resolve_polyphonic, resolve_sentinel};
+use crate::pinyin::plain_borrowed_scalar::{resolve_polyphonic, resolve_sentinel_single_slot};
 use crate::pinyin::plain_cow_writer::PlainCowWriter;
 use crate::pinyin::plain_tables::{
     PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len, plain_ptr_offset,
@@ -38,14 +42,33 @@ use super::{CJK_BASE, CJK_LIMIT, PinyinOptions, PinyinStyle};
 // Safe entry + inner worker
 // ---------------------------------------------------------------------------
 
-/// Safe trampoline installed by the runtime dispatcher after a runtime
-/// `is_x86_feature_detected!("avx2")` gate (Task 3.6).
-pub(crate) fn convert_plain_borrowed_avx2(
+/// Trampoline into the AVX2 Plain converter. Runs the
+/// `#[target_feature(enable = "avx2,bmi2,fma")]` worker unconditionally.
+///
+/// # Safety
+/// The caller MUST have runtime-verified all three target features
+/// before calling, e.g.:
+///
+/// ```ignore
+/// if is_x86_feature_detected!("avx2")
+///     && is_x86_feature_detected!("bmi2")
+///     && is_x86_feature_detected!("fma")
+/// {
+///     unsafe { convert_plain_borrowed_avx2(conv, input) }
+/// } else {
+///     convert_plain_borrowed_scalar(conv, input)
+/// }
+/// ```
+///
+/// The runtime dispatcher (Task 3.6) is the one-and-only in-crate caller
+/// that satisfies this contract; keeping the gate at the dispatcher
+/// level (rather than inside this body) keeps the feature check out of
+/// the Plain hot path.
+pub(crate) unsafe fn convert_plain_borrowed_avx2(
     conv: &PinyinConverter<'_>,
     input: &str,
 ) -> Vec<Cow<'static, str>> {
-    // SAFETY: installed only after is_x86_feature_detected!("avx2") in
-    // select_plain_fn (Task 3.6).
+    // SAFETY: caller's contract guarantees avx2 + bmi2 + fma are present.
     unsafe { convert_plain_borrowed_avx2_inner(conv, input) }
 }
 
@@ -314,20 +337,20 @@ fn scalar_tail(
 /// # Safety
 /// The 48 bytes at `chunk_ptr..chunk_ptr+48` must be a valid UTF-8
 /// slice where every char is a 3-byte sequence (`0xEx 0x8y 0x8y`).
-/// The final 16-byte load reads from offset `+36` — i.e. bytes
-/// `36..52`. Bytes `48..52` are read but never consumed (the shuffle
-/// mask doesn't index them); callers must still ensure the 4-byte
-/// over-read stays inside the owned buffer. `avx2_cjk_run`'s gating
-/// condition `pos + 48 <= end` combined with the requirement that
-/// `bytes[end..end+4]` is part of the owned `input.as_bytes()` slice
-/// (the outer loop never advances into uninitialised memory — the
-/// `&str` always holds the trailing `\0`-less UTF-8 buffer) satisfies
-/// this. When the 16-char run is **exactly** the tail of `input`, we
-/// fall through to `scalar_tail` instead (the run-length gate is
-/// `>= 16`, but `avx2_cjk_run`'s inner loop only enters when
-/// `pos + 48 <= end`, so at most 15 chars can be left in the run at
-/// that point — handed to scalar on return). See the run-gate check
-/// in `convert_plain_borrowed_avx2_inner`.
+/// The four 16-byte loads start at offsets `0`, `12`, `24`, `36`, so
+/// the highest-addressed load reads bytes `[36, 52)` relative to
+/// `chunk_ptr`. The caller must therefore ensure that at least 52
+/// bytes are readable from `chunk_ptr` — i.e. `chunk_ptr` points into
+/// an owned buffer whose end is `>= chunk_ptr + 52`. Bytes `[48, 52)`
+/// are read but never consumed by the shuffle masks (the masks only
+/// index bytes `[0, 12)` inside each 16-byte window).
+///
+/// `avx2_cjk_run`'s inner-loop gate `pos + 52 <= bytes.len()` (where
+/// `bytes = input.as_bytes()`) is the concrete guarantee that satisfies
+/// this precondition: `chunk_ptr = bytes.as_ptr().add(pos)`, and
+/// `bytes.len() - pos >= 52` means every one of the four loads stays
+/// within the owned `&str` buffer. When fewer than 52 bytes remain,
+/// the SIMD loop exits and the remainder is handed to `scalar_tail`.
 #[target_feature(enable = "avx2")]
 unsafe fn decode16_cjk(chunk_ptr: *const u8) -> (__m256i, __m256i) {
     // Four 16-byte unaligned loads, each starting on a char boundary.
@@ -610,7 +633,17 @@ unsafe fn avx2_cjk_run(
         // Stage E — sentinel slow path. Each set bit in
         // `sentinel_bitmap` corresponds to a lane in [0, 16); those
         // lanes were skipped by `commit_lane_block` and we patch them
-        // here via the scalar polyphonic resolver.
+        // here via a single-slot resolver. We deliberately do NOT call
+        // `resolve_sentinel` (which can traverse the phrase trie and
+        // advance by more than one slot) because `commit_lane_block`
+        // has already written the downstream lanes — a multi-slot
+        // advance would clobber them. `resolve_sentinel_single_slot`
+        // enforces the single-slot-advance invariant: it skips the
+        // phrase trie entirely and falls back to the char-trie
+        // default reading (or `"?"`). Correctness relies on Stage B'
+        // having already bailed to scalar for any lane that IS a
+        // phrase starter, so nothing reaching Stage E can head a
+        // multi-char phrase match.
         if sentinel_bitmap != 0 {
             let mut bm = sentinel_bitmap;
             while bm != 0 {
@@ -618,7 +651,7 @@ unsafe fn avx2_cjk_run(
                 bm &= bm - 1;
                 let cp_off = pos + lane * 3;
                 let slot_idx = block_start_idx + lane;
-                resolve_sentinel(conv, input, cp_off, writer, slot_idx);
+                resolve_sentinel_single_slot(conv, input, cp_off, writer, slot_idx);
             }
             writer.commit_up_to(*out_idx);
         }
@@ -641,21 +674,82 @@ mod tests {
 
     #[test]
     fn avx2_matches_scalar_small() {
-        if !is_x86_feature_detected!("avx2") {
+        if !is_x86_feature_detected!("avx2")
+            || !is_x86_feature_detected!("bmi2")
+            || !is_x86_feature_detected!("fma")
+        {
             return;
         }
         let conv = PinyinConverter::new(DictData::global());
-        for s in [
-            "中国",
-            "你好世界",
-            "一二三四五六七八九十",
-            "中文和English",
-            "银行",
-            "",
-            "Hello",
-            "中国人民共和国万岁万岁万万岁中国人民共和国万岁万岁万万岁",
-        ] {
-            let a = convert_plain_borrowed_avx2(&conv, s);
+        let mut inputs: Vec<String> = vec![
+            "中国".into(),
+            "你好世界".into(),
+            "一二三四五六七八九十".into(),
+            "中文和English".into(),
+            "银行".into(),
+            "".into(),
+            "Hello".into(),
+            "中国人民共和国万岁万岁万万岁中国人民共和国万岁万岁万万岁".into(),
+        ];
+
+        // Stage E regression: construct a ≥16-char CJK run whose first
+        // lane is NOT a phrase starter (so Stage B' does not bail) but
+        // which includes at least one POLYPHONIC-but-not-phrase-starter
+        // codepoint. That is the exact cell where `commit_lane_block`
+        // writes a sentinel and Stage E has to patch the slot via
+        // `resolve_sentinel_single_slot`; if the old `resolve_sentinel`
+        // (which traverses the phrase trie) ever re-enters here, it
+        // would corrupt downstream lanes and this parity check would
+        // catch it.
+        let dict = DictData::global();
+        let bitset = dict.pinyin_phrase_starter_bitset();
+        let flat = conv.flat_table;
+        let is_starter = |cp: u32| -> bool {
+            let off = (cp - CJK_BASE) as usize;
+            (bitset[off >> 6] >> (off & 63)) & 1 != 0
+        };
+        let mut picked: Option<char> = None;
+        for cp in CJK_BASE..CJK_LIMIT {
+            let idx = (cp - CJK_BASE) as usize;
+            if flat[idx] == super::super::POLYPHONIC
+                && !is_starter(cp)
+                && let Some(c) = char::from_u32(cp)
+            {
+                picked = Some(c);
+                break;
+            }
+        }
+        if let Some(poly_non_starter) = picked {
+            // Build 20 CJK chars: 19 copies of a known non-starter
+            // monophonic filler + 1 polyphonic-non-starter in the middle.
+            // Pick a filler that itself is not a phrase starter.
+            let mut filler_cp = None;
+            for cp in CJK_BASE..CJK_LIMIT {
+                let idx = (cp - CJK_BASE) as usize;
+                if flat[idx] != super::super::POLYPHONIC
+                    && !is_starter(cp)
+                    && let Some(c) = char::from_u32(cp)
+                {
+                    filler_cp = Some(c);
+                    break;
+                }
+            }
+            if let Some(filler) = filler_cp {
+                let mut s = String::new();
+                for i in 0..20 {
+                    if i == 7 {
+                        s.push(poly_non_starter);
+                    } else {
+                        s.push(filler);
+                    }
+                }
+                inputs.push(s);
+            }
+        }
+
+        for s in &inputs {
+            // SAFETY: avx2 + bmi2 + fma verified at the top of this test.
+            let a = unsafe { convert_plain_borrowed_avx2(&conv, s) };
             let b = convert_plain_borrowed_scalar(&conv, s);
             assert_eq!(a, b, "avx2 vs scalar mismatch on {s:?}");
         }
