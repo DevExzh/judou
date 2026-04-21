@@ -92,10 +92,9 @@ fn boundary_lengths_exercise_tail() {
             return;
         }
         let conv = PinyinConverter::new(DictData::global());
-        let base: Vec<char> =
-            "中国北京上海广州深圳杭州南京武汉成都西安重庆天津长沙福州合肥郑州"
-                .chars()
-                .collect();
+        let base: Vec<char> = "中国北京上海广州深圳杭州南京武汉成都西安重庆天津长沙福州合肥郑州"
+            .chars()
+            .collect();
         for n in 0..=base.len() {
             let input: String = base.iter().take(n).collect();
             let s = convert_plain_borrowed_scalar(&conv, &input);
