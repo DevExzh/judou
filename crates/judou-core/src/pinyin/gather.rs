@@ -906,6 +906,7 @@ mod tests {
             syllables: SYLLABLES,
             syllable_refs: SYLLABLES,
             scratch: RefCell::new(Scratch::default()),
+            plain_fn: crate::pinyin::plain_borrowed::select_plain_fn(),
         };
         let result = disambiguate(&conv, "\u{4E2D}", 0, '\u{4E2D}');
         assert_eq!(result, "?");

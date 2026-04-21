@@ -61,6 +61,8 @@ mod sandhi;
 
 pub(crate) mod plain_cow_writer;
 
+pub(crate) mod plain_borrowed;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 
@@ -186,6 +188,7 @@ pub struct PinyinConverter<'a> {
     pub(super) syllable_refs: &'static [&'static str],
     #[allow(dead_code)]
     pub(super) scratch: RefCell<Scratch>,
+    pub(super) plain_fn: plain_borrowed::PlainFn,
 }
 
 impl<'a> PinyinConverter<'a> {
@@ -202,6 +205,7 @@ impl<'a> PinyinConverter<'a> {
             syllables,
             syllable_refs: syllables,
             scratch: RefCell::new(Scratch::default()),
+            plain_fn: plain_borrowed::select_plain_fn(),
         }
     }
 
@@ -238,7 +242,7 @@ impl<'a> PinyinConverter<'a> {
         // Stage 2 (spec §5.2): scalar direct-gather for Plain under default flags.
         // All other style/flag combos stay on the Task-B/G tone-mark path below.
         if opts.style == PinyinStyle::Plain && !opts.v_to_u {
-            return plain_borrowed_scalar::convert_plain_borrowed_scalar(self, input);
+            return (self.plain_fn)(self, input);
         }
         let (tone_mark_result, has_pinyin, sandhi_indices) = gather::convert_raw(self, input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
@@ -317,6 +321,14 @@ impl<'a> PinyinConverter<'a> {
     ) -> Vec<PinyinSyllable<'static>> {
         if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
             tonemark_borrowed::convert_tonemark_borrowed(self, input)
+        } else if matches!(opts.style, PinyinStyle::Plain) && !opts.v_to_u {
+            (self.plain_fn)(self, input)
+                .into_iter()
+                .map(|c| match c {
+                    Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
+                    Cow::Owned(s) => PinyinSyllable::owned(s),
+                })
+                .collect()
         } else {
             self.convert_with(input, opts)
                 .into_iter()

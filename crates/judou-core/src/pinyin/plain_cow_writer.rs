@@ -39,7 +39,10 @@ pub(crate) struct PlainCowWriter {
 impl PlainCowWriter {
     #[inline]
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { vec: Vec::with_capacity(cap), high_water: 0 }
+        Self {
+            vec: Vec::with_capacity(cap),
+            high_water: 0,
+        }
     }
 
     /// # Safety
@@ -52,7 +55,9 @@ impl PlainCowWriter {
         debug_assert!(idx < self.vec.capacity());
         let base = self.vec.as_mut_ptr() as *mut MaybeUninit<Cow<'static, str>>;
         // Spec §11: never hand-roll the Cow store. Let LLVM codegen it.
-        unsafe { ptr::write(base.add(idx) as *mut Cow<'static, str>, Cow::Borrowed(s)); }
+        unsafe {
+            ptr::write(base.add(idx) as *mut Cow<'static, str>, Cow::Borrowed(s));
+        }
     }
 
     /// # Safety
@@ -61,7 +66,9 @@ impl PlainCowWriter {
     pub(crate) unsafe fn write_owned(&mut self, idx: usize, s: String) {
         debug_assert!(idx < self.vec.capacity());
         let base = self.vec.as_mut_ptr() as *mut MaybeUninit<Cow<'static, str>>;
-        unsafe { ptr::write(base.add(idx) as *mut Cow<'static, str>, Cow::Owned(s)); }
+        unsafe {
+            ptr::write(base.add(idx) as *mut Cow<'static, str>, Cow::Owned(s));
+        }
     }
 
     /// Mark all slots `[0, new_len)` as initialized. Must be called with
@@ -79,21 +86,27 @@ impl PlainCowWriter {
     // a capacity assertion and the tail cleanup needs the running length.
     #[inline]
     #[allow(dead_code)]
-    pub(crate) fn capacity(&self) -> usize { self.vec.capacity() }
+    pub(crate) fn capacity(&self) -> usize {
+        self.vec.capacity()
+    }
 
     /// Number of slots currently marked as initialized (monotonic via
     /// `commit_up_to`). Used by tests and Stage-3 SIMD lanes that want
     /// to know the running output length without consuming the writer.
     #[inline]
     #[allow(dead_code)]
-    pub(crate) fn len(&self) -> usize { self.high_water }
+    pub(crate) fn len(&self) -> usize {
+        self.high_water
+    }
 
     /// Consume the writer, returning the `Vec` with `len = high_water`.
     #[inline]
     pub(crate) fn finish(mut self) -> Vec<Cow<'static, str>> {
         // SAFETY: high_water slots have been initialized via write_borrowed /
         // write_owned with a real Cow constructor.
-        unsafe { self.vec.set_len(self.high_water); }
+        unsafe {
+            self.vec.set_len(self.high_water);
+        }
         let out = std::mem::take(&mut self.vec);
         self.high_water = 0;
         out
@@ -105,7 +118,9 @@ impl Drop for PlainCowWriter {
         // Runs only on panic (finish() empties self.vec). Drop the initialized
         // prefix by setting len and letting Vec's Drop do the rest.
         if self.high_water > 0 {
-            unsafe { self.vec.set_len(self.high_water); }
+            unsafe {
+                self.vec.set_len(self.high_water);
+            }
         }
     }
 }
@@ -113,7 +128,7 @@ impl Drop for PlainCowWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
     fn dropguard_drops_prefix_on_panic() {

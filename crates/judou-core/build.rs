@@ -1368,8 +1368,7 @@ fn write_plain_tables(
         // per-entry loop above via `pool[off..off+len]`. Re-read here to guard
         // against encoding slippage between compute and storage.
         let slice = &pool[offset as usize..(offset + len) as usize];
-        std::str::from_utf8(slice)
-            .expect("Stage 2 invariant 3: packed pool slice not valid UTF-8");
+        std::str::from_utf8(slice).expect("Stage 2 invariant 3: packed pool slice not valid UTF-8");
     }
 
     // -- 2.3: invariant 5 (sandhi invariance of Plain) --------------------

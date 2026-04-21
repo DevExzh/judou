@@ -175,6 +175,15 @@ fn classify_cjk_run_end(bytes: &[u8], start: usize) -> usize {
         && is_cjk_lead(bytes[p])
         && (bytes[p + 1] & 0xC0) == 0x80
         && (bytes[p + 2] & 0xC0) == 0x80
+        // Reject U+4000..U+4E00 (lead=0xE4 but cont1 < 0xB8). Without
+        // this, the SIMD gather in `avx2_cjk_run`/`gather_packed` would
+        // index `PLAIN_PTR_BY_CP` with negative offsets on real input
+        // containing codepoints like U+47DE (common in rare CJK blocks
+        // the flat table doesn't cover). Invariant relied on by
+        // `gather_packed`'s SAFETY clause: every classified lane has
+        // `cp >= CJK_BASE`. Upper bound (`cp < CJK_LIMIT = U+A000`) is
+        // automatic because `is_cjk_lead` caps lead at 0xE9.
+        && !(bytes[p] == 0xE4 && bytes[p + 1] < 0xB8)
     {
         p += 3;
     }
@@ -189,7 +198,9 @@ fn emit_ascii_range(writer: &mut PlainCowWriter, out_idx: &mut usize, s: &str) {
     for i in 0..s.len() {
         // SAFETY: `*out_idx < writer.capacity()`; capacity is `input.len()`
         // and we emit at most one slot per input byte.
-        unsafe { writer.write_owned(*out_idx, s[i..i + 1].to_owned()); }
+        unsafe {
+            writer.write_owned(*out_idx, s[i..i + 1].to_owned());
+        }
         *out_idx += 1;
     }
     writer.commit_up_to(*out_idx);
@@ -230,10 +241,14 @@ fn emit_single_non_cjk(
             .unwrap_or("?");
         let owned = format_syllable_with(s, &PinyinOptions::with_style(PinyinStyle::Plain));
         // SAFETY: `*out_idx < writer.capacity()`.
-        unsafe { writer.write_owned(*out_idx, owned); }
+        unsafe {
+            writer.write_owned(*out_idx, owned);
+        }
     } else {
         // SAFETY: same as above.
-        unsafe { writer.write_owned(*out_idx, ch.to_string()); }
+        unsafe {
+            writer.write_owned(*out_idx, ch.to_string());
+        }
     }
     *out_idx += 1;
     writer.commit_up_to(*out_idx);
@@ -263,6 +278,18 @@ fn scalar_tail(
         let cp = ch as u32;
         let tail = &bytes[pos..];
 
+        // `classify_cjk_run_end` classifies by UTF-8 lead byte (0xE4..=0xE9),
+        // which admits U+4000..U+4E00 — three-byte codepoints that are not
+        // real CJK Unified Ideographs. Guard the flat-table index exactly
+        // as the scalar hot loop does, routing stray BMP-adjacent
+        // codepoints through the non-CJK branch instead of panicking on
+        // an out-of-bounds index.
+        if !(CJK_BASE..CJK_LIMIT).contains(&cp) {
+            let consumed = emit_single_non_cjk(conv, input, pos, writer, out_idx);
+            pos += consumed;
+            continue;
+        }
+
         // Phrase-trie longest-prefix match BEFORE flat-table
         // classification — mirrors the scalar hot loop.
         if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
@@ -276,7 +303,9 @@ fn scalar_tail(
                 && !index_bytes.is_empty()
             {
                 super::plain_borrowed_scalar::emit_phrase_indices_from_bytes(
-                    writer, out_idx, index_bytes,
+                    writer,
+                    out_idx,
+                    index_bytes,
                 );
                 writer.commit_up_to(*out_idx);
                 pos += matched_len;
@@ -301,15 +330,18 @@ fn scalar_tail(
             // rather than UB on a bogus slice.
             let s = conv.syllables.get(sidx as usize).copied().unwrap_or("?");
             let owned = format_syllable_with(s, &PinyinOptions::with_style(PinyinStyle::Plain));
-            unsafe { writer.write_owned(*out_idx, owned); }
+            unsafe {
+                writer.write_owned(*out_idx, owned);
+            }
         } else {
             let offset = plain_ptr_offset(packed) as usize;
             let len = plain_ptr_len(packed) as usize;
             // SAFETY: build.rs enforces offset+len <= pool.len() and UTF-8.
-            let s: &'static str = unsafe {
-                std::str::from_utf8_unchecked(&PLAIN_STRING_POOL[offset..offset + len])
-            };
-            unsafe { writer.write_borrowed(*out_idx, s); }
+            let s: &'static str =
+                unsafe { std::str::from_utf8_unchecked(&PLAIN_STRING_POOL[offset..offset + len]) };
+            unsafe {
+                writer.write_borrowed(*out_idx, s);
+            }
         }
         *out_idx += 1;
         writer.commit_up_to(*out_idx);
@@ -445,9 +477,7 @@ unsafe fn phrase_starter_mask(cps: __m256i, base_ptr: *const i32) -> u32 {
     // 32-bit word index = `word_idx * 2 (+ 1 if bit_idx >= 32)`.
     let word_idx = unsafe { _mm256_srli_epi32(off, 6) };
     let bit_idx = unsafe { _mm256_and_si256(off, _mm256_set1_epi32(63)) };
-    let lo = unsafe {
-        _mm256_i32gather_epi32::<4>(base_ptr, _mm256_slli_epi32(word_idx, 1))
-    };
+    let lo = unsafe { _mm256_i32gather_epi32::<4>(base_ptr, _mm256_slli_epi32(word_idx, 1)) };
     let hi = unsafe {
         _mm256_i32gather_epi32::<4>(
             base_ptr,
@@ -478,9 +508,7 @@ unsafe fn gather_packed(cps: __m256i) -> __m256i {
     let base = unsafe { _mm256_set1_epi32(CJK_BASE as i32) };
     let off = unsafe { _mm256_sub_epi32(cps, base) };
     // SAFETY: off values are < 0x5200 after CJK classification.
-    unsafe {
-        _mm256_i32gather_epi32::<4>(PLAIN_PTR_BY_CP.as_ptr() as *const i32, off)
-    }
+    unsafe { _mm256_i32gather_epi32::<4>(PLAIN_PTR_BY_CP.as_ptr() as *const i32, off) }
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +547,9 @@ unsafe fn commit_lane_block(
 
     // Materialise the packed vector so we can walk the 8 lanes scalarly.
     let mut buf: [u32; 8] = [0; 8];
-    unsafe { _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, packed); }
+    unsafe {
+        _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, packed);
+    }
 
     for i in 0..8 {
         let p = buf[i];
@@ -536,7 +566,9 @@ unsafe fn commit_lane_block(
         // SAFETY: `*out_idx + i < writer.capacity()` — writer capacity
         // is `input.len()`, and every decoded 3-byte CJK char maps to
         // one output slot.
-        unsafe { writer.write_borrowed(*out_idx + i, s); }
+        unsafe {
+            writer.write_borrowed(*out_idx + i, s);
+        }
     }
     *out_idx += 8;
     writer.commit_up_to(*out_idx);
@@ -598,8 +630,7 @@ unsafe fn avx2_cjk_run(
             // outer loop so the pipeline re-aligns on fresh blocks.
             if starter_lane > 0 {
                 let prefix_end = pos + starter_lane * 3;
-                let prefix_consumed =
-                    scalar_tail(conv, input, pos, prefix_end, writer, out_idx);
+                let prefix_consumed = scalar_tail(conv, input, pos, prefix_end, writer, out_idx);
                 pos += prefix_consumed;
                 consumed_chars += prefix_consumed / 3;
                 if pos >= end {

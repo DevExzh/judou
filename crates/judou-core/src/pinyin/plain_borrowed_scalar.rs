@@ -76,7 +76,9 @@ pub(crate) fn emit_phrase_indices_from_bytes(
         // bytes), so the total emitted slot count is bounded by
         // `input.len()`.
         if idx == SANDHI_SENTINEL {
-            unsafe { writer.write_borrowed(*out_idx, "?"); }
+            unsafe {
+                writer.write_borrowed(*out_idx, "?");
+            }
         } else {
             match plain_for_idx(idx) {
                 Cow::Borrowed(s) => unsafe { writer.write_borrowed(*out_idx, s) },
@@ -149,7 +151,9 @@ pub(crate) fn resolve_polyphonic(
         if let Some(single_idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes) {
             // SAFETY: *out_idx < writer.capacity() (caller's capacity bound).
             if single_idx == SANDHI_SENTINEL {
-                unsafe { writer.write_borrowed(*out_idx, "?"); }
+                unsafe {
+                    writer.write_borrowed(*out_idx, "?");
+                }
             } else {
                 match plain_for_idx(single_idx) {
                     Cow::Borrowed(s) => unsafe { writer.write_borrowed(*out_idx, s) },
@@ -163,7 +167,9 @@ pub(crate) fn resolve_polyphonic(
     // SAFETY: *out_idx < writer.capacity() (caller's capacity bound).
     if let Some(single_idx) = conv.char_trie.default_reading(ch) {
         if single_idx == SANDHI_SENTINEL {
-            unsafe { writer.write_borrowed(*out_idx, "?"); }
+            unsafe {
+                writer.write_borrowed(*out_idx, "?");
+            }
         } else {
             match plain_for_idx(single_idx) {
                 Cow::Borrowed(s) => unsafe { writer.write_borrowed(*out_idx, s) },
@@ -171,7 +177,9 @@ pub(crate) fn resolve_polyphonic(
             }
         }
     } else {
-        unsafe { writer.write_borrowed(*out_idx, "?"); }
+        unsafe {
+            writer.write_borrowed(*out_idx, "?");
+        }
     }
     *out_idx += 1;
     ch_len
@@ -252,7 +260,9 @@ pub(crate) fn resolve_sentinel_single_slot(
     // the AVX2 pipeline pre-reserves `input.len()` slots).
     if let Some(single_idx) = conv.char_trie.default_reading(ch) {
         if single_idx == SANDHI_SENTINEL {
-            unsafe { writer.write_borrowed(slot_idx, "?"); }
+            unsafe {
+                writer.write_borrowed(slot_idx, "?");
+            }
         } else {
             match plain_for_idx(single_idx) {
                 Cow::Borrowed(s) => unsafe { writer.write_borrowed(slot_idx, s) },
@@ -260,7 +270,9 @@ pub(crate) fn resolve_sentinel_single_slot(
             }
         }
     } else {
-        unsafe { writer.write_borrowed(slot_idx, "?"); }
+        unsafe {
+            writer.write_borrowed(slot_idx, "?");
+        }
     }
 }
 
@@ -320,13 +332,14 @@ pub(crate) fn convert_plain_borrowed_scalar(
                     .get(reading_idx as usize)
                     .copied()
                     .unwrap_or("?");
-                let owned = format_syllable_with(
-                    s,
-                    &PinyinOptions::with_style(PinyinStyle::Plain),
-                );
-                unsafe { writer.write_owned(out_idx, owned); }
+                let owned = format_syllable_with(s, &PinyinOptions::with_style(PinyinStyle::Plain));
+                unsafe {
+                    writer.write_owned(out_idx, owned);
+                }
             } else {
-                unsafe { writer.write_owned(out_idx, ch.to_string()); }
+                unsafe {
+                    writer.write_owned(out_idx, ch.to_string());
+                }
             }
             out_idx += 1;
             writer.commit_up_to(out_idx);
@@ -369,14 +382,7 @@ pub(crate) fn convert_plain_borrowed_scalar(
 
         if sidx == POLYPHONIC {
             // Phrase-trie slow path: inline zero-alloc disambiguation.
-            let consumed = resolve_polyphonic(
-                conv,
-                tail,
-                ch,
-                ch_len,
-                &mut writer,
-                &mut out_idx,
-            );
+            let consumed = resolve_polyphonic(conv, tail, ch, ch_len, &mut writer, &mut out_idx);
             writer.commit_up_to(out_idx);
             pos += consumed;
             continue;
@@ -396,14 +402,15 @@ pub(crate) fn convert_plain_borrowed_scalar(
             // readings) as also reaching the sentinel. Format via the
             // runtime formatter rather than UB on a bogus slice.
             let s = conv.syllables.get(sidx as usize).copied().unwrap_or("?");
-            let owned = format_syllable_with(
-                s,
-                &PinyinOptions::with_style(PinyinStyle::Plain),
-            );
-            unsafe { writer.write_owned(out_idx, owned); }
+            let owned = format_syllable_with(s, &PinyinOptions::with_style(PinyinStyle::Plain));
+            unsafe {
+                writer.write_owned(out_idx, owned);
+            }
         } else {
             let s = plain_from_cp_packed(packed);
-            unsafe { writer.write_borrowed(out_idx, s); }
+            unsafe {
+                writer.write_borrowed(out_idx, s);
+            }
         }
         out_idx += 1;
         writer.commit_up_to(out_idx);
@@ -421,7 +428,6 @@ pub(crate) fn convert_plain_borrowed_scalar(
 #[cfg(feature = "test-hooks")]
 pub mod __test_hooks {
     pub use crate::pinyin::plain_tables::{
-        PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len,
-        plain_ptr_offset,
+        PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len, plain_ptr_offset,
     };
 }

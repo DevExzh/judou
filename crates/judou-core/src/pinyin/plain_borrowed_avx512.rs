@@ -177,6 +177,10 @@ fn classify_cjk_run_end(bytes: &[u8], start: usize) -> usize {
         && is_cjk_lead(bytes[p])
         && (bytes[p + 1] & 0xC0) == 0x80
         && (bytes[p + 2] & 0xC0) == 0x80
+        // Reject U+4000..U+4E00 (lead=0xE4 but cont1 < 0xB8). Same
+        // invariant the AVX-512 lane gather relies on. See matching
+        // fix in plain_borrowed_avx2.rs.
+        && !(bytes[p] == 0xE4 && bytes[p + 1] < 0xB8)
     {
         p += 3;
     }
@@ -275,7 +279,9 @@ fn scalar_tail(
                 && !index_bytes.is_empty()
             {
                 super::plain_borrowed_scalar::emit_phrase_indices_from_bytes(
-                    writer, out_idx, index_bytes,
+                    writer,
+                    out_idx,
+                    index_bytes,
                 );
                 writer.commit_up_to(*out_idx);
                 pos += matched_len;
@@ -303,9 +309,8 @@ fn scalar_tail(
             let offset = plain_ptr_offset(packed) as usize;
             let len = plain_ptr_len(packed) as usize;
             // SAFETY: build.rs enforces offset+len <= pool.len() and UTF-8.
-            let s: &'static str = unsafe {
-                std::str::from_utf8_unchecked(&PLAIN_STRING_POOL[offset..offset + len])
-            };
+            let s: &'static str =
+                unsafe { std::str::from_utf8_unchecked(&PLAIN_STRING_POOL[offset..offset + len]) };
             unsafe {
                 writer.write_borrowed(*out_idx, s);
             }
@@ -462,9 +467,7 @@ unsafe fn phrase_starter_mask(cps: __m512i, base_ptr: *const i32) -> __mmask16 {
     let word_idx = unsafe { _mm512_srli_epi32::<6>(off) };
     let bit_idx = unsafe { _mm512_and_si512(off, _mm512_set1_epi32(63)) };
     let lo_idx = unsafe { _mm512_slli_epi32::<1>(word_idx) };
-    let hi_idx = unsafe {
-        _mm512_or_si512(_mm512_slli_epi32::<1>(word_idx), _mm512_set1_epi32(1))
-    };
+    let hi_idx = unsafe { _mm512_or_si512(_mm512_slli_epi32::<1>(word_idx), _mm512_set1_epi32(1)) };
     // SAFETY: `off < 0x5200`, so `word_idx < 0x148`, and the
     // phrase-starter bitset is emitted with enough 64-bit words to
     // cover the whole flat table (see build.rs). Both 32-bit gather
@@ -472,9 +475,7 @@ unsafe fn phrase_starter_mask(cps: __m512i, base_ptr: *const i32) -> __mmask16 {
     let lo = unsafe { _mm512_i32gather_epi32::<4>(lo_idx, base_ptr) };
     let hi = unsafe { _mm512_i32gather_epi32::<4>(hi_idx, base_ptr) };
     // Pick `hi` if bit_idx >= 32, else `lo`.
-    let hi_select = unsafe {
-        _mm512_cmpgt_epi32_mask(bit_idx, _mm512_set1_epi32(31))
-    };
+    let hi_select = unsafe { _mm512_cmpgt_epi32_mask(bit_idx, _mm512_set1_epi32(31)) };
     let word = unsafe { _mm512_mask_blend_epi32(hi_select, lo, hi) };
     let sh = unsafe { _mm512_and_si512(bit_idx, _mm512_set1_epi32(31)) };
     let shifted = unsafe { _mm512_srlv_epi32(word, sh) };
@@ -621,8 +622,7 @@ unsafe fn avx512_cjk_run(
             // outer loop so the pipeline re-aligns on fresh blocks.
             if starter_lane > 0 {
                 let prefix_end = pos + starter_lane * 3;
-                let prefix_consumed =
-                    scalar_tail(conv, input, pos, prefix_end, writer, out_idx);
+                let prefix_consumed = scalar_tail(conv, input, pos, prefix_end, writer, out_idx);
                 pos += prefix_consumed;
                 consumed_chars += prefix_consumed / 3;
                 if pos >= end {
