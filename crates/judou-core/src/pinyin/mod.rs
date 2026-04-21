@@ -37,15 +37,27 @@ pub mod plain_borrowed_scalar;
 // Task 3.4: AVX2 variant of `convert_plain_borrowed`, defined standalone
 // here. Task 3.6 wires the runtime dispatcher that selects between
 // scalar / AVX2 / AVX-512 at `convert_with` entry.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "test-hooks")))]
 pub(crate) mod plain_borrowed_avx2;
+#[cfg(all(target_arch = "x86_64", feature = "test-hooks"))]
+pub mod plain_borrowed_avx2;
 
 // Task 3.5: AVX-512 widened (32 char/iter) variant. Feature-gated via
 // `plain-avx512` (default OFF — AVX-512 adoption is uneven on consumer
 // Zen, spec §5.1). Like plain_borrowed_avx2, the module is defined
 // standalone here; Task 3.6's runtime dispatcher wires it in.
-#[cfg(all(target_arch = "x86_64", feature = "plain-avx512"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "plain-avx512",
+    not(feature = "test-hooks")
+))]
 pub(crate) mod plain_borrowed_avx512;
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "plain-avx512",
+    feature = "test-hooks"
+))]
+pub mod plain_borrowed_avx512;
 
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod plain_tables;

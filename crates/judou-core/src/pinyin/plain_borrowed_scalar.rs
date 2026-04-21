@@ -283,7 +283,7 @@ pub(crate) fn resolve_sentinel_single_slot(
 /// Task 3.3: renamed from `convert_plain_borrowed` to
 /// `convert_plain_borrowed_scalar`; the Stage 3 runtime dispatcher
 /// (Task 3.6) will select between this and the AVX2 / AVX-512 siblings.
-pub(crate) fn convert_plain_borrowed_scalar(
+pub fn convert_plain_borrowed_scalar(
     conv: &PinyinConverter<'_>,
     input: &str,
 ) -> Vec<Cow<'static, str>> {

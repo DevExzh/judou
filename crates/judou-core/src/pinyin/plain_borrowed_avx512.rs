@@ -72,7 +72,7 @@ use super::{CJK_BASE, CJK_LIMIT, PinyinOptions, PinyinStyle};
 /// level (rather than inside this body) keeps the feature check out of
 /// the Plain hot path. Calling this on a host without AVX-512 is
 /// undefined behaviour.
-pub(crate) unsafe fn convert_plain_borrowed_avx512(
+pub unsafe fn convert_plain_borrowed_avx512(
     conv: &PinyinConverter<'_>,
     input: &str,
 ) -> Vec<Cow<'static, str>> {

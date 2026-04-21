@@ -64,7 +64,7 @@ use super::{CJK_BASE, CJK_LIMIT, PinyinOptions, PinyinStyle};
 /// that satisfies this contract; keeping the gate at the dispatcher
 /// level (rather than inside this body) keeps the feature check out of
 /// the Plain hot path.
-pub(crate) unsafe fn convert_plain_borrowed_avx2(
+pub unsafe fn convert_plain_borrowed_avx2(
     conv: &PinyinConverter<'_>,
     input: &str,
 ) -> Vec<Cow<'static, str>> {
