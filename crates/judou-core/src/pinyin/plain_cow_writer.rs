@@ -179,4 +179,23 @@ mod tests {
         assert_eq!(v.len(), 2);
         drop(v);
     }
+
+    /// Stage-3 Task 3.9: drive the writer through the scalar Plain path
+    /// under Miri. Covers happy path, polyphone slow path, char-trie
+    /// default (non-CJK), and ASCII passthrough. Miri cannot execute
+    /// SIMD intrinsics; `select_plain_fn()` returns the scalar variant
+    /// under Miri naturally (feature detection is always false).
+    #[cfg(miri)]
+    #[test]
+    fn miri_exercises_writer_and_scalar_plain() {
+        use crate::dict::DictData;
+        use crate::pinyin::PinyinConverter;
+        use crate::pinyin::plain_borrowed_scalar::convert_plain_borrowed_scalar;
+        let conv = PinyinConverter::new(DictData::global());
+        let inputs = ["中国人", "长大后的重庆人", "Hello 世界 123"];
+        for s in inputs {
+            let out = convert_plain_borrowed_scalar(&conv, s);
+            assert!(!out.is_empty(), "empty output for input {s:?}");
+        }
+    }
 }
