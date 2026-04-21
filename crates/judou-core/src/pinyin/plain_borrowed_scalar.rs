@@ -359,20 +359,30 @@ pub fn convert_plain_borrowed_scalar(
         if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
             && matched_len > ch_len
         {
-            debug_assert!(
-                matched_len % 3 == 0,
-                "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
-            );
-            let char_count = matched_len / 3;
-            if let Some(index_bytes) = conv
-                .phrase_trie
-                .phrase_pinyin_indices_bytes(value_bytes, char_count)
-                && !index_bytes.is_empty()
-            {
-                emit_phrase_indices_from_bytes(&mut writer, &mut out_idx, index_bytes);
-                writer.commit_up_to(out_idx);
-                pos += matched_len;
-                continue;
+            // Runtime guard: defence in depth. The DATrie upstream fix
+            // (reject input 0x00 in `longest_prefix_match`) removes the
+            // only known source of ragged matches, but pinyin correctness
+            // should not rely on every trie caller having that fix. A
+            // ragged match (length not a multiple of 3) cannot be consumed
+            // by the CJK lane, so fall through to flat-table classification
+            // for this one codepoint instead of panicking in debug or
+            // emitting garbage in release.
+            if matched_len.is_multiple_of(3) {
+                debug_assert!(
+                    matched_len % 3 == 0,
+                    "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
+                );
+                let char_count = matched_len / 3;
+                if let Some(index_bytes) = conv
+                    .phrase_trie
+                    .phrase_pinyin_indices_bytes(value_bytes, char_count)
+                    && !index_bytes.is_empty()
+                {
+                    emit_phrase_indices_from_bytes(&mut writer, &mut out_idx, index_bytes);
+                    writer.commit_up_to(out_idx);
+                    pos += matched_len;
+                    continue;
+                }
             }
         }
 
