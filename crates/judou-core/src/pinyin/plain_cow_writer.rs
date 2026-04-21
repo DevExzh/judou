@@ -181,10 +181,11 @@ mod tests {
     }
 
     /// Stage-3 Task 3.9: drive the writer through the scalar Plain path
-    /// under Miri. Covers happy path, polyphone slow path, char-trie
-    /// default (non-CJK), and ASCII passthrough. Miri cannot execute
-    /// SIMD intrinsics; `select_plain_fn()` returns the scalar variant
-    /// under Miri naturally (feature detection is always false).
+    /// under Miri. Covers ASCII passthrough, CJK mono (phrase-trie hit),
+    /// CJK polyphone slow path (phrase-trie disambiguation), and the
+    /// char-trie default lane (non-ASCII, non-CJK-Unified). Calls the
+    /// scalar entry point directly — Miri cannot execute SIMD intrinsics
+    /// and SIMD kernels are gated behind `#[target_feature]` elsewhere.
     #[cfg(miri)]
     #[test]
     fn miri_exercises_writer_and_scalar_plain() {
@@ -192,10 +193,16 @@ mod tests {
         use crate::pinyin::PinyinConverter;
         use crate::pinyin::plain_borrowed_scalar::convert_plain_borrowed_scalar;
         let conv = PinyinConverter::new(DictData::global());
-        let inputs = ["中国人", "长大后的重庆人", "Hello 世界 123"];
+        // "カタカナ" adds non-CJK-Unified scalars that exercise the
+        // char-trie default-reading branch in convert_plain_borrowed_scalar.
+        let inputs = ["中国人", "长大后的重庆人", "Hello 世界 123", "カタカナ"];
         for s in inputs {
             let out = convert_plain_borrowed_scalar(&conv, s);
             assert!(!out.is_empty(), "empty output for input {s:?}");
+            for cow in &out {
+                // Read each slot so Miri validates the MaybeUninit write.
+                let _ = cow.len();
+            }
         }
     }
 }
