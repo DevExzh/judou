@@ -539,6 +539,9 @@ unsafe fn commit_lane_block(
         _mm512_storeu_si512(buf.as_mut_ptr() as *mut __m512i, packed);
     }
 
+    // `buf[i]` reads pair with `*out_idx + i` writes that aren't on any
+    // buf-derived iterator — mirrors the AVX2 lane loop's structure.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..16 {
         let p = buf[i];
         if plain_ptr_is_sentinel(p) {
