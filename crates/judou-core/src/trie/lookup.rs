@@ -454,6 +454,50 @@ impl<'a> DATrie<'a> {
         Some(u16::from_le_bytes([self.vals[pos], self.vals[pos + 1]]))
     }
 
+    /// Borrow the raw LE-`u16` byte slice holding the syllable indices
+    /// for a phrase entry, without allocating.
+    ///
+    /// Returns `Some(slice)` where `slice.len() == count * 2` (each
+    /// syllable index is two little-endian bytes inside `self.vals`),
+    /// or `None` if `value_bytes` or the decoded offset is malformed.
+    /// The returned slice borrows from the trie's value region, whose
+    /// lifetime is tied to `&self` and ultimately to `DictData::global()`
+    /// (i.e. `'static` for the production converter).
+    ///
+    /// Used by the Stage-2 `convert_plain_borrowed` hot path to avoid
+    /// the per-match `Vec<u16>` allocation that
+    /// [`Self::get_phrase_pinyin_indices`] incurs; callers are expected
+    /// to iterate the slice two bytes at a time with
+    /// `u16::from_le_bytes`.
+    #[inline]
+    pub fn phrase_pinyin_indices_bytes(
+        &self,
+        value_bytes: &[u8],
+        expected_count: usize,
+    ) -> Option<&'a [u8]> {
+        if value_bytes.len() < 4 {
+            return None;
+        }
+        let offset = u32::from_le_bytes([
+            value_bytes[0],
+            value_bytes[1],
+            value_bytes[2],
+            value_bytes[3],
+        ]) as usize;
+
+        if offset >= self.vals.len() {
+            return None;
+        }
+        let char_count = self.vals[offset] as usize;
+        let count = char_count.min(expected_count);
+        let start = offset + 1;
+        let end = start + count * 2;
+        if end > self.vals.len() {
+            return None;
+        }
+        Some(&self.vals[start..end])
+    }
+
     /// Get syllable indices for a phrase entry.
     pub fn get_phrase_pinyin_indices(&self, value_bytes: &[u8], expected_count: usize) -> Vec<u16> {
         if value_bytes.len() < 4 {

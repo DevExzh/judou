@@ -12,21 +12,59 @@
 use super::plain_tables::{PLAIN_LEN_BY_CP, PLAIN_PTR_BY_CP, PLAIN_STRING_POOL};
 
 use super::format::format_syllable_with;
-use super::gather::disambiguate_phrase_indexed;
-use super::{CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions, PinyinStyle};
+use super::{
+    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions, PinyinStyle, SANDHI_SENTINEL,
+};
+use crate::dict::DictData;
 use std::borrow::Cow;
 
 /// Resolve one concrete (non-POLYPHONIC) syllable index to its Plain
-/// form. Used by the polyphone slow path, where we have the resolved
-/// idx but not its codepoint — so we can't direct-index into
-/// PLAIN_PTR_BY_CP and fall through to the runtime formatter.
+/// form. Used by the phrase-trie match block and the polyphone slow
+/// path, where we have the resolved idx but not its codepoint — so we
+/// can't direct-index into `PLAIN_PTR_BY_CP`. `syllables_plain()` is
+/// the syllable-indexed parallel of `PLAIN_STRING_POOL` (same baked
+/// strings) so the returned `Cow::Borrowed` points at the static
+/// dictionary blob, matching the monophonic lane's borrowedness
+/// contract (tests/pinyin_ref.rs::plain_syllables_borrow_from_baked_table).
 #[inline]
-fn plain_for_idx(conv: &PinyinConverter<'_>, idx: u16) -> Cow<'static, str> {
-    let s = conv.syllables.get(idx as usize).copied().unwrap_or("?");
-    Cow::Owned(format_syllable_with(
-        s,
-        &PinyinOptions::with_style(PinyinStyle::Plain),
-    ))
+fn plain_for_idx(_conv: &PinyinConverter<'_>, idx: u16) -> Cow<'static, str> {
+    let table = DictData::global().syllables_plain();
+    match table.get(idx as usize) {
+        Some(&s) => Cow::Borrowed(s),
+        None => Cow::Owned(format_syllable_with(
+            "?",
+            &PinyinOptions::with_style(PinyinStyle::Plain),
+        )),
+    }
+}
+
+/// Emit Plain syllables for a run of resolved phrase-trie indices,
+/// read directly from the trie's value-region byte slice (two LE bytes
+/// per `u16`). Shared between the longest-prefix-match block inside the
+/// CJK lane and the POLYPHONIC slow path: both loops map each decoded
+/// index via `plain_for_idx`, passing `SANDHI_SENTINEL` through as a
+/// `"?"` passthrough.
+///
+/// Task 2.8: the slice is borrowed from the `'static` trie value region
+/// (`DictData::global()`), so this avoids the per-match `Vec<u16>`
+/// allocation that `get_phrase_pinyin_indices` used to return.
+#[inline]
+fn emit_phrase_indices_from_bytes(
+    out: &mut Vec<Cow<'static, str>>,
+    conv: &PinyinConverter<'_>,
+    index_bytes: &[u8],
+) {
+    debug_assert!(index_bytes.len().is_multiple_of(2));
+    let mut i = 0;
+    while i + 2 <= index_bytes.len() {
+        let idx = u16::from_le_bytes([index_bytes[i], index_bytes[i + 1]]);
+        if idx == SANDHI_SENTINEL {
+            out.push(Cow::Borrowed("?"));
+        } else {
+            out.push(plain_for_idx(conv, idx));
+        }
+        i += 2;
+    }
 }
 
 /// Borrow the Plain form for a CJK codepoint whose flat-table entry is
@@ -98,6 +136,9 @@ pub(crate) fn convert_plain_borrowed(
         // Monophonic characters like `银` still need the phrase lookup
         // so that `银行` resolves to ["yin", "hang"] rather than
         // defaulting each char independently.
+        //
+        // Task 2.8: read indices directly from the trie's byte region
+        // (zero allocation) via `phrase_pinyin_indices_bytes`.
         let tail = &bytes[pos..];
         if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
             && matched_len > ch_len
@@ -107,17 +148,12 @@ pub(crate) fn convert_plain_borrowed(
                 "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
             );
             let char_count = matched_len / 3;
-            let indices = conv
+            if let Some(index_bytes) = conv
                 .phrase_trie
-                .get_phrase_pinyin_indices(value_bytes, char_count);
-            if !indices.is_empty() {
-                for &pidx in &indices {
-                    if pidx == super::SANDHI_SENTINEL {
-                        out.push(Cow::Borrowed("?"));
-                    } else {
-                        out.push(plain_for_idx(conv, pidx));
-                    }
-                }
+                .phrase_pinyin_indices_bytes(value_bytes, char_count)
+                && !index_bytes.is_empty()
+            {
+                emit_phrase_indices_from_bytes(&mut out, conv, index_bytes);
                 pos += matched_len;
                 continue;
             }
@@ -128,20 +164,49 @@ pub(crate) fn convert_plain_borrowed(
         let sidx = conv.flat_table[idx];
 
         if sidx == POLYPHONIC {
-            // Phrase-trie slow path: `disambiguate_phrase_indexed`
-            // returns a Vec of resolved syllable indices plus the
-            // number of input bytes consumed. For each resolved idx
-            // we fall through to the runtime formatter (we no longer
-            // have the underlying codepoint-to-ptr mapping in hand).
-            let (idx_vec, consumed) = disambiguate_phrase_indexed(conv, input, pos, ch);
-            for &ridx in &idx_vec {
-                if ridx == super::SANDHI_SENTINEL {
-                    out.push(Cow::Borrowed("?"));
-                } else {
-                    out.push(plain_for_idx(conv, ridx));
+            // Phrase-trie slow path: inline zero-alloc disambiguation.
+            // Mirrors `gather::disambiguate_phrase_indexed` but emits
+            // directly into `out` without constructing a `Vec<u16>`
+            // intermediate. Tone-mark / heteronym lanes still use the
+            // owned-Vec variant; this inline copy is Plain-specific.
+            if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
+                && matched_len > 0
+            {
+                debug_assert!(
+                    matched_len % 3 == 0,
+                    "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
+                );
+                let char_count = matched_len / 3;
+                if let Some(index_bytes) = conv
+                    .phrase_trie
+                    .phrase_pinyin_indices_bytes(value_bytes, char_count)
+                    && !index_bytes.is_empty()
+                {
+                    emit_phrase_indices_from_bytes(&mut out, conv, index_bytes);
+                    pos += matched_len;
+                    continue;
+                }
+                // Fall through to single-char phrase-first-index lookup.
+                if let Some(single_idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes) {
+                    if single_idx == SANDHI_SENTINEL {
+                        out.push(Cow::Borrowed("?"));
+                    } else {
+                        out.push(plain_for_idx(conv, single_idx));
+                    }
+                    pos += ch_len;
+                    continue;
                 }
             }
-            pos += consumed;
+            if let Some(single_idx) = conv.char_trie.default_reading(ch) {
+                if single_idx == SANDHI_SENTINEL {
+                    out.push(Cow::Borrowed("?"));
+                } else {
+                    out.push(plain_for_idx(conv, single_idx));
+                }
+            } else {
+                out.push(Cow::Borrowed("?"));
+            }
+            pos += ch_len;
             continue;
         }
 
