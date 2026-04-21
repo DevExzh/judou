@@ -130,7 +130,7 @@ fn convert_with_all_styles_minimal_alloc_after_warmup() {
             // base overhead. Observed: 17.
             PinyinStyle::ToneMark => 19,
             // Stage 2 (Task 2.5 + 2.8) rewires Plain+!v_to_u through
-            // the scalar direct-gather `convert_plain_borrowed`, which
+            // the scalar direct-gather `convert_plain_borrowed_scalar`, which
             // never calls `format_syllable_with` and never runs
             // `apply_tone_sandhi` on the hot path. The phrase-trie /
             // polyphone slow path also borrows from

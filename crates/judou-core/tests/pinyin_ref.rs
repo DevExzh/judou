@@ -18,7 +18,7 @@ fn tonemark_syllables_are_borrowed() {
 #[test]
 fn plain_syllables_borrow_from_baked_table() {
     // Stage 2 (Task 2.5) rewires `convert_with` for Plain+!v_to_u into
-    // `convert_plain_borrowed`, which gathers directly from the baked
+    // `convert_plain_borrowed_scalar`, which gathers directly from the baked
     // PLAIN_PTR_BY_CP / PLAIN_STRING_POOL tables and emits
     // `Cow::Borrowed` slices into the static string pool. This reverses
     // the pre-Task-G invariant ("Plain must own (tone-stripped)")

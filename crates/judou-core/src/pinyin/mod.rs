@@ -30,9 +30,9 @@ pub mod gather;
 pub(crate) mod tonemark_borrowed;
 
 #[cfg(not(feature = "test-hooks"))]
-pub(crate) mod plain_borrowed;
+pub(crate) mod plain_borrowed_scalar;
 #[cfg(feature = "test-hooks")]
-pub mod plain_borrowed;
+pub mod plain_borrowed_scalar;
 
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod plain_tables;
@@ -225,7 +225,7 @@ impl<'a> PinyinConverter<'a> {
         // Stage 2 (spec §5.2): scalar direct-gather for Plain under default flags.
         // All other style/flag combos stay on the Task-B/G tone-mark path below.
         if opts.style == PinyinStyle::Plain && !opts.v_to_u {
-            return plain_borrowed::convert_plain_borrowed(self, input);
+            return plain_borrowed_scalar::convert_plain_borrowed_scalar(self, input);
         }
         let (tone_mark_result, has_pinyin, sandhi_indices) = gather::convert_raw(self, input);
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {

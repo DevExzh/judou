@@ -4,7 +4,7 @@
 //! The same invariants are enforced at build time inside
 //! `write_plain_tables`; this file re-checks them at runtime so any
 //! codegen bug that writes a bogus blob produces a loud test failure
-//! rather than UB inside `plain_borrowed::convert_plain_borrowed`.
+//! rather than UB inside `plain_borrowed_scalar::convert_plain_borrowed_scalar`.
 //!
 //! Access to the baked tables goes through an internal `__test_hooks`
 //! module gated behind the `test-hooks` Cargo feature so the production
@@ -14,7 +14,7 @@ use judou_core::{
     PinyinOptions, PinyinStyle,
     dict::DictData,
     pinyin::format_syllable_with,
-    pinyin::plain_borrowed::__test_hooks::{
+    pinyin::plain_borrowed_scalar::__test_hooks::{
         PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len, plain_ptr_offset,
     },
 };

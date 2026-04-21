@@ -464,7 +464,7 @@ impl<'a> DATrie<'a> {
     /// lifetime is tied to `&self` and ultimately to `DictData::global()`
     /// (i.e. `'static` for the production converter).
     ///
-    /// Used by the Stage-2 `convert_plain_borrowed` hot path to avoid
+    /// Used by the Stage-2 `convert_plain_borrowed_scalar` hot path to avoid
     /// the per-match `Vec<u16>` allocation that
     /// [`Self::get_phrase_pinyin_indices`] incurs; callers are expected
     /// to iterate the slice two bytes at a time with

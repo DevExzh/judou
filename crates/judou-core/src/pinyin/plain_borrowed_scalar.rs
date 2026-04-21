@@ -8,7 +8,14 @@
 //!
 //! Sandhi is skipped outright: spec §6.3 invariant 5 guarantees Plain
 //! is sandhi-invariant, enforced at build time in `write_plain_tables`.
+//!
+//! Stage 3 (Task 3.3) renamed this file from `plain_borrowed.rs` to
+//! `plain_borrowed_scalar.rs` to make room for the AVX2 / AVX-512 siblings
+//! (Tasks 3.4 / 3.5) and retrofitted the slot writer onto
+//! [`PlainCowWriter`] so the scalar and SIMD variants share one audited
+//! `unsafe` writer (spec §11).
 
+use super::plain_cow_writer::PlainCowWriter;
 use super::plain_tables::{
     PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len, plain_ptr_offset,
 };
@@ -50,17 +57,33 @@ fn plain_for_idx(idx: u16) -> Cow<'static, str> {
 /// Task 2.8: the slice is borrowed from the `'static` trie value region
 /// (`DictData::global()`), so this avoids the per-match `Vec<u16>`
 /// allocation that `get_phrase_pinyin_indices` used to return.
+///
+/// Task 3.3: writes go through [`PlainCowWriter`] so the scalar and
+/// SIMD Plain paths share one audited `unsafe` writer (spec §11).
 #[inline]
-fn emit_phrase_indices_from_bytes(out: &mut Vec<Cow<'static, str>>, index_bytes: &[u8]) {
+fn emit_phrase_indices_from_bytes(
+    writer: &mut PlainCowWriter,
+    out_idx: &mut usize,
+    index_bytes: &[u8],
+) {
     debug_assert!(index_bytes.len().is_multiple_of(2));
     let mut i = 0;
     while i + 2 <= index_bytes.len() {
         let idx = u16::from_le_bytes([index_bytes[i], index_bytes[i + 1]]);
+        // SAFETY: `*out_idx < writer.capacity()` is guaranteed by the
+        // `input.len()` capacity bound in `convert_plain_borrowed_scalar`:
+        // every phrase index corresponds to one CJK character (3 UTF-8
+        // bytes), so the total emitted slot count is bounded by
+        // `input.len()`.
         if idx == SANDHI_SENTINEL {
-            out.push(Cow::Borrowed("?"));
+            unsafe { writer.write_borrowed(*out_idx, "?"); }
         } else {
-            out.push(plain_for_idx(idx));
+            match plain_for_idx(idx) {
+                Cow::Borrowed(s) => unsafe { writer.write_borrowed(*out_idx, s) },
+                Cow::Owned(s) => unsafe { writer.write_owned(*out_idx, s) },
+            }
         }
+        *out_idx += 1;
         i += 2;
     }
 }
@@ -70,7 +93,7 @@ fn emit_phrase_indices_from_bytes(out: &mut Vec<Cow<'static, str>>, index_bytes:
 /// once on the hot path — the monophonic CJK lane reuses the already-probed
 /// `u32` (avoids a second table load inside the sentinel branch).
 #[inline]
-fn plain_from_cp_packed(packed: u32) -> Cow<'static, str> {
+fn plain_from_cp_packed(packed: u32) -> &'static str {
     debug_assert!(
         !plain_ptr_is_sentinel(packed),
         "plain_from_cp_packed called on sentinel slot"
@@ -79,28 +102,45 @@ fn plain_from_cp_packed(packed: u32) -> Cow<'static, str> {
     let len = plain_ptr_len(packed) as usize;
     let slice = &PLAIN_STRING_POOL[offset..offset + len];
     // Safety: build-time invariant 1 guarantees this slice is valid UTF-8.
-    Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(slice) })
+    unsafe { std::str::from_utf8_unchecked(slice) }
 }
 
 /// Stage 2 entry point — scalar direct-gather for Plain under default
 /// `PinyinOptions` (v_to_u=false). Caller (pinyin/mod.rs::convert_with)
 /// guarantees those preconditions.
-pub(crate) fn convert_plain_borrowed(
+///
+/// Task 3.3: renamed from `convert_plain_borrowed` to
+/// `convert_plain_borrowed_scalar`; the Stage 3 runtime dispatcher
+/// (Task 3.6) will select between this and the AVX2 / AVX-512 siblings.
+pub(crate) fn convert_plain_borrowed_scalar(
     conv: &PinyinConverter<'_>,
     input: &str,
 ) -> Vec<Cow<'static, str>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos: usize = 0;
-    let mut out: Vec<Cow<'static, str>> = Vec::with_capacity(input.len() / 2);
+
+    // Writer capacity: `input.len()` is a safe upper bound on emitted
+    // slots. Each emitted slot consumes either 1 ASCII byte (ASCII
+    // fast-skip / non-CJK passthrough minimum) or ≥ 3 input bytes (CJK
+    // mono/polyphone/phrase lanes — CJK UTF-8 is 3 bytes and every
+    // phrase index corresponds to one such character). So the total
+    // slot count is bounded by `input.len()`.
+    let mut writer = PlainCowWriter::with_capacity(input.len());
+    let mut out_idx: usize = 0;
 
     while pos < len {
         // Outer layer: ASCII fast-skip, identical to tonemark_borrowed.rs.
         let skip = crate::simd::ascii_skip(&bytes[pos..]);
         if skip > 0 {
             for i in 0..skip {
-                out.push(Cow::Owned(input[pos + i..pos + i + 1].to_owned()));
+                // SAFETY: out_idx < writer.capacity() — see capacity rationale above.
+                unsafe {
+                    writer.write_owned(out_idx, input[pos + i..pos + i + 1].to_owned());
+                }
+                out_idx += 1;
             }
+            writer.commit_up_to(out_idx);
             pos += skip;
             continue;
         }
@@ -114,19 +154,23 @@ pub(crate) fn convert_plain_borrowed(
 
         if !(CJK_BASE..CJK_LIMIT).contains(&cp) {
             // Non-CJK non-ASCII: char-trie default reading or passthrough.
+            // SAFETY: out_idx < writer.capacity() — see capacity rationale above.
             if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
                 let s = conv
                     .syllables
                     .get(reading_idx as usize)
                     .copied()
                     .unwrap_or("?");
-                out.push(Cow::Owned(format_syllable_with(
+                let owned = format_syllable_with(
                     s,
                     &PinyinOptions::with_style(PinyinStyle::Plain),
-                )));
+                );
+                unsafe { writer.write_owned(out_idx, owned); }
             } else {
-                out.push(Cow::Owned(ch.to_string()));
+                unsafe { writer.write_owned(out_idx, ch.to_string()); }
             }
+            out_idx += 1;
+            writer.commit_up_to(out_idx);
             pos += ch_len;
             continue;
         }
@@ -153,7 +197,8 @@ pub(crate) fn convert_plain_borrowed(
                 .phrase_pinyin_indices_bytes(value_bytes, char_count)
                 && !index_bytes.is_empty()
             {
-                emit_phrase_indices_from_bytes(&mut out, index_bytes);
+                emit_phrase_indices_from_bytes(&mut writer, &mut out_idx, index_bytes);
+                writer.commit_up_to(out_idx);
                 pos += matched_len;
                 continue;
             }
@@ -166,7 +211,7 @@ pub(crate) fn convert_plain_borrowed(
         if sidx == POLYPHONIC {
             // Phrase-trie slow path: inline zero-alloc disambiguation.
             // Mirrors `gather::disambiguate_phrase_indexed` but emits
-            // directly into `out` without constructing a `Vec<u16>`
+            // directly into the writer without constructing a `Vec<u16>`
             // intermediate. Tone-mark / heteronym lanes still use the
             // owned-Vec variant; this inline copy is Plain-specific.
             if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
@@ -182,30 +227,43 @@ pub(crate) fn convert_plain_borrowed(
                     .phrase_pinyin_indices_bytes(value_bytes, char_count)
                     && !index_bytes.is_empty()
                 {
-                    emit_phrase_indices_from_bytes(&mut out, index_bytes);
+                    emit_phrase_indices_from_bytes(&mut writer, &mut out_idx, index_bytes);
+                    writer.commit_up_to(out_idx);
                     pos += matched_len;
                     continue;
                 }
                 // Fall through to single-char phrase-first-index lookup.
                 if let Some(single_idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes) {
+                    // SAFETY: out_idx < writer.capacity().
                     if single_idx == SANDHI_SENTINEL {
-                        out.push(Cow::Borrowed("?"));
+                        unsafe { writer.write_borrowed(out_idx, "?"); }
                     } else {
-                        out.push(plain_for_idx(single_idx));
+                        match plain_for_idx(single_idx) {
+                            Cow::Borrowed(s) => unsafe { writer.write_borrowed(out_idx, s) },
+                            Cow::Owned(s) => unsafe { writer.write_owned(out_idx, s) },
+                        }
                     }
+                    out_idx += 1;
+                    writer.commit_up_to(out_idx);
                     pos += ch_len;
                     continue;
                 }
             }
+            // SAFETY: out_idx < writer.capacity().
             if let Some(single_idx) = conv.char_trie.default_reading(ch) {
                 if single_idx == SANDHI_SENTINEL {
-                    out.push(Cow::Borrowed("?"));
+                    unsafe { writer.write_borrowed(out_idx, "?"); }
                 } else {
-                    out.push(plain_for_idx(single_idx));
+                    match plain_for_idx(single_idx) {
+                        Cow::Borrowed(s) => unsafe { writer.write_borrowed(out_idx, s) },
+                        Cow::Owned(s) => unsafe { writer.write_owned(out_idx, s) },
+                    }
                 }
             } else {
-                out.push(Cow::Borrowed("?"));
+                unsafe { writer.write_borrowed(out_idx, "?"); }
             }
+            out_idx += 1;
+            writer.commit_up_to(out_idx);
             pos += ch_len;
             continue;
         }
@@ -218,22 +276,27 @@ pub(crate) fn convert_plain_borrowed(
             !plain_ptr_is_sentinel(packed),
             "spec §6.3 invariant 1 violated at cp={cp:#X} (flat={sidx})"
         );
+        // SAFETY: out_idx < writer.capacity().
         if plain_ptr_is_sentinel(packed) {
             // Defence-in-depth: spec §6.2 calls out "unmapped" (char-trie
             // readings) as also reaching the sentinel. Format via the
             // runtime formatter rather than UB on a bogus slice.
             let s = conv.syllables.get(sidx as usize).copied().unwrap_or("?");
-            out.push(Cow::Owned(format_syllable_with(
+            let owned = format_syllable_with(
                 s,
                 &PinyinOptions::with_style(PinyinStyle::Plain),
-            )));
+            );
+            unsafe { writer.write_owned(out_idx, owned); }
         } else {
-            out.push(plain_from_cp_packed(packed));
+            let s = plain_from_cp_packed(packed);
+            unsafe { writer.write_borrowed(out_idx, s); }
         }
+        out_idx += 1;
+        writer.commit_up_to(out_idx);
         pos += ch_len;
     }
 
-    out
+    writer.finish()
 }
 
 /// Test-only surface re-exporting the baked Stage-2 Plain tables so

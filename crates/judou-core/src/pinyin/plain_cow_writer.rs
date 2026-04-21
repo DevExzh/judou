@@ -29,9 +29,6 @@ use std::ptr;
 
 // Task 3.2 introduces this type standalone; Task 3.3 retrofits `plain_borrowed`
 // to use it and Tasks 3.4/3.5 wire it into the AVX2 / AVX-512 Plain paths.
-// Until then the type is unused outside its own panic-safety tests, so the
-// dead-code lint must be silenced at the module level.
-#[allow(dead_code)]
 pub(crate) struct PlainCowWriter {
     vec: Vec<Cow<'static, str>>,
     /// Number of slots that hold an initialized Cow. The DropGuard bumps
@@ -39,7 +36,6 @@ pub(crate) struct PlainCowWriter {
     high_water: usize,
 }
 
-#[allow(dead_code)]
 impl PlainCowWriter {
     #[inline]
     pub(crate) fn with_capacity(cap: usize) -> Self {
@@ -61,7 +57,7 @@ impl PlainCowWriter {
 
     /// # Safety
     /// `idx` must be < `self.capacity()` and the slot must be uninitialized.
-    #[inline(always)]
+    #[inline]
     pub(crate) unsafe fn write_owned(&mut self, idx: usize, s: String) {
         debug_assert!(idx < self.vec.capacity());
         let base = self.vec.as_mut_ptr() as *mut MaybeUninit<Cow<'static, str>>;
@@ -77,8 +73,20 @@ impl PlainCowWriter {
         self.high_water = new_len;
     }
 
+    // `capacity` and `len` are not consumed by the scalar path (which
+    // tracks `out_idx` locally) but will be consumed by the AVX2 / AVX-512
+    // siblings (Tasks 3.4 / 3.5) where the SIMD-store base pointer needs
+    // a capacity assertion and the tail cleanup needs the running length.
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn capacity(&self) -> usize { self.vec.capacity() }
+
+    /// Number of slots currently marked as initialized (monotonic via
+    /// `commit_up_to`). Used by tests and Stage-3 SIMD lanes that want
+    /// to know the running output length without consuming the writer.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize { self.high_water }
 
     /// Consume the writer, returning the `Vec` with `len = high_water`.
     #[inline]
@@ -134,5 +142,26 @@ mod tests {
         assert_eq!(v.len(), 3);
         assert_eq!(&*v[0], "a");
         assert_eq!(&*v[2], "c");
+    }
+
+    /// After `finish()` the writer's internal `Vec` has been `mem::take`n
+    /// and `high_water` reset to 0, so dropping the returned
+    /// `PlainCowWriter` shell must not attempt to drop any `Cow`s (no
+    /// double-drop, no UB). This is the post-success path counterpart to
+    /// `dropguard_drops_prefix_on_panic`.
+    #[test]
+    fn finish_then_drop_is_noop() {
+        let mut w = PlainCowWriter::with_capacity(3);
+        unsafe {
+            w.write_borrowed(0, "x");
+            w.write_owned(1, String::from("y"));
+        }
+        w.commit_up_to(2);
+        let v = w.finish();
+        // `w` is consumed by `finish`; explicit drop of `v` here proves
+        // ownership transferred cleanly and no double-free occurs when
+        // both `v` and the residual `w`-shell went out of scope.
+        assert_eq!(v.len(), 2);
+        drop(v);
     }
 }
