@@ -86,11 +86,12 @@ impl Judou {
 
     /// Segment `input` into words and return string slices.
     ///
-    /// For inputs above a size threshold (currently 64 KiB) and
-    /// [`SegmentMode::Dag`], this will split the input at sentence
-    /// punctuation / newlines and segment chunks in parallel using a
-    /// scoped thread pool, producing byte-exact equivalent output to
-    /// the serial path.
+    /// For inputs above a size threshold (currently 64 KiB) and for
+    /// any of the core modes ([`SegmentMode::Dag`], [`SegmentMode::Forward`],
+    /// [`SegmentMode::Reverse`], [`SegmentMode::Bidirectional`]), this
+    /// will split the input at sentence punctuation / newlines and
+    /// segment chunks in parallel using a scoped thread pool,
+    /// producing byte-exact equivalent output to the serial path.
     pub fn segment<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<&'a str> {
         if let Some(ranges) = segment::parallel::segment_parallel(&self.pool, input, mode) {
             return ranges.iter().map(|r| &input[r.start..r.end]).collect();

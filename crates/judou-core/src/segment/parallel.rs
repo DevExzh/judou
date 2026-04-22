@@ -1,6 +1,6 @@
 // crates/judou-core/src/segment/parallel.rs
 //
-// Parallel DAG segmentation for large inputs.
+// Parallel segmentation for large inputs.
 //
 // Strategy: split the input at "safe" boundaries (newlines + sentence
 // punctuation that every jieba-style segmenter treats as hard breaks),
@@ -8,17 +8,26 @@
 // concatenate the ranges (rewriting offsets to be absolute).
 //
 // Correctness note: sentence punctuation and newlines are always
-// singleton tokens in DAG mode — they're ASCII/3-byte CJK characters
-// that the dictionary contains as single entries (if at all) and the
-// HMM OOV pass will never merge a run that starts or ends with
-// non-CJK (the `is_single_unknown_cjk` predicate rejects them). That
-// means splitting *after* such a character yields ranges that a
-// whole-input segmentation would also have produced, and the output
-// is byte-exact equivalent.
+// singleton tokens in every supported mode — they're ASCII/3-byte CJK
+// characters that the dictionary contains as single entries (if at
+// all). In DAG mode, the HMM OOV pass never merges a run that starts
+// or ends with non-CJK (`is_single_unknown_cjk` rejects them). In
+// forward/reverse max-match, break chars always terminate a word
+// because no dictionary entry contains them mid-word. That means
+// splitting *after* such a character yields ranges byte-exact
+// equivalent to a whole-input segmentation.
+//
+// Bidirectional is a special case: its "pick forward vs reverse"
+// decision sums single-char counts over the *entire* input. To
+// preserve byte-exact equivalence we run both forward and reverse in
+// each worker (producing two range-sets and their singles counts),
+// aggregate the singles counts globally on the stitcher, then pick
+// the winning side per chunk.
 
 use core::ops::Range;
 
 use crate::segment::SegmentMode;
+use crate::segment::mmseg::{forward_max_match, reverse_max_match};
 use crate::segment::pool::SegmenterPool;
 
 /// Minimum input size at which we consider going parallel.
@@ -167,21 +176,56 @@ fn utf8_char_len(lead: u8) -> usize {
     }
 }
 
+/// Estimate an upper-bound on the number of ranges a chunk will produce.
+///
+/// CJK characters are 3 bytes and each produces at most one range
+/// (usually fewer when words are merged). ASCII characters are 1 byte
+/// and each produces one range in the worst case. We pick
+/// `chunk_bytes / 2 + 4` as a safe upper bound that is rarely exceeded
+/// in practice: it bounds both the all-ASCII case (+100% headroom vs
+/// CJK) and the pathological single-CJK-char case, while being small
+/// enough to matter for reducing realloc churn.
+#[inline]
+fn estimate_chunk_ranges(chunk_bytes: usize) -> usize {
+    chunk_bytes / 2 + 4
+}
+
+/// Count the number of segments that span exactly one UTF-8 character.
+///
+/// Duplicated from `mmseg.rs` (same logic, different module boundary —
+/// `mmseg::count_single_char_words` is private). Used only by the
+/// parallel bidirectional path.
+#[inline]
+fn count_single_char_words(input: &[u8], segments: &[Range<usize>]) -> usize {
+    segments
+        .iter()
+        .filter(|r| {
+            let span = &input[r.start..r.end];
+            span.len() == utf8_char_len(span[0])
+        })
+        .count()
+}
+
 /// Segment `input` in parallel if it's large enough, otherwise fall
 /// back to single-threaded. Returns ranges into the original input.
 ///
-/// This is only called for `SegmentMode::Dag` — other modes fall
-/// through to the serial path.
+/// Supports all jieba-style core modes: Dag, Forward, Reverse,
+/// Bidirectional. Other modes (Full, CutForSearch) fall through to
+/// the serial path.
 pub(crate) fn segment_parallel(
     pool: &SegmenterPool,
     input: &str,
     mode: SegmentMode,
 ) -> Option<Vec<Range<usize>>> {
-    // Only Dag mode is supported by the parallel path for now; other
-    // modes (Forward/Reverse/Bidi/Full/CutForSearch) have different
-    // break semantics and fewer gains.
-    if !matches!(mode, SegmentMode::Dag) {
-        return None;
+    // Only the four core modes go parallel. Full (cut_all) and
+    // CutForSearch have different break semantics / overlapping
+    // outputs that don't map cleanly onto chunk stitching.
+    match mode {
+        SegmentMode::Dag
+        | SegmentMode::Forward
+        | SegmentMode::Reverse
+        | SegmentMode::Bidirectional => {},
+        _ => return None,
     }
     if input.len() < PARALLEL_THRESHOLD_BYTES {
         return None;
@@ -201,10 +245,27 @@ pub(crate) fn segment_parallel(
     // Compute (start, end) pairs.
     let chunks: Vec<(usize, usize)> = splits.windows(2).map(|w| (w[0], w[1])).collect();
 
-    // Spawn scoped threads: each takes its chunk, acquires a pooled
-    // segmenter, segments, and writes its ranges (with absolute offsets)
-    // into a pre-sized Vec.
-    let mut results: Vec<Vec<Range<usize>>> = (0..chunks.len()).map(|_| Vec::new()).collect();
+    match mode {
+        SegmentMode::Dag => Some(run_parallel_dag(pool, input, &chunks)),
+        SegmentMode::Forward => Some(run_parallel_forward(input, &chunks)),
+        SegmentMode::Reverse => Some(run_parallel_reverse(input, &chunks)),
+        SegmentMode::Bidirectional => Some(run_parallel_bidi(input, &chunks)),
+        _ => unreachable!(),
+    }
+}
+
+/// Parallel DAG worker loop. Each thread acquires a pooled segmenter
+/// and segments its chunk; per-chunk range Vecs are pre-sized by an
+/// upper-bound estimate to eliminate realloc churn inside the loop.
+fn run_parallel_dag(
+    pool: &SegmenterPool,
+    input: &str,
+    chunks: &[(usize, usize)],
+) -> Vec<Range<usize>> {
+    let mut results: Vec<Vec<Range<usize>>> = chunks
+        .iter()
+        .map(|&(s, e)| Vec::with_capacity(estimate_chunk_ranges(e - s)))
+        .collect();
 
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(chunks.len());
@@ -217,25 +278,203 @@ pub(crate) fn segment_parallel(
             handles.push(s.spawn(move || {
                 let mut guard = pool_ref.acquire();
                 let chunk_ranges = guard.segment(chunk_str, SegmentMode::Dag);
-                slot.reserve(chunk_ranges.len());
+                // slot is already pre-sized; this reserve is a no-op
+                // on the happy path but protects against under-estimate.
+                if slot.capacity() < chunk_ranges.len() {
+                    slot.reserve(chunk_ranges.len() - slot.capacity());
+                }
                 for r in chunk_ranges {
                     slot.push((r.start + offset)..(r.end + offset));
                 }
             }));
         }
         for h in handles {
-            // Propagate panics from workers.
             let _ = h.join();
         }
     });
 
-    // Stitch.
+    stitch(results)
+}
+
+/// Parallel forward max-match worker loop. Uses the global dictionary
+/// trie directly (no pooled segmenter state needed — max-match is
+/// stateless beyond the trie). Per-chunk Vecs are pre-sized.
+fn run_parallel_forward(input: &str, chunks: &[(usize, usize)]) -> Vec<Range<usize>> {
+    let dict = crate::dict::DictData::global();
+    let trie = dict.seg_trie();
+
+    let mut results: Vec<Vec<Range<usize>>> = chunks
+        .iter()
+        .map(|&(s, e)| Vec::with_capacity(estimate_chunk_ranges(e - s)))
+        .collect();
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        let results_slots: Vec<&mut Vec<Range<usize>>> = results.iter_mut().collect();
+
+        for (slot, (start, end)) in results_slots.into_iter().zip(chunks.iter().copied()) {
+            let chunk_bytes = &input.as_bytes()[start..end];
+            let offset = start;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<Range<usize>> =
+                    Vec::with_capacity(estimate_chunk_ranges(chunk_bytes.len()));
+                forward_max_match(chunk_bytes, trie, &mut local);
+                if slot.capacity() < local.len() {
+                    slot.reserve(local.len() - slot.capacity());
+                }
+                for r in local {
+                    slot.push((r.start + offset)..(r.end + offset));
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    stitch(results)
+}
+
+/// Parallel reverse max-match worker loop. Same structure as forward.
+fn run_parallel_reverse(input: &str, chunks: &[(usize, usize)]) -> Vec<Range<usize>> {
+    let dict = crate::dict::DictData::global();
+    let trie = dict.seg_trie();
+
+    let mut results: Vec<Vec<Range<usize>>> = chunks
+        .iter()
+        .map(|&(s, e)| Vec::with_capacity(estimate_chunk_ranges(e - s)))
+        .collect();
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        let results_slots: Vec<&mut Vec<Range<usize>>> = results.iter_mut().collect();
+
+        for (slot, (start, end)) in results_slots.into_iter().zip(chunks.iter().copied()) {
+            let chunk_bytes = &input.as_bytes()[start..end];
+            let offset = start;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<Range<usize>> =
+                    Vec::with_capacity(estimate_chunk_ranges(chunk_bytes.len()));
+                reverse_max_match(chunk_bytes, trie, &mut local);
+                if slot.capacity() < local.len() {
+                    slot.reserve(local.len() - slot.capacity());
+                }
+                for r in local {
+                    slot.push((r.start + offset)..(r.end + offset));
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    stitch(results)
+}
+
+/// Parallel bidirectional max-match. Each worker computes BOTH the
+/// forward and reverse segmentation of its chunk plus their
+/// single-char counts. The stitcher sums the counts globally and
+/// picks forward-or-reverse per the standard bidi rule (forward wins
+/// on tie), then concatenates the chosen side from each chunk.
+///
+/// This preserves byte-exact equivalence with the serial bidi path:
+/// since chunks are split at hard-break punctuation that is always a
+/// singleton in both forward and reverse, each chunk's fwd and rev
+/// results are independent of the rest, and the global singles sums
+/// equal the whole-input counts.
+fn run_parallel_bidi(input: &str, chunks: &[(usize, usize)]) -> Vec<Range<usize>> {
+    let dict = crate::dict::DictData::global();
+    let trie = dict.seg_trie();
+
+    // Per-chunk (forward_ranges, reverse_ranges, fwd_singles, rev_singles).
+    struct ChunkOut {
+        fwd: Vec<Range<usize>>,
+        rev: Vec<Range<usize>>,
+        fwd_singles: usize,
+        rev_singles: usize,
+    }
+
+    let mut outs: Vec<ChunkOut> = chunks
+        .iter()
+        .map(|&(s, e)| ChunkOut {
+            fwd: Vec::with_capacity(estimate_chunk_ranges(e - s)),
+            rev: Vec::with_capacity(estimate_chunk_ranges(e - s)),
+            fwd_singles: 0,
+            rev_singles: 0,
+        })
+        .collect();
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        let outs_slots: Vec<&mut ChunkOut> = outs.iter_mut().collect();
+
+        for (slot, (start, end)) in outs_slots.into_iter().zip(chunks.iter().copied()) {
+            let chunk_bytes = &input.as_bytes()[start..end];
+            let offset = start;
+            handles.push(s.spawn(move || {
+                let mut local_fwd: Vec<Range<usize>> =
+                    Vec::with_capacity(estimate_chunk_ranges(chunk_bytes.len()));
+                forward_max_match(chunk_bytes, trie, &mut local_fwd);
+                let fwd_singles = count_single_char_words(chunk_bytes, &local_fwd);
+
+                let mut local_rev: Vec<Range<usize>> =
+                    Vec::with_capacity(estimate_chunk_ranges(chunk_bytes.len()));
+                reverse_max_match(chunk_bytes, trie, &mut local_rev);
+                let rev_singles = count_single_char_words(chunk_bytes, &local_rev);
+
+                // Rewrite offsets into the chunk-output slots.
+                if slot.fwd.capacity() < local_fwd.len() {
+                    slot.fwd.reserve(local_fwd.len() - slot.fwd.capacity());
+                }
+                for r in local_fwd {
+                    slot.fwd.push((r.start + offset)..(r.end + offset));
+                }
+                if slot.rev.capacity() < local_rev.len() {
+                    slot.rev.reserve(local_rev.len() - slot.rev.capacity());
+                }
+                for r in local_rev {
+                    slot.rev.push((r.start + offset)..(r.end + offset));
+                }
+                slot.fwd_singles = fwd_singles;
+                slot.rev_singles = rev_singles;
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    // Global decision (mirrors `bidirectional_max_match`: reverse
+    // wins iff it has strictly fewer singles; forward wins on tie).
+    let total_fwd_singles: usize = outs.iter().map(|o| o.fwd_singles).sum();
+    let total_rev_singles: usize = outs.iter().map(|o| o.rev_singles).sum();
+    let pick_reverse = total_rev_singles < total_fwd_singles;
+
+    let total_len: usize = outs
+        .iter()
+        .map(|o| if pick_reverse { o.rev.len() } else { o.fwd.len() })
+        .sum();
+    let mut combined = Vec::with_capacity(total_len);
+    for o in outs {
+        if pick_reverse {
+            combined.extend(o.rev);
+        } else {
+            combined.extend(o.fwd);
+        }
+    }
+    combined
+}
+
+/// Concatenate per-chunk range Vecs into a single Vec, pre-sized so
+/// there is no realloc inside the extend loop.
+fn stitch(results: Vec<Vec<Range<usize>>>) -> Vec<Range<usize>> {
     let total_len: usize = results.iter().map(|v| v.len()).sum();
     let mut combined = Vec::with_capacity(total_len);
     for v in results {
         combined.extend(v);
     }
-    Some(combined)
+    combined
 }
 
 /// Pick how many workers to use for this input size.
@@ -275,10 +514,10 @@ mod tests {
         s
     }
 
-    fn serial_segment(input: &str) -> Vec<Range<usize>> {
+    fn serial_segment(input: &str, mode: SegmentMode) -> Vec<Range<usize>> {
         let dict = DictData::global();
         let mut seg = Segmenter::new(dict);
-        seg.segment(input, SegmentMode::Dag).to_vec()
+        seg.segment(input, mode).to_vec()
     }
 
     #[test]
@@ -286,7 +525,7 @@ mod tests {
         let input = build_cjk_input(200 * 1024);
         assert!(input.len() >= 200 * 1024);
 
-        let expected = serial_segment(&input);
+        let expected = serial_segment(&input, SegmentMode::Dag);
 
         let pool = SegmenterPool::new(DictData::global());
         let got = segment_parallel(&pool, &input, SegmentMode::Dag)
@@ -311,7 +550,7 @@ mod tests {
         let input = build_mixed_input(200 * 1024);
         assert!(input.len() >= 200 * 1024);
 
-        let expected = serial_segment(&input);
+        let expected = serial_segment(&input, SegmentMode::Dag);
 
         let pool = SegmenterPool::new(DictData::global());
         let got = segment_parallel(&pool, &input, SegmentMode::Dag)
@@ -321,17 +560,93 @@ mod tests {
     }
 
     #[test]
+    fn parallel_forward_matches_serial_cjk_200kib() {
+        let input = build_cjk_input(200 * 1024);
+        let expected = serial_segment(&input, SegmentMode::Forward);
+
+        let pool = SegmenterPool::new(DictData::global());
+        let got = segment_parallel(&pool, &input, SegmentMode::Forward)
+            .expect("parallel path should engage on 200 KiB forward input");
+
+        assert_eq!(got, expected, "forward parallel == serial");
+    }
+
+    #[test]
+    fn parallel_forward_matches_serial_mixed_200kib() {
+        let input = build_mixed_input(200 * 1024);
+        let expected = serial_segment(&input, SegmentMode::Forward);
+
+        let pool = SegmenterPool::new(DictData::global());
+        let got = segment_parallel(&pool, &input, SegmentMode::Forward)
+            .expect("parallel path should engage on 200 KiB mixed forward input");
+
+        assert_eq!(got, expected, "mixed forward parallel == serial");
+    }
+
+    #[test]
+    fn parallel_reverse_matches_serial_cjk_200kib() {
+        let input = build_cjk_input(200 * 1024);
+        let expected = serial_segment(&input, SegmentMode::Reverse);
+
+        let pool = SegmenterPool::new(DictData::global());
+        let got = segment_parallel(&pool, &input, SegmentMode::Reverse)
+            .expect("parallel path should engage on 200 KiB reverse input");
+
+        assert_eq!(got, expected, "reverse parallel == serial");
+    }
+
+    #[test]
+    fn parallel_reverse_matches_serial_mixed_200kib() {
+        let input = build_mixed_input(200 * 1024);
+        let expected = serial_segment(&input, SegmentMode::Reverse);
+
+        let pool = SegmenterPool::new(DictData::global());
+        let got = segment_parallel(&pool, &input, SegmentMode::Reverse)
+            .expect("parallel path should engage on 200 KiB mixed reverse input");
+
+        assert_eq!(got, expected, "mixed reverse parallel == serial");
+    }
+
+    #[test]
+    fn parallel_bidi_matches_serial_cjk_200kib() {
+        let input = build_cjk_input(200 * 1024);
+        let expected = serial_segment(&input, SegmentMode::Bidirectional);
+
+        let pool = SegmenterPool::new(DictData::global());
+        let got = segment_parallel(&pool, &input, SegmentMode::Bidirectional)
+            .expect("parallel path should engage on 200 KiB bidi input");
+
+        assert_eq!(got, expected, "bidi parallel == serial");
+    }
+
+    #[test]
+    fn parallel_bidi_matches_serial_mixed_200kib() {
+        let input = build_mixed_input(200 * 1024);
+        let expected = serial_segment(&input, SegmentMode::Bidirectional);
+
+        let pool = SegmenterPool::new(DictData::global());
+        let got = segment_parallel(&pool, &input, SegmentMode::Bidirectional)
+            .expect("parallel path should engage on 200 KiB mixed bidi input");
+
+        assert_eq!(got, expected, "mixed bidi parallel == serial");
+    }
+
+    #[test]
     fn parallel_below_threshold_returns_none() {
         let input = build_cjk_input(1024); // 1 KiB — below threshold.
         let pool = SegmenterPool::new(DictData::global());
         assert!(segment_parallel(&pool, &input, SegmentMode::Dag).is_none());
+        assert!(segment_parallel(&pool, &input, SegmentMode::Forward).is_none());
+        assert!(segment_parallel(&pool, &input, SegmentMode::Reverse).is_none());
+        assert!(segment_parallel(&pool, &input, SegmentMode::Bidirectional).is_none());
     }
 
     #[test]
-    fn parallel_non_dag_mode_returns_none() {
+    fn parallel_unsupported_modes_return_none() {
+        // Full and CutForSearch are not dispatched through the parallel
+        // path — their range semantics don't cleanly chunk.
         let input = build_cjk_input(200 * 1024);
         let pool = SegmenterPool::new(DictData::global());
-        assert!(segment_parallel(&pool, &input, SegmentMode::Forward).is_none());
         assert!(segment_parallel(&pool, &input, SegmentMode::Full).is_none());
         assert!(segment_parallel(&pool, &input, SegmentMode::CutForSearch).is_none());
     }
