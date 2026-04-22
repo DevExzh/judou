@@ -537,6 +537,57 @@ unsafe fn commit_lane_block(
     let all_ones = unsafe { _mm256_set1_epi32(-1) };
     let is_sent = unsafe { _mm256_cmpeq_epi32(packed, all_ones) };
     let smask = unsafe { _mm256_movemask_epi8(is_sent) as u32 };
+
+    // Materialise the packed vector so we can walk the 8 lanes scalarly.
+    // Note: we still need the stack buffer because the packed entries
+    // encode offset/len into `PLAIN_STRING_POOL`, not the
+    // `Cow<'static, str>` representation (which is a non-repr(C) enum —
+    // spec §11 forbids hand-rolling its store layout). A direct
+    // `_mm256_storeu_si256` into the `Vec<Cow>` spare capacity would be
+    // UB on that layout, so the vector store targets a u32 scratch buffer
+    // and each lane still funnels through `write_borrowed`, which delegates
+    // to `ptr::write(slot, Cow::Borrowed(..))`.
+    let mut buf: [u32; 8] = [0; 8];
+    unsafe {
+        _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, packed);
+    }
+
+    // Approach G fast path: when no lane is a sentinel (the overwhelming
+    // common case on real CJK text — phrase-starter bailout already ran,
+    // so this block is dominated by monophonic characters with live pool
+    // entries), the per-lane `plain_ptr_is_sentinel` branch is dead and
+    // only inhibits LLVM from scheduling the 8 `write_borrowed` stores
+    // freely. Emit 8 straight-line borrowed-writes with no dynamic
+    // branches and skip the nibble-collapse loop that feeds Stage E.
+    if smask == 0 {
+        let pool_base = PLAIN_STRING_POOL.as_ptr();
+        let base_idx = *out_idx;
+        for i in 0..8 {
+            // SAFETY: `i < 8` and `buf.len() == 8`.
+            let p = unsafe { *buf.get_unchecked(i) };
+            let off = plain_ptr_offset(p) as usize;
+            let len = plain_ptr_len(p) as usize;
+            // SAFETY: build.rs enforces off+len <= PLAIN_STRING_POOL.len()
+            // and that the slice is valid UTF-8 (spec §6.3 invariants 1, 3).
+            // `smask == 0` proves this lane is non-sentinel.
+            let s: &'static str = unsafe {
+                let slice = core::slice::from_raw_parts(pool_base.add(off), len);
+                std::str::from_utf8_unchecked(slice)
+            };
+            // SAFETY: `base_idx + i < writer.capacity()` — writer capacity
+            // is `input.len()`, and every decoded 3-byte CJK char maps to
+            // one output slot.
+            unsafe {
+                writer.write_borrowed(base_idx + i, s);
+            }
+        }
+        *out_idx = base_idx + 8;
+        writer.commit_up_to(*out_idx);
+        return;
+    }
+
+    // Mixed case: some lanes are sentinels. Record their positions for
+    // Stage E and walk the rest scalarly.
     let mut lane_bits: u32 = 0;
     for i in 0..8 {
         if (smask >> (i * 4)) & 0xF != 0 {
@@ -544,12 +595,6 @@ unsafe fn commit_lane_block(
         }
     }
     *sentinel_bitmap |= lane_bits << (block_index * 8);
-
-    // Materialise the packed vector so we can walk the 8 lanes scalarly.
-    let mut buf: [u32; 8] = [0; 8];
-    unsafe {
-        _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, packed);
-    }
 
     for i in 0..8 {
         let p = buf[i];
