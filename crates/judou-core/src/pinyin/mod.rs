@@ -75,6 +75,8 @@ pub(crate) mod plain_cow_writer;
 
 pub(crate) mod plain_borrowed;
 
+pub(crate) mod pool;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 

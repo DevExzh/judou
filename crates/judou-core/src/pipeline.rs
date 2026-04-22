@@ -10,6 +10,7 @@ use std::borrow::Cow;
 
 use crate::convert::{ConvertDirection, Converter};
 use crate::dict::DictData;
+use crate::pinyin::pool::PinyinConverterPool;
 use crate::pinyin::{PinyinConverter, PinyinStyle};
 use crate::segment::pool::SegmenterPool;
 use crate::segment::{SegmentMode, Segmenter};
@@ -126,6 +127,10 @@ pub struct PipelineBuilder<'a> {
     /// allocation. When `None`, we fall back to constructing a fresh
     /// `Segmenter` (preserves standalone `PipelineBuilder::new` behaviour).
     cached_pool: Option<&'a SegmenterPool>,
+    /// Optional cached pinyin-converter pool from Judou to avoid
+    /// reconstructing scratch buffers / dispatcher state on every
+    /// `.run()`. When `None`, falls back to `PinyinConverter::new(dict)`.
+    cached_pinyin_pool: Option<&'a PinyinConverterPool>,
 }
 
 impl<'a> PipelineBuilder<'a> {
@@ -140,6 +145,7 @@ impl<'a> PipelineBuilder<'a> {
                 pinyin: None,
             },
             cached_pool: None,
+            cached_pinyin_pool: None,
         }
     }
 
@@ -148,6 +154,14 @@ impl<'a> PipelineBuilder<'a> {
     /// HMM tables).
     pub(crate) fn with_pool(mut self, pool: &'a SegmenterPool) -> Self {
         self.cached_pool = Some(pool);
+        self
+    }
+
+    /// Attach a cached `PinyinConverterPool` so that the pipeline
+    /// reuses a pooled pinyin converter instead of constructing a
+    /// fresh one per `.run()` (Approach E).
+    pub(crate) fn with_pinyin_pool(mut self, pool: &'a PinyinConverterPool) -> Self {
+        self.cached_pinyin_pool = Some(pool);
         self
     }
 
@@ -241,13 +255,24 @@ impl<'a> PipelineBuilder<'a> {
         // Phase 3: Pinyin (using pre-scanned chunks + optional word boundaries).
         let pinyin: Option<Vec<Cow<'static, str>>> = config.pinyin.map(|style| {
             let s = scan.as_ref().unwrap();
-            PinyinConverter::new(dict).convert_prescan(
-                input,
-                &s.chunks,
-                &s.codepoints,
-                style,
-                segments.as_deref(),
-            )
+            if let Some(pool) = self.cached_pinyin_pool {
+                let guard = pool.acquire();
+                guard.convert_prescan(
+                    input,
+                    &s.chunks,
+                    &s.codepoints,
+                    style,
+                    segments.as_deref(),
+                )
+            } else {
+                PinyinConverter::new(dict).convert_prescan(
+                    input,
+                    &s.chunks,
+                    &s.codepoints,
+                    style,
+                    segments.as_deref(),
+                )
+            }
         });
 
         PipelineResult {
