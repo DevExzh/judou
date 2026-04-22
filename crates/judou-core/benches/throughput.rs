@@ -34,6 +34,13 @@ fn make_pure_ascii() -> String {
     repeat_to_size("The quick brown fox jumps over the lazy dog. ")
 }
 
+/// CJK seed with heavy coverage of 不 (U+4E0D) and 一 (U+4E00) to
+/// exercise the sandhi rewrite rules (not the presence-check fast
+/// path). Roughly every third CJK character is 不 or 一.
+fn make_sandhi_heavy() -> String {
+    repeat_to_size("不对一样不同一个不是一天不好一年不会一定不要一起")
+}
+
 // ---------------------------------------------------------------------------
 //  Segmentation benchmarks
 // ---------------------------------------------------------------------------
@@ -111,6 +118,7 @@ fn bench_pinyin(c: &mut Criterion) {
     let cjk = make_pure_cjk();
     let mixed = make_mixed();
     let ascii = make_pure_ascii();
+    let sandhi_heavy = make_sandhi_heavy();
 
     let mut group = c.benchmark_group("pinyin");
 
@@ -128,6 +136,15 @@ fn bench_pinyin(c: &mut Criterion) {
     group.bench_with_input(BenchmarkId::new("tonemark", "ascii"), &ascii, |b, input| {
         b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
     });
+
+    group.throughput(Throughput::Bytes(sandhi_heavy.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("tonemark", "sandhi_heavy"),
+        &sandhi_heavy,
+        |b, input| {
+            b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
+        },
+    );
 
     group.finish();
 }

@@ -46,6 +46,31 @@ use crate::pinyin::syllable::PinyinSyllable;
 /// out-of-range fallback.
 pub(crate) const ASCII_SENTINEL: u16 = u16::MAX;
 
+/// Fast presence check: return `true` iff `input_chars` contains 不
+/// (U+4E0D) or 一 (U+4E00).
+///
+/// Used as an early-exit gate by the sandhi entrypoints
+/// ([`apply_tone_sandhi`], [`apply_neutral_sandhi_cows`],
+/// [`apply_neutral_sandhi_syllables`]) — when neither character is
+/// present the whole pass is provably a no-op, so we skip the main
+/// loops (and the `sandhi_map()` lookup in the tone-sandhi case)
+/// entirely.
+///
+/// Correctness: every code path in the sandhi pass that would mutate
+/// state first requires `ch == '不'` or `ch == '一'` at some position,
+/// so a negative result here is conservative. This is an O(n) scan
+/// over a `&[char]` slice (4 bytes per element), which LLVM
+/// auto-vectorises well.
+#[inline]
+fn has_bu_or_yi(input_chars: &[char]) -> bool {
+    for &ch in input_chars {
+        if ch == '不' || ch == '一' {
+            return true;
+        }
+    }
+    false
+}
+
 /// Return the sandhi map, building it on first call.
 ///
 /// Keys are syllable indices into `DictData::global().syllables()`;
@@ -120,6 +145,13 @@ pub(crate) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones
         return;
     }
 
+    // Approach H: presence-check early-exit. If the input contains
+    // neither 不 nor 一, no sandhi rule can possibly fire — skip the
+    // O(n²)-worst-case main loop and the `sandhi_map()` lookups.
+    if !has_bu_or_yi(input_chars) {
+        return;
+    }
+
     let map = sandhi_map();
 
     for i in 0..n - 1 {
@@ -189,6 +221,12 @@ pub(crate) fn apply_neutral_sandhi_syllables(
     if n < 3 {
         return;
     }
+    // Approach H: presence-check early-exit. The main loop only
+    // rewrites slots whose char is '不' or '一', so if the input
+    // contains neither we skip the scan entirely.
+    if !has_bu_or_yi(input_chars) {
+        return;
+    }
     for i in 1..n - 1 {
         let ch = input_chars[i];
         if ch != '不' && ch != '一' {
@@ -218,6 +256,12 @@ pub(crate) fn apply_neutral_sandhi_cows(
 ) {
     let n = out.len();
     if n < 3 {
+        return;
+    }
+    // Approach H: presence-check early-exit. The main loop only
+    // rewrites slots whose char is '不' or '一', so if the input
+    // contains neither we skip the scan entirely.
+    if !has_bu_or_yi(input_chars) {
         return;
     }
     for i in 1..n - 1 {
@@ -370,5 +414,44 @@ mod tests {
         let before = single_indices;
         apply_tone_sandhi(&single_chars, &mut single_indices, tones());
         assert_eq!(single_indices, before);
+    }
+
+    // --- Approach H: presence-check fast path ----------------------------
+
+    #[test]
+    fn presence_check_detects_bu_and_yi() {
+        assert!(!has_bu_or_yi(&[]));
+        assert!(!has_bu_or_yi(&['你', '好', '世', '界']));
+        assert!(has_bu_or_yi(&['你', '不', '好']));
+        assert!(has_bu_or_yi(&['一', '二', '三']));
+        assert!(has_bu_or_yi(&['x', 'y', '不']));
+        assert!(has_bu_or_yi(&['一']));
+        assert!(has_bu_or_yi(&['不']));
+        // Chars that share no prefix confusion with 不/一.
+        assert!(!has_bu_or_yi(&['丁', '丂', '七', '丆', '丅']));
+    }
+
+    #[test]
+    fn fast_path_skip_without_bu_or_yi_leaves_indices_unchanged() {
+        // 你好 → no 不/一 present; the fast path must be a pure no-op
+        // even when tone context would otherwise match.
+        let input = ['你', '好'];
+        let mut indices = [idx("nǐ"), idx("hǎo")];
+        let before = indices;
+        apply_tone_sandhi(&input, &mut indices, tones());
+        assert_eq!(indices, before);
+    }
+
+    #[test]
+    fn fast_path_still_fires_when_bu_or_yi_present_mid_input() {
+        // Presence check must not short-circuit when 不/一 appears
+        // anywhere — here at position 2.
+        let input = ['我', '说', '不', '对'];
+        let mut indices = [idx("wǒ"), idx("shuō"), idx("bù"), idx("duì")];
+        apply_tone_sandhi(&input, &mut indices, tones());
+        assert_eq!(
+            indices,
+            [idx("wǒ"), idx("shuō"), idx("bú"), idx("duì")]
+        );
     }
 }
