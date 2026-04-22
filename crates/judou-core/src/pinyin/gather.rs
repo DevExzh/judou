@@ -173,11 +173,23 @@ pub(super) fn convert_raw(
     let mut pos: usize = 0;
 
     let mut tone_mark_result: Vec<Cow<'static, str>> = Vec::with_capacity(input.len() / 2);
-    let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
     let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
     let mut sandhi_indices: Vec<u16> = Vec::with_capacity(input.len() / 2);
 
-    let mut run_byte_offsets: Vec<usize> = Vec::new();
+    // Single borrow for the entire function body. None of the helpers
+    // invoked below re-enter `conv.scratch`, so this is sound and saves
+    // RefCell traffic on every inner-loop iteration.
+    let mut scratch = conv.scratch.borrow_mut();
+    let Scratch {
+        codepoints,
+        indices,
+        input_chars,
+        run_byte_offsets,
+        sandhi_prev,
+        consumed_chars,
+        ..
+    } = &mut *scratch;
+    input_chars.clear();
 
     while pos < len {
         // --- ASCII fast lane ---
@@ -195,14 +207,8 @@ pub(super) fn convert_raw(
 
         let run_start = pos;
         run_byte_offsets.clear();
+        codepoints.clear();
         {
-            let mut scratch = conv.scratch.borrow_mut();
-            let Scratch {
-                codepoints,
-                indices,
-                ..
-            } = &mut *scratch;
-            codepoints.clear();
             let mut scan = pos;
             while scan < len {
                 let b = bytes[scan];
@@ -221,10 +227,7 @@ pub(super) fn convert_raw(
         let mut i = 0;
         while i < run_len {
             debug_assert_eq!(pos, run_byte_offsets[i]);
-            let cp = {
-                let scratch = conv.scratch.borrow();
-                scratch.codepoints[i]
-            };
+            let cp = codepoints[i];
             let ch = unsafe { char::from_u32_unchecked(cp) };
             let ch_len = ch.len_utf8();
 
@@ -239,13 +242,13 @@ pub(super) fn convert_raw(
                         "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
                     );
                     let char_count = matched_len / 3;
-                    let indices = conv
+                    let phrase_indices = conv
                         .phrase_trie
                         .get_phrase_pinyin_indices(value_bytes, char_count);
-                    if !indices.is_empty() {
-                        let consumed_chars: Vec<char> =
-                            input[pos..pos + matched_len].chars().collect();
-                        for (k, &idx) in indices.iter().enumerate() {
+                    if !phrase_indices.is_empty() {
+                        consumed_chars.clear();
+                        consumed_chars.extend(input[pos..pos + matched_len].chars());
+                        for (k, &idx) in phrase_indices.iter().enumerate() {
                             tone_mark_result.push(Cow::Borrowed(syllable_str(conv, idx)));
                             input_chars.push(if k < consumed_chars.len() {
                                 consumed_chars[k]
@@ -270,14 +273,12 @@ pub(super) fn convert_raw(
                     }
                 }
 
-                let syllable_idx = {
-                    let scratch = conv.scratch.borrow();
-                    scratch.indices[i]
-                };
+                let syllable_idx = indices[i];
 
                 if syllable_idx == POLYPHONIC {
                     let (idx_vec, consumed) = disambiguate_phrase_indexed(conv, input, pos, ch);
-                    let consumed_chars: Vec<char> = input[pos..pos + consumed].chars().collect();
+                    consumed_chars.clear();
+                    consumed_chars.extend(input[pos..pos + consumed].chars());
                     for (k, &idx) in idx_vec.iter().enumerate() {
                         let syl: Cow<'static, str> = if idx == SANDHI_SENTINEL {
                             Cow::Borrowed("?")
@@ -338,23 +339,20 @@ pub(super) fn convert_raw(
 
     debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
     debug_assert_eq!(tone_mark_result.len(), input_chars.len());
-    {
-        let mut scratch = conv.scratch.borrow_mut();
-        scratch.sandhi_prev.clear();
-        scratch.sandhi_prev.extend_from_slice(&sandhi_indices);
-        sandhi::apply_tone_sandhi(
-            &input_chars,
-            &mut sandhi_indices,
-            DictData::global().syllable_tones(),
-        );
-        for i in 0..sandhi_indices.len() {
-            if sandhi_indices[i] != scratch.sandhi_prev[i] {
-                tone_mark_result[i] = Cow::Borrowed(syllable_str(conv, sandhi_indices[i]));
-            }
+    sandhi_prev.clear();
+    sandhi_prev.extend_from_slice(&sandhi_indices);
+    sandhi::apply_tone_sandhi(
+        input_chars,
+        &mut sandhi_indices,
+        DictData::global().syllable_tones(),
+    );
+    for i in 0..sandhi_indices.len() {
+        if sandhi_indices[i] != sandhi_prev[i] {
+            tone_mark_result[i] = Cow::Borrowed(syllable_str(conv, sandhi_indices[i]));
         }
     }
     sandhi::apply_neutral_sandhi_cows(
-        &input_chars,
+        input_chars,
         &mut tone_mark_result,
         Some(&mut sandhi_indices),
     );
@@ -421,10 +419,23 @@ pub(crate) fn convert_prescan(
     _word_boundaries: Option<&[core::ops::Range<usize>]>,
 ) -> Vec<Cow<'static, str>> {
     let mut tone_mark_result: Vec<Cow<'static, str>> = Vec::with_capacity(input.len() / 2);
-    let mut input_chars: Vec<char> = Vec::with_capacity(input.len() / 2);
     let mut has_pinyin: Vec<bool> = Vec::with_capacity(input.len() / 2);
     let mut sandhi_indices: Vec<u16> = Vec::with_capacity(input.len() / 2);
-    let mut syl_buf: Vec<u16> = Vec::new();
+
+    // Hoist the RefCell borrow for the whole hot body. `input_chars`,
+    // the per-chunk syllable-index buffer (reusing `indices`), the
+    // disambiguate `consumed_chars` temp, and `sandhi_prev` all live
+    // in the persistent `Scratch` rather than being freshly allocated
+    // per call.
+    let mut scratch = conv.scratch.borrow_mut();
+    let Scratch {
+        indices: syl_buf,
+        input_chars,
+        sandhi_prev,
+        consumed_chars,
+        ..
+    } = &mut *scratch;
+    input_chars.clear();
 
     for chunk in chunks {
         match chunk {
@@ -446,7 +457,7 @@ pub(crate) fn convert_prescan(
 
                 syl_buf.clear();
                 syl_buf.resize(*count, 0);
-                crate::simd::pinyin_gather(cps, &conv.flat_table[..], &mut syl_buf);
+                crate::simd::pinyin_gather(cps, &conv.flat_table[..], syl_buf);
 
                 let mut i = 0;
                 while i < *count {
@@ -475,8 +486,8 @@ pub(crate) fn convert_prescan(
                         let ch = unsafe { char::from_u32_unchecked(cp) };
                         let (idx_vec, consumed) =
                             disambiguate_phrase_indexed(conv, input, char_pos, ch);
-                        let consumed_chars: Vec<char> =
-                            input[char_pos..char_pos + consumed].chars().collect();
+                        consumed_chars.clear();
+                        consumed_chars.extend(input[char_pos..char_pos + consumed].chars());
                         for (j, &idx) in idx_vec.iter().enumerate() {
                             let syl: Cow<'static, str> = if idx == SANDHI_SENTINEL {
                                 Cow::Borrowed("?")
@@ -523,23 +534,20 @@ pub(crate) fn convert_prescan(
 
     debug_assert_eq!(tone_mark_result.len(), sandhi_indices.len());
     debug_assert_eq!(tone_mark_result.len(), input_chars.len());
-    {
-        let mut scratch = conv.scratch.borrow_mut();
-        scratch.sandhi_prev.clear();
-        scratch.sandhi_prev.extend_from_slice(&sandhi_indices);
-        sandhi::apply_tone_sandhi(
-            &input_chars,
-            &mut sandhi_indices,
-            DictData::global().syllable_tones(),
-        );
-        for i in 0..sandhi_indices.len() {
-            if sandhi_indices[i] != scratch.sandhi_prev[i] {
-                tone_mark_result[i] = Cow::Borrowed(syllable_str(conv, sandhi_indices[i]));
-            }
+    sandhi_prev.clear();
+    sandhi_prev.extend_from_slice(&sandhi_indices);
+    sandhi::apply_tone_sandhi(
+        input_chars,
+        &mut sandhi_indices,
+        DictData::global().syllable_tones(),
+    );
+    for i in 0..sandhi_indices.len() {
+        if sandhi_indices[i] != sandhi_prev[i] {
+            tone_mark_result[i] = Cow::Borrowed(syllable_str(conv, sandhi_indices[i]));
         }
     }
     sandhi::apply_neutral_sandhi_cows(
-        &input_chars,
+        input_chars,
         &mut tone_mark_result,
         Some(&mut sandhi_indices),
     );
