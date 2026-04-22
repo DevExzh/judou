@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "judou-cli"
-version = "0.3.0"
+version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "judou-core"
-version = "0.3.0"
+version = "0.1.0"
 dependencies = [
  "criterion",
  "crossbeam-queue",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "judou-ffi"
-version = "0.3.0"
+version = "0.1.0"
 dependencies = [
  "cbindgen",
  "judou-core",
