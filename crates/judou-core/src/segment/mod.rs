@@ -11,6 +11,7 @@ pub mod dag;
 pub mod hmm;
 pub(crate) mod iter;
 pub mod mmseg;
+pub(crate) mod parallel;
 pub(crate) mod pool;
 
 use core::ops::Range;
