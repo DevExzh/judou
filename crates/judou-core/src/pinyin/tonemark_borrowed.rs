@@ -18,6 +18,49 @@ use super::{
     CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinSyllable, SANDHI_SENTINEL, sandhi,
 };
 
+/// All ASCII byte values 0..=127 stored contiguously so we can hand out
+/// 1-byte `&'static str` slices pointing into this array. This is the
+/// backing storage for [`ASCII_SYLLABLES`] and lets the borrowed
+/// ToneMark hot loop emit `PinyinSyllable::borrowed(...)` for ASCII
+/// input without ever calling `String::to_owned()`.
+static ASCII_BYTES: [u8; 128] = {
+    let mut a = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        a[i] = i as u8;
+        i += 1;
+    }
+    a
+};
+
+/// One `&'static str` per ASCII byte, each a 1-byte slice into
+/// [`ASCII_BYTES`]. Initialised on first use. All 128 entries are
+/// always-valid UTF-8 because bytes < 0x80 are single-byte UTF-8 by
+/// definition.
+static ASCII_SYLLABLES: std::sync::OnceLock<[&'static str; 128]> = std::sync::OnceLock::new();
+
+#[inline]
+fn ascii_syllables() -> &'static [&'static str; 128] {
+    ASCII_SYLLABLES.get_or_init(|| {
+        let mut out: [&'static str; 128] = [""; 128];
+        let base: *const u8 = ASCII_BYTES.as_ptr();
+        let mut i = 0usize;
+        while i < 128 {
+            // SAFETY: `ASCII_BYTES` is a `'static` array of length 128
+            // and `i < 128`, so `base.add(i)` is in-bounds. Each single
+            // byte with value `i < 128` is a valid 1-byte UTF-8
+            // sequence, so the resulting `&str` is well-formed. The
+            // backing storage has `'static` lifetime.
+            out[i] = unsafe {
+                let slice = core::slice::from_raw_parts(base.add(i), 1);
+                core::str::from_utf8_unchecked(slice)
+            };
+            i += 1;
+        }
+        out
+    })
+}
+
 /// ToneMark borrowed hot loop. Mirrors `convert_raw` but emits
 /// [`PinyinSyllable<'static>`] borrowing from `DictData::global()` when
 /// possible.
@@ -60,10 +103,17 @@ pub(crate) fn convert_tonemark_borrowed(
     while pos < len {
         let skip = crate::simd::ascii_skip(&bytes[pos..]);
         if skip > 0 {
+            // ASCII fastlane: emit a `PinyinSyllable::borrowed` pointing
+            // at a precomputed 1-byte `&'static str` for each ASCII byte
+            // instead of calling `String::to_owned()` once per byte.
+            // Pure-ASCII inputs previously paid one heap allocation per
+            // character; this loop now allocates nothing.
+            let ascii_tbl = ascii_syllables();
             for i in 0..skip {
-                let s = &input[pos + i..pos + i + 1];
-                result.push(PinyinSyllable::owned(s.to_owned()));
-                input_chars.push(bytes[pos + i] as char);
+                let b = bytes[pos + i];
+                debug_assert!(b < 0x80, "ascii_skip returned non-ASCII byte");
+                result.push(PinyinSyllable::borrowed(ascii_tbl[b as usize]));
+                input_chars.push(b as char);
                 natural_idx.push(None);
             }
             pos += skip;
