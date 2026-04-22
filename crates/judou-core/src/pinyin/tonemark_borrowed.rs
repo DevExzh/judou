@@ -32,6 +32,16 @@ pub(crate) fn convert_tonemark_borrowed(
         static_syllables[i]
     };
 
+    // Phrase-starter bitmap: bit `(cp - CJK_BASE)` is set iff the pinyin
+    // phrase trie contains a multi-char phrase starting at `cp`. This is
+    // an exact mirror of the trie's root children (see dict/mod.rs §4.2
+    // `pinyin_phrase_starter_bitset`, Invariant 4 of spec §6.3), so
+    // skipping `longest_prefix_match` when the bit is 0 is sound — the
+    // call could never have matched a multi-char phrase anyway. Used
+    // identically by the Plain/AVX2 and AVX-512 fast paths.
+    let phrase_starter_bits: &'static [u64; 328] =
+        DictData::global().pinyin_phrase_starter_bitset();
+
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos: usize = 0;
@@ -95,44 +105,52 @@ pub(crate) fn convert_tonemark_borrowed(
             let ch_len = ch.len_utf8();
 
             if (CJK_BASE..CJK_LIMIT).contains(&cp) {
-                let tail = &bytes[pos..];
-                if let Some((matched_len, value_bytes)) =
-                    conv.phrase_trie.longest_prefix_match(tail)
-                    && matched_len > ch_len
-                {
-                    debug_assert!(
-                        matched_len % 3 == 0,
-                        "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
-                    );
-                    let char_count = matched_len / 3;
-                    let phrase_indices = conv
-                        .phrase_trie
-                        .get_phrase_pinyin_indices(value_bytes, char_count);
-                    if !phrase_indices.is_empty() {
-                        consumed_chars.clear();
-                        consumed_chars.extend(input[pos..pos + matched_len].chars());
-                        for (k, &idx) in phrase_indices.iter().enumerate() {
-                            let s_static = syl_static(idx);
-                            result.push(PinyinSyllable::borrowed(s_static));
-                            input_chars.push(if k < consumed_chars.len() {
-                                consumed_chars[k]
-                            } else {
-                                ch
-                            });
-                            natural_idx.push(Some(idx));
+                // Gate the phrase-trie probe on the phrase-starter
+                // bitmap. ~95% of CJK chars are not phrase starters;
+                // this skips a full double-array-trie walk for them.
+                let bit = (cp - CJK_BASE) as usize;
+                let is_starter =
+                    (phrase_starter_bits[bit >> 6] >> (bit & 63)) & 1 != 0;
+                if is_starter {
+                    let tail = &bytes[pos..];
+                    if let Some((matched_len, value_bytes)) =
+                        conv.phrase_trie.longest_prefix_match(tail)
+                        && matched_len > ch_len
+                    {
+                        debug_assert!(
+                            matched_len % 3 == 0,
+                            "phrase-trie match length must be a multiple of 3 (CJK = 3-byte UTF-8)"
+                        );
+                        let char_count = matched_len / 3;
+                        let phrase_indices = conv
+                            .phrase_trie
+                            .get_phrase_pinyin_indices(value_bytes, char_count);
+                        if !phrase_indices.is_empty() {
+                            consumed_chars.clear();
+                            consumed_chars.extend(input[pos..pos + matched_len].chars());
+                            for (k, &idx) in phrase_indices.iter().enumerate() {
+                                let s_static = syl_static(idx);
+                                result.push(PinyinSyllable::borrowed(s_static));
+                                input_chars.push(if k < consumed_chars.len() {
+                                    consumed_chars[k]
+                                } else {
+                                    ch
+                                });
+                                natural_idx.push(Some(idx));
+                            }
+                            pos += matched_len;
+                            let new_i = run_byte_offsets[i..]
+                                .iter()
+                                .position(|&off| off >= pos)
+                                .map(|rel| i + rel);
+                            match new_i {
+                                Some(n) => i = n,
+                                None => {
+                                    i = run_len;
+                                },
+                            }
+                            continue;
                         }
-                        pos += matched_len;
-                        let new_i = run_byte_offsets[i..]
-                            .iter()
-                            .position(|&off| off >= pos)
-                            .map(|rel| i + rel);
-                        match new_i {
-                            Some(n) => i = n,
-                            None => {
-                                i = run_len;
-                            },
-                        }
-                        continue;
                     }
                 }
 
