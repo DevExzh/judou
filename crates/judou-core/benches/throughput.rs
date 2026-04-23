@@ -34,6 +34,24 @@ fn make_pure_ascii() -> String {
     repeat_to_size("The quick brown fox jumps over the lazy dog. ")
 }
 
+/// CJK seed with heavy coverage of 不 (U+4E0D) and 一 (U+4E00) to
+/// exercise the sandhi rewrite rules (not the presence-check fast
+/// path). Roughly every third CJK character is 不 or 一.
+fn make_sandhi_heavy() -> String {
+    repeat_to_size("不对一样不同一个不是一天不好一年不会一定不要一起")
+}
+
+/// CJK text with CJK sentence punctuation ("。", "！", "？") so that
+/// `segment_parallel` can actually split this at safe boundaries.
+/// Used by the Approach-F parallel max-match benches.
+fn make_cjk_punctuated() -> String {
+    repeat_to_size(
+        "我们喜欢北京烤鸭和上海小笼包。也喜欢广州早茶！\
+         这是一段测试数据，用于评估分词器在长文本上的表现。\
+         北京大学位于北京市海淀区。中国科学院是中国最高学术机构？",
+    )
+}
+
 // ---------------------------------------------------------------------------
 //  Segmentation benchmarks
 // ---------------------------------------------------------------------------
@@ -60,6 +78,51 @@ fn bench_segment(c: &mut Criterion) {
     group.bench_with_input(BenchmarkId::new("dag", "ascii"), &ascii, |b, input| {
         b.iter(|| ju.segment(input, SegmentMode::Dag));
     });
+
+    // Forward/Reverse/Bidirectional on >64 KiB CJK input — exercises the
+    // parallel max-match path (extended in Approach F). Uses the
+    // punctuated CJK seed so `find_split_points` succeeds and the
+    // scoped-thread workers actually engage.
+    let cjk_punct = make_cjk_punctuated();
+
+    group.throughput(Throughput::Bytes(cjk_punct.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("forward", "cjk"),
+        &cjk_punct,
+        |b, input| {
+            b.iter(|| ju.segment(input, SegmentMode::Forward));
+        },
+    );
+
+    group.throughput(Throughput::Bytes(cjk_punct.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("reverse", "cjk"),
+        &cjk_punct,
+        |b, input| {
+            b.iter(|| ju.segment(input, SegmentMode::Reverse));
+        },
+    );
+
+    group.throughput(Throughput::Bytes(cjk_punct.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("bidirectional", "cjk"),
+        &cjk_punct,
+        |b, input| {
+            b.iter(|| ju.segment(input, SegmentMode::Bidirectional));
+        },
+    );
+
+    // Also benchmark Dag on the same punctuated input to confirm the
+    // parallel DAG path still benefits (baseline for Approach-F
+    // regression checks).
+    group.throughput(Throughput::Bytes(cjk_punct.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("dag", "cjk_punct"),
+        &cjk_punct,
+        |b, input| {
+            b.iter(|| ju.segment(input, SegmentMode::Dag));
+        },
+    );
 
     group.finish();
 }
@@ -111,6 +174,7 @@ fn bench_pinyin(c: &mut Criterion) {
     let cjk = make_pure_cjk();
     let mixed = make_mixed();
     let ascii = make_pure_ascii();
+    let sandhi_heavy = make_sandhi_heavy();
 
     let mut group = c.benchmark_group("pinyin");
 
@@ -128,6 +192,15 @@ fn bench_pinyin(c: &mut Criterion) {
     group.bench_with_input(BenchmarkId::new("tonemark", "ascii"), &ascii, |b, input| {
         b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
     });
+
+    group.throughput(Throughput::Bytes(sandhi_heavy.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("tonemark", "sandhi_heavy"),
+        &sandhi_heavy,
+        |b, input| {
+            b.iter(|| ju.pinyin(input, PinyinStyle::ToneMark));
+        },
+    );
 
     group.finish();
 }

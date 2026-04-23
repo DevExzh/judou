@@ -535,13 +535,54 @@ unsafe fn commit_lane_block(
     *sentinel_bitmap |= (smask as u32) << (block_index * 16);
 
     // Materialise the packed vector so we can walk the 16 lanes scalarly.
+    // Note: the stack store is unavoidable even on the fast path — the
+    // packed u32 entries encode offset/len into `PLAIN_STRING_POOL`, not
+    // the `Cow<'static, str>` representation (a non-repr(C) enum — spec
+    // §11 forbids hand-rolling its layout), so a direct
+    // `_mm512_storeu_si512` into `Vec<Cow>` spare capacity would be UB.
+    // Every lane still funnels through `write_borrowed`, which delegates
+    // to `ptr::write(slot, Cow::Borrowed(..))`.
     let mut buf: [u32; 16] = [0; 16];
     unsafe {
         _mm512_storeu_si512(buf.as_mut_ptr() as *mut __m512i, packed);
     }
 
-    // `buf[i]` reads pair with `*out_idx + i` writes that aren't on any
-    // buf-derived iterator — mirrors the AVX2 lane loop's structure.
+    // Approach G fast path: when no lane is a sentinel (the overwhelming
+    // common case on real CJK text — phrase-starter bailout has already
+    // fired so this block is dominated by monophonic chars with live
+    // pool entries), the per-lane `plain_ptr_is_sentinel` branch is dead
+    // and only inhibits LLVM from scheduling the 16 `write_borrowed`
+    // stores freely.
+    if smask == 0 {
+        let pool_base = PLAIN_STRING_POOL.as_ptr();
+        let base_idx = *out_idx;
+        for i in 0..16 {
+            // SAFETY: `i < 16` and `buf.len() == 16`.
+            let p = unsafe { *buf.get_unchecked(i) };
+            let off = plain_ptr_offset(p) as usize;
+            let len = plain_ptr_len(p) as usize;
+            // SAFETY: build.rs enforces off+len <= PLAIN_STRING_POOL.len()
+            // and that the slice is valid UTF-8 (spec §6.3 invariants 1, 3).
+            // `smask == 0` proves this lane is non-sentinel.
+            let s: &'static str = unsafe {
+                let slice = core::slice::from_raw_parts(pool_base.add(off), len);
+                std::str::from_utf8_unchecked(slice)
+            };
+            // SAFETY: `base_idx + i < writer.capacity()` — writer capacity
+            // is `input.len()`, and every decoded 3-byte CJK char maps to
+            // one output slot.
+            unsafe {
+                writer.write_borrowed(base_idx + i, s);
+            }
+        }
+        *out_idx = base_idx + 16;
+        writer.commit_up_to(*out_idx);
+        return;
+    }
+
+    // Mixed case: some lanes are sentinels. `buf[i]` reads pair with
+    // `*out_idx + i` writes that aren't on any buf-derived iterator —
+    // mirrors the AVX2 lane loop's structure.
     #[allow(clippy::needless_range_loop)]
     for i in 0..16 {
         let p = buf[i];

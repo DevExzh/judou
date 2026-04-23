@@ -42,7 +42,7 @@ use std::borrow::Cow;
 
 use convert::Converter;
 use dict::DictData;
-use pinyin::PinyinConverter;
+use pinyin::pool::PinyinConverterPool;
 use segment::pool::SegmenterPool;
 
 /// Top-level handle for all judou operations.
@@ -56,6 +56,11 @@ pub struct Judou {
     /// Lock-free pool of cached segmenters; scales segmentation
     /// near-linearly up to pool capacity.
     pool: SegmenterPool,
+    /// Lock-free pool of cached pinyin converters; amortises the
+    /// per-call `PinyinConverter::new(dict)` cost (scratch buffers,
+    /// syllable-ref slice, plain-fn dispatch) across invocations of
+    /// the pinyin APIs and the fused pipeline.
+    pinyin_pool: PinyinConverterPool,
 }
 
 // Judou is auto Send+Sync: &'static DictData is Sync, and SegmenterPool
@@ -75,16 +80,18 @@ impl Judou {
         Self {
             dict,
             pool: SegmenterPool::new(dict),
+            pinyin_pool: PinyinConverterPool::new(dict),
         }
     }
 
     /// Segment `input` into words and return string slices.
     ///
-    /// For inputs above a size threshold (currently 64 KiB) and
-    /// [`SegmentMode::Dag`], this will split the input at sentence
-    /// punctuation / newlines and segment chunks in parallel using a
-    /// scoped thread pool, producing byte-exact equivalent output to
-    /// the serial path.
+    /// For inputs above a size threshold (currently 64 KiB) and for
+    /// any of the core modes ([`SegmentMode::Dag`], [`SegmentMode::Forward`],
+    /// [`SegmentMode::Reverse`], [`SegmentMode::Bidirectional`]), this
+    /// will split the input at sentence punctuation / newlines and
+    /// segment chunks in parallel using a scoped thread pool,
+    /// producing byte-exact equivalent output to the serial path.
     pub fn segment<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<&'a str> {
         if let Some(ranges) = segment::parallel::segment_parallel(&self.pool, input, mode) {
             return ranges.iter().map(|r| &input[r.start..r.end]).collect();
@@ -254,7 +261,7 @@ impl Judou {
     /// the embedded dictionary for `ToneMark` style (zero allocation
     /// per syllable in the common case).
     pub fn pinyin_ref(&self, input: &str, style: PinyinStyle) -> Vec<PinyinSyllable<'static>> {
-        PinyinConverter::new(self.dict).convert_ref(input, style)
+        self.pinyin_pool.acquire().convert_ref(input, style)
     }
 
     /// Convert Chinese text to pinyin honouring [`PinyinOptions`],
@@ -264,12 +271,12 @@ impl Judou {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<PinyinSyllable<'static>> {
-        PinyinConverter::new(self.dict).convert_ref_with(input, opts)
+        self.pinyin_pool.acquire().convert_ref_with(input, opts)
     }
 
     /// Heteronym mode returning borrowed syllables where possible.
     pub fn pinyin_heteronym_ref(&self, input: &str) -> Vec<Vec<PinyinSyllable<'static>>> {
-        PinyinConverter::new(self.dict).convert_heteronym_ref(input)
+        self.pinyin_pool.acquire().convert_heteronym_ref(input)
     }
 
     /// Heteronym mode honouring [`PinyinOptions`], borrowing syllables
@@ -279,12 +286,16 @@ impl Judou {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<Vec<PinyinSyllable<'static>>> {
-        PinyinConverter::new(self.dict).convert_heteronym_ref_with(input, opts)
+        self.pinyin_pool
+            .acquire()
+            .convert_heteronym_ref_with(input, opts)
     }
 
     /// Start building a fused pipeline.
     pub fn pipeline<'a>(&'a self, input: &'a str) -> PipelineBuilder<'a> {
-        PipelineBuilder::new(self.dict, input).with_pool(&self.pool)
+        PipelineBuilder::new(self.dict, input)
+            .with_pool(&self.pool)
+            .with_pinyin_pool(&self.pinyin_pool)
     }
 
     /// Build a fresh [`ConvertChain`] of conversion steps over the loaded
