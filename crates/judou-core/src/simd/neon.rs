@@ -19,8 +19,8 @@ pub unsafe fn ascii_skip(input: &[u8]) -> usize {
             let chunk = vld1q_u8(ptr.add(offset));
             let masked = vandq_u8(chunk, high_bit);
             if vmaxvq_u8(masked) != 0 {
-                for j in offset..offset + 16 {
-                    if input[j] >= 0x80 {
+                for (j, &b) in input.iter().enumerate().skip(offset).take(16) {
+                    if b >= 0x80 {
                         return j;
                     }
                 }
@@ -75,10 +75,11 @@ pub unsafe fn cjk_classify(input: &[u8]) -> u64 {
         while fixup != 0 {
             let bit = fixup.trailing_zeros() as usize;
             fixup &= fixup - 1;
-            if bit < input.len() && input[bit] == 0xE4 {
-                if bit + 1 >= input.len() || input[bit + 1] < 0xB8 {
-                    result &= !(1u64 << bit);
-                }
+            if bit < input.len()
+                && input[bit] == 0xE4
+                && (bit + 1 >= input.len() || input[bit + 1] < 0xB8)
+            {
+                result &= !(1u64 << bit);
             }
         }
 

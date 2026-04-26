@@ -1,15 +1,12 @@
-#![cfg(feature = "test-hooks")]
+#![cfg(all(feature = "test-hooks", target_arch = "x86_64"))]
 //! Deterministic three-way parity: scalar vs AVX2 vs AVX-512 (feature-gated)
 //! Plain borrowed paths must produce the exact same Vec<Cow<'static, str>>
 //! on a curated mix of short, long, polyphone-heavy, yi/bu sandhi, and
 //! boundary-length inputs. Locks in the CJK classifier fix that prevents
 //! out-of-range codepoints from being funnelled into PLAIN_PTR_BY_CP.
 
-#[cfg(target_arch = "x86_64")]
 use judou_core::dict::DictData;
-#[cfg(target_arch = "x86_64")]
 use judou_core::pinyin::PinyinConverter;
-#[cfg(target_arch = "x86_64")]
 use judou_core::pinyin::plain_borrowed_scalar::convert_plain_borrowed_scalar;
 
 // Curated in-file corpora. Keep them small so the test is fast; the point
