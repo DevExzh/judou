@@ -10,8 +10,8 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     // Coerce arbitrary bytes into a valid UTF-8 prefix; drop the
-    // unparseable tail so we fuzz valid-input behaviour (spec §11 limits
-    // the SIMD path to UTF-8-valid substrings).
+    // unparseable tail so we fuzz valid-input behaviour (the SIMD
+    // path requires UTF-8-valid substrings).
     let s: &str = match std::str::from_utf8(data) {
         Ok(s) => s,
         Err(e) => std::str::from_utf8(&data[..e.valid_up_to()]).unwrap(),

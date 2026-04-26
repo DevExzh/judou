@@ -346,11 +346,11 @@ pub fn convert_plain_borrowed_scalar(
         let packed = PLAIN_PTR_BY_CP[idx];
         debug_assert!(
             !plain_ptr_is_sentinel(packed),
-            "spec §6.3 invariant 1 violated at cp={cp:#X} (flat={sidx})"
+            "invariant 1 violated at cp={cp:#X} (flat={sidx})"
         );
         // SAFETY: out_idx < writer.capacity().
         if plain_ptr_is_sentinel(packed) {
-            // Defence-in-depth: spec §6.2 calls out "unmapped" (char-trie
+            // Defence-in-depth: build-time tables also encode "unmapped" (char-trie
             // readings) as also reaching the sentinel. Format via the
             // runtime formatter rather than UB on a bogus slice.
             let s = conv.syllables.get(sidx as usize).copied().unwrap_or("?");

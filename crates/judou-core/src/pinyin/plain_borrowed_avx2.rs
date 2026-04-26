@@ -325,7 +325,7 @@ fn scalar_tail(
         // Monophonic CJK lane — direct-gather.
         let packed = PLAIN_PTR_BY_CP[idx];
         if plain_ptr_is_sentinel(packed) {
-            // Defence-in-depth: spec §6.3 invariant 3 forbids this on
+            // Defence-in-depth: build-time pool invariant forbids this on
             // live flat slots, but fall back to the runtime formatter
             // rather than UB on a bogus slice.
             let s = conv.syllables.get(sidx as usize).copied().unwrap_or("?");
@@ -462,7 +462,7 @@ unsafe fn decode16_cjk(chunk_ptr: *const u8) -> (__m256i, __m256i) {
 
 /// Returns a 32-bit packed mask (`_mm256_movemask_epi8` result) where a
 /// non-zero nibble in lane `i` (i.e. bits `4i..4i+4`) means codepoint
-/// lane `i` is a phrase starter (spec §6.3 invariant 4).
+/// lane `i` is a phrase starter.
 ///
 /// # Safety
 /// `cps` lanes must be codepoints in `CJK_BASE..CJK_LIMIT`. Out-of-range
@@ -532,8 +532,8 @@ unsafe fn commit_lane_block(
     sentinel_bitmap: &mut u32,
     block_index: u32,
 ) {
-    // A lane is a sentinel iff its packed value equals `u32::MAX`
-    // (spec §6.3 invariant 3). movemask returns 4 bits per i32 lane.
+    // A lane is a sentinel iff its packed value equals `u32::MAX`.
+    // movemask returns 4 bits per i32 lane.
     let all_ones = unsafe { _mm256_set1_epi32(-1) };
     let is_sent = unsafe { _mm256_cmpeq_epi32(packed, all_ones) };
     let smask = unsafe { _mm256_movemask_epi8(is_sent) as u32 };
@@ -541,8 +541,8 @@ unsafe fn commit_lane_block(
     // Materialise the packed vector so we can walk the 8 lanes scalarly.
     // Note: we still need the stack buffer because the packed entries
     // encode offset/len into `PLAIN_STRING_POOL`, not the
-    // `Cow<'static, str>` representation (which is a non-repr(C) enum —
-    // spec §11 forbids hand-rolling its store layout). A direct
+    // `Cow<'static, str>` representation (which is a non-repr(C) enum, so
+    // hand-rolling its store layout is undefined behaviour). A direct
     // `_mm256_storeu_si256` into the `Vec<Cow>` spare capacity would be
     // UB on that layout, so the vector store targets a u32 scratch buffer
     // and each lane still funnels through `write_borrowed`, which delegates
@@ -568,7 +568,7 @@ unsafe fn commit_lane_block(
             let off = plain_ptr_offset(p) as usize;
             let len = plain_ptr_len(p) as usize;
             // SAFETY: build.rs enforces off+len <= PLAIN_STRING_POOL.len()
-            // and that the slice is valid UTF-8 (spec §6.3 invariants 1, 3).
+            // and that the slice is valid UTF-8.
             // `smask == 0` proves this lane is non-sentinel.
             let s: &'static str = unsafe {
                 let slice = core::slice::from_raw_parts(pool_base.add(off), len);
@@ -603,7 +603,7 @@ unsafe fn commit_lane_block(
         let off = plain_ptr_offset(p) as usize;
         let len = plain_ptr_len(p) as usize;
         // SAFETY: build.rs enforces off+len <= PLAIN_STRING_POOL.len()
-        // and that the slice is valid UTF-8 (spec §6.3 invariants 1, 3).
+        // and that the slice is valid UTF-8.
         let s: &'static str = unsafe {
             std::str::from_utf8_unchecked(PLAIN_STRING_POOL.get_unchecked(off..off + len))
         };
@@ -655,7 +655,7 @@ unsafe fn avx2_cjk_run(
         // Stage B — detect any phrase starter in the 16-lane window.
         // If one is present, bail out to scalar at the lowest set lane
         // so phrase-trie resolution runs the same way as the scalar
-        // path (spec §7.2 Stage B').
+        // path.
         let mask_lo = unsafe { phrase_starter_mask(cps_lo, bitset_ptr) };
         let mask_hi = unsafe { phrase_starter_mask(cps_hi, bitset_ptr) };
         if mask_lo != 0 || mask_hi != 0 {

@@ -450,7 +450,7 @@ unsafe fn decode32_cjk(chunk_ptr: *const u8) -> (__m512i, __m512i) {
 // ---------------------------------------------------------------------------
 
 /// Returns a 16-bit mask where bit `i` is set iff codepoint lane `i` is
-/// a phrase starter (spec §6.3 invariant 4). AVX-512's k-masks make
+/// a phrase starter. AVX-512's k-masks make
 /// this strictly cleaner than the AVX2 movemask→nibble-collapse.
 ///
 /// # Safety
@@ -527,8 +527,8 @@ unsafe fn commit_lane_block(
     sentinel_bitmap: &mut u32,
     block_index: u32,
 ) {
-    // A lane is a sentinel iff its packed value equals `u32::MAX`
-    // (spec §6.3 invariant 3). AVX-512's k-mask compare yields the
+    // A lane is a sentinel iff its packed value equals `u32::MAX`.
+    // AVX-512's k-mask compare yields the
     // 16-bit predicate directly.
     let all_ones = unsafe { _mm512_set1_epi32(-1) };
     let smask: __mmask16 = unsafe { _mm512_cmpeq_epi32_mask(packed, all_ones) };
@@ -562,7 +562,7 @@ unsafe fn commit_lane_block(
             let off = plain_ptr_offset(p) as usize;
             let len = plain_ptr_len(p) as usize;
             // SAFETY: build.rs enforces off+len <= PLAIN_STRING_POOL.len()
-            // and that the slice is valid UTF-8 (spec §6.3 invariants 1, 3).
+            // and that the slice is valid UTF-8.
             // `smask == 0` proves this lane is non-sentinel.
             let s: &'static str = unsafe {
                 let slice = core::slice::from_raw_parts(pool_base.add(off), len);
@@ -592,7 +592,7 @@ unsafe fn commit_lane_block(
         let off = plain_ptr_offset(p) as usize;
         let len = plain_ptr_len(p) as usize;
         // SAFETY: build.rs enforces off+len <= PLAIN_STRING_POOL.len()
-        // and that the slice is valid UTF-8 (spec §6.3 invariants 1, 3).
+        // and that the slice is valid UTF-8.
         let s: &'static str = unsafe {
             std::str::from_utf8_unchecked(PLAIN_STRING_POOL.get_unchecked(off..off + len))
         };
@@ -645,7 +645,7 @@ unsafe fn avx512_cjk_run(
         // Stage B — detect any phrase starter in the 32-lane window.
         // If one is present, bail out to scalar at the lowest set lane
         // so phrase-trie resolution runs the same way as the scalar
-        // path (spec §7.2 Stage B').
+        // path.
         let mask_lo = unsafe { phrase_starter_mask(cps_lo, bitset_ptr) };
         let mask_hi = unsafe { phrase_starter_mask(cps_hi, bitset_ptr) };
         if mask_lo != 0 || mask_hi != 0 {

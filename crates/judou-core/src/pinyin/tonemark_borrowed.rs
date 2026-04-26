@@ -77,8 +77,8 @@ pub(crate) fn convert_tonemark_borrowed(
 
     // Phrase-starter bitmap: bit `(cp - CJK_BASE)` is set iff the pinyin
     // phrase trie contains a multi-char phrase starting at `cp`. This is
-    // an exact mirror of the trie's root children (see dict/mod.rs §4.2
-    // `pinyin_phrase_starter_bitset`, Invariant 4 of spec §6.3), so
+    // an exact mirror of the trie's root children (see dict/mod.rs
+    // `pinyin_phrase_starter_bitset`), so
     // skipping `longest_prefix_match` when the bit is 0 is sound — the
     // call could never have matched a multi-char phrase anyway. Used
     // identically by the Plain/AVX2 and AVX-512 fast paths.

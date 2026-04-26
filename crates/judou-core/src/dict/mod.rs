@@ -487,8 +487,8 @@ impl DictData {
     }
 
     /// Bit `(cp - CJK_BASE)` is set iff the pinyin phrase trie contains a
-    /// multi-character phrase starting at codepoint `cp`. Invariant 4 of
-    /// spec §6.3. Used by the Plain fast path to skip the
+    /// multi-character phrase starting at codepoint `cp`. Used by the Plain
+    /// fast path to skip the
     /// `longest_prefix_match` call on ~95% of characters.
     pub fn pinyin_phrase_starter_bitset(&self) -> &'static [u64; 328] {
         PINYIN_PHRASE_STARTER_BITSET_DECODED
@@ -813,7 +813,7 @@ fn decode_heteronym_indices(data: &'static [u8]) -> Vec<u16> {
 /// a fixed-size `[u64; 328]` array. The bitset covers the CJK block
 /// U+4E00..U+A000 with one bit per codepoint: bit `(cp - CJK_BASE)` is set
 /// iff the pinyin phrase trie contains a multi-character phrase starting at
-/// codepoint `cp` (spec §6.3 invariant 4).
+/// codepoint `cp`.
 fn decode_phrase_starter_bitset(data: &'static [u8]) -> [u64; 328] {
     assert_eq!(
         data.len(),

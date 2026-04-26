@@ -133,7 +133,7 @@ fn convert_with_all_styles_minimal_alloc_after_warmup() {
             // `format_syllable_with` and never runs
             // `apply_tone_sandhi` on the hot path. The phrase-trie /
             // polyphone slow path also borrows from
-            // `syllables_plain()` (Task 2.8) so even phrase-heavy
+            // `syllables_plain()` so even phrase-heavy
             // input stays `Cow::Borrowed`. Allocations collapse to
             // the outer result `Vec` plus a small amount of per-call
             // phrase-trie scratch. Observed: 6.
