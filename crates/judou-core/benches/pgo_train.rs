@@ -42,8 +42,8 @@ fn main() {
     let dir = corpus_dir();
     for name in CORPUS_FILES {
         let path = dir.join(name);
-        let input = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("failed to read {path:?}: {e}"));
+        let input =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path:?}: {e}"));
         // Exercise segmentation + simplified/traditional so profile data
         // covers the supporting hot paths the pipeline shares.
         for _ in 0..2 {
@@ -55,7 +55,11 @@ fn main() {
         // three extra times so the SIMD-dispatched borrowed path
         // dominates the collected profile.
         for &style in STYLES {
-            let reps = if matches!(style, PinyinStyle::Plain) { 4 } else { 1 };
+            let reps = if matches!(style, PinyinStyle::Plain) {
+                4
+            } else {
+                1
+            };
             for _ in 0..reps {
                 let out = ju.pinyin(&input, style);
                 // Prevent the optimiser from discarding the work before

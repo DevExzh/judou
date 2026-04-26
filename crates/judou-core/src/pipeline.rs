@@ -159,7 +159,7 @@ impl<'a> PipelineBuilder<'a> {
 
     /// Attach a cached `PinyinConverterPool` so that the pipeline
     /// reuses a pooled pinyin converter instead of constructing a
-    /// fresh one per `.run()` (Approach E).
+    /// fresh one per `.run()`.
     pub(crate) fn with_pinyin_pool(mut self, pool: &'a PinyinConverterPool) -> Self {
         self.cached_pinyin_pool = Some(pool);
         self
@@ -257,13 +257,7 @@ impl<'a> PipelineBuilder<'a> {
             let s = scan.as_ref().unwrap();
             if let Some(pool) = self.cached_pinyin_pool {
                 let guard = pool.acquire();
-                guard.convert_prescan(
-                    input,
-                    &s.chunks,
-                    &s.codepoints,
-                    style,
-                    segments.as_deref(),
-                )
+                guard.convert_prescan(input, &s.chunks, &s.codepoints, style, segments.as_deref())
             } else {
                 PinyinConverter::new(dict).convert_prescan(
                     input,

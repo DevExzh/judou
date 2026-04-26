@@ -1,14 +1,22 @@
 [package]
 name = "judou-ffi"
-version = "0.1.0"
-edition = "2024"
-description = "C FFI bindings for judou Chinese text processing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "C FFI bindings (cdylib + cbindgen header) for the judou Chinese text processing library."
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-judou-core = { path = "../judou-core" }
+judou-core = { path = "../judou-core", version = "0.1.0" }
 
 [build-dependencies]
 cbindgen = "0.28"

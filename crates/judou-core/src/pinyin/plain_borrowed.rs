@@ -38,13 +38,3 @@ pub(crate) fn select_plain_fn() -> PlainFn {
     }
     super::plain_borrowed_scalar::convert_plain_borrowed_scalar
 }
-
-/// Convenience re-export preserving the Stage 2 public-within-crate name.
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn convert_plain_borrowed(
-    conv: &PinyinConverter<'_>,
-    input: &str,
-) -> Vec<Cow<'static, str>> {
-    (conv.plain_fn)(conv, input)
-}

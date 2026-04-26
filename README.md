@@ -200,7 +200,7 @@ SIMD is used for ASCII fast-lane detection, CJK codepoint scanning, and batch ta
 # Build all workspace crates
 cargo build --workspace
 
-# Run all tests (313 tests)
+# Run the workspace test suite
 cargo test --workspace
 
 # Build WASM (separate, not a workspace member)
@@ -211,4 +211,6 @@ Requires Rust edition 2024 (nightly or stable 1.85+).
 
 ## License
 
-MIT OR Apache-2.0
+See [`LICENSE`](LICENSE) at the repository root.
+
+Apache-2.0

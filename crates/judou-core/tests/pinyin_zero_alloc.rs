@@ -118,20 +118,19 @@ fn convert_with_all_styles_minimal_alloc_after_warmup() {
         // independent of Task E/G and constrained by the test input's
         // phrase boundaries ("我们", "北京", "不对", etc.).
         //
-        // After Task G rewired `convert_with` through
-        // `pick_table_if_baked`, every style (including Bopomofo /
-        // BopomofoFirst) borrows from a pre-baked blob instead of
-        // invoking the runtime `format_syllable_with` translator, so
-        // the per-style budgets collapse from 24/48/128 to
-        // `observed + 2` across the board.
+        // `convert_with` runs through `pick_table_if_baked`, so every
+        // style (including Bopomofo / BopomofoFirst) borrows from a
+        // pre-baked blob instead of invoking the runtime
+        // `format_syllable_with` translator. Per-style budgets stay
+        // close to `observed + 2` across the board.
         let bound = match style {
             // ToneMark borrows every CJK syllable from the static blob;
             // no per-syllable allocation on top of the `convert_raw`
             // base overhead. Observed: 17.
             PinyinStyle::ToneMark => 19,
-            // Stage 2 (Task 2.5 + 2.8) rewires Plain+!v_to_u through
-            // the scalar direct-gather `convert_plain_borrowed_scalar`, which
-            // never calls `format_syllable_with` and never runs
+            // Plain+!v_to_u runs through the scalar direct-gather
+            // `convert_plain_borrowed_scalar`, which never calls
+            // `format_syllable_with` and never runs
             // `apply_tone_sandhi` on the hot path. The phrase-trie /
             // polyphone slow path also borrows from
             // `syllables_plain()` (Task 2.8) so even phrase-heavy

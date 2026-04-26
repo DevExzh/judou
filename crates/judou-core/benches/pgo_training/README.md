@@ -13,9 +13,12 @@ committed so any contributor can reproduce a PGO build bit-for-bit.
 
 ## Regenerating
 
-Regeneration requires a PR labelled `pgo-retrain`. Use the four
-`python3 -c '…'` one-liners recorded in
-`docs/superpowers/plans/2026-04-21-pinyin-500mibs.md` (Stage 4, Task 4.2).
-After regenerating, re-run `scripts/build-pgo.sh` and `scripts/run-pgo-bench.sh`
-and paste the new Plain MiB/s into `docs/PERFORMANCE.md` and the
-CHANGELOG entry for the release that ships the change.
+To regenerate these corpora, sample CJK / mixed / polyphone-heavy text
+of similar sizes from a public source (for example, a `zh.wikipedia`
+dump). Keep each file's byte size close to the table above so PGO
+profiles stay representative. After replacing the files:
+
+1. Re-run `scripts/build-pgo.sh` to retrain the profile.
+2. Re-run `scripts/run-pgo-bench.sh` to capture fresh numbers.
+3. Update any performance numbers in this README that quote results
+   measured against these inputs.

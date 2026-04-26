@@ -10,10 +10,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-// Shared offset/bytes blob writer helpers (Task 2). Included inline so the
-// same source file is re-used verbatim by `tests/build_blobs.rs` under
-// `cargo test -p judou-core`. The helpers are dead-code at end of Task 2;
-// Tasks 3-5 will call `write_blob` for the syllable-style precomputed tables.
+// Shared offset/bytes blob writer helpers. Included inline so the same
+// source file is re-used verbatim by `tests/build_blobs.rs` under
+// `cargo test -p judou-core`. The helpers are include!()'d into both
+// build.rs and the test stub; not every site calls every helper.
 include!("build/blobs.rs");
 
 // ============================================================================
@@ -435,7 +435,7 @@ struct PinyinCharsResult {
     char_table: Vec<u8>,      // CJK_TABLE_LEN * 2 bytes (u16 LE per entry)
     char_trie_bytes: Vec<u8>, // single-char trie for heteronym lookup
     /// Sorted-ascending codepoints that have one or more pinyin readings in
-    /// `chars.txt`. Parallel to `heteronym_offsets`. Used by Task 18's
+    /// `chars.txt`. Parallel to `heteronym_offsets`. Used by the heteronym
     /// `DictData::heteronym_indices` for O(log N) polyphonic lookup.
     heteronym_codepoints: Vec<u32>,
     /// Length `heteronym_codepoints.len() + 1`. `heteronym_indices[offsets[k]
@@ -456,7 +456,7 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
     // We'll also store phrase-style data for chars with multiple readings.
     let mut phrase_data: Vec<u8> = Vec::new();
 
-    // Task 18: collect per-codepoint reading index lists for the
+    // Collect per-codepoint reading index lists for the
     // build-time `heteronym_*` tables. BTreeMap gives us the ascending-
     // codepoint order required by `DictData::heteronym_indices` binary
     // search without an extra sort pass.
@@ -494,7 +494,7 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
             char_table[(cp - CJK_BASE) as usize] = default_idx;
         }
 
-        // Task 18: record every reading's syllable index under `cp`. Readings
+        // Record every reading's syllable index under `cp`. Readings
         // whose syllable is unknown (shouldn't happen with a clean dict, but
         // we match the trie code path's 0xFFFF fallback) are skipped so the
         // table always yields a valid syllable index on lookup.
@@ -565,7 +565,7 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
         char_table_bytes.extend_from_slice(&si.to_le_bytes());
     }
 
-    // -- Task 18: flatten heteronym map into parallel arrays ------------------
+    // -- Flatten heteronym map into parallel arrays -------------------------
     //
     // `heteronym_codepoints` is sorted ascending by BTreeMap iteration order.
     // `heteronym_offsets` has length N+1 with `offsets[0] = 0` and
@@ -623,8 +623,8 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
 struct PinyinPhrasesResult {
     phrase_trie_bytes: Vec<u8>,
     phrase_data: Vec<u8>,
-    /// Stage 1 Task 1.2: every key inserted into the phrase trie. Consumed
-    /// by `write_phrase_starter_bitset` to emit invariant 4 of spec §6.3
+    /// Every key inserted into the phrase trie. Consumed by
+    /// `write_phrase_starter_bitset` to emit the starter-bitset invariant
     /// (bit set iff a multi-char phrase starts at the given codepoint).
     phrase_keys: Vec<Vec<u8>>,
 }
@@ -695,16 +695,16 @@ fn build_pinyin_phrases(
     }
 }
 
-// -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET emitter -------------------------
+// -- PHRASE_STARTER_BITSET emitter -------------------------------------------
 //
 // Emit a 328-word (2,624-byte) bitset over the CJK block U+4E00..U+A000. For
 // each multi-character phrase key in the pinyin phrase trie, set the bit at
 // `(first_codepoint - CJK_BASE)`. Consumed at runtime by the Plain fast path
-// (Task 1.3) as an O(1) guard that short-circuits the phrase-trie
-// `longest_prefix_match` on ~95% of codepoints.
+// as an O(1) guard that short-circuits the phrase-trie `longest_prefix_match`
+// on ~95% of codepoints.
 //
-// Governing correctness requirement: spec §6.3 invariant 4. The build-time
-// emitter here is the single source of truth; `dict/mod.rs` just decodes.
+// The build-time emitter here is the single source of truth; `dict/mod.rs`
+// just decodes.
 
 const PHRASE_STARTER_BITSET_WORDS: usize = CJK_TABLE_LEN / 64; // 0x5200 / 64 == 328
 
@@ -712,7 +712,7 @@ fn write_phrase_starter_bitset(out_dir: &Path, phrase_keys: &[Vec<u8>]) {
     let mut bits = vec![0u64; PHRASE_STARTER_BITSET_WORDS];
     for key in phrase_keys {
         let s = std::str::from_utf8(key).expect("phrase key must be UTF-8");
-        // Invariant 4: only multi-char phrase keys set a starter bit.
+        // Only multi-char phrase keys set a starter bit.
         // The single-char `pinyin_char_trie` is out of scope here —
         // its bit would cost the fast path a trie probe on every
         // monophonic codepoint.
@@ -733,13 +733,11 @@ fn write_phrase_starter_bitset(out_dir: &Path, phrase_keys: &[Vec<u8>]) {
         .expect("cannot write pinyin_phrase_starter_bitset blob");
 }
 
-// -- Style-transform helpers (Task 3; Task 4 will extend) --------------------
+// -- Style-transform helpers ------------------------------------------------
 //
 // Copied verbatim (in logic) from `src/pinyin/mod.rs` so we can precompute
-// Plain / tone tables at build time. Per design doc §4.1, once Task 4 lands
-// all 14 blobs the runtime `strip_tone` / `syllable_tone` / format helpers
-// will be deleted. For Task 3 we keep both copies so the golden gate stays
-// green while the first two tables are wired end-to-end.
+// Plain / tone tables at build time. Both copies stay in sync via the
+// build-time golden gate that compares per-syllable transforms.
 
 /// Return the tone number (1..=4) for a tone-marked letter, or `None`.
 fn build_tone_number(c: char) -> Option<u8> {
@@ -1264,19 +1262,20 @@ mod style_transforms {
     }
 }
 
-// -- Stage 2 (spec §6.1): Plain direct-gather tables -------------------------
+// -- Plain direct-gather tables ---------------------------------------------
 
-/// Stage 2 (spec §6.1): emit the three baked Plain tables plus the
-/// include!()'d `plain_tables.rs` shell that wires them into
+/// Emit the three baked Plain tables plus the include!()'d
+/// `plain_tables.rs` shell that wires them into
 /// `pinyin/plain_borrowed_scalar.rs`.
 ///
-/// Layout (spec §6.1, Task 3.1 packed form):
+/// Layout (packed form):
 ///   PLAIN_STRING_POOL:   deduplicated UTF-8 bytes of every Plain form.
 ///   PLAIN_PTR_BY_CP[i]:  packed `u32` — low 24 bits = byte offset into pool,
 ///                        high 8 bits = byte length. `u32::MAX` sentinel for
 ///                        polyphonic/unmapped slots.
 ///
-/// Invariants enforced here (spec §6.3 nos. 1, 2, 3, 5). Panic on violation.
+/// Invariants 1, 2, 3, 5 (string-pool / pointer-table consistency) are
+/// enforced here; panic on violation.
 fn write_plain_tables(
     out_dir: &std::path::Path,
     flat_table: &[u16; CJK_TABLE_LEN],
@@ -1401,13 +1400,13 @@ fn write_plain_tables(
     let mut f = std::fs::File::create(&rs)
         .unwrap_or_else(|e| panic!("cannot create {}: {}", rs.display(), e));
     use std::io::Write as _;
-    writeln!(f, "// Auto-generated by build.rs (Stage 2) — do not edit.").unwrap();
+    writeln!(f, "// Auto-generated by build.rs — do not edit.").unwrap();
     writeln!(f).unwrap();
     // Emitted as `pub` so the `test-hooks`-gated `__test_hooks` module
     // in `plain_borrowed_scalar.rs` can re-export them for integration tests.
-    // The enclosing `plain_tables` module itself is `pub(crate)` in
-    // `pinyin/mod.rs` without the feature, keeping these statics
-    // crate-private in production builds.
+    // The enclosing `plain_tables` module is `pub(crate)` in `pinyin/mod.rs`
+    // without that feature, keeping these statics crate-private in
+    // production builds.
     writeln!(
         f,
         r#"pub static PLAIN_STRING_POOL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plain_string_pool.bin"));"#
@@ -1425,7 +1424,7 @@ fn write_plain_tables(
     )
     .unwrap();
     writeln!(f).unwrap();
-    // Task 3.1 accessors — packed 24:8 (offset:len) with `u32::MAX` sentinel.
+    // Accessors — packed 24:8 (offset:len) with `u32::MAX` sentinel.
     writeln!(
         f,
         r#"#[inline(always)]
@@ -1622,14 +1621,14 @@ fn generate_dict_data_rs(
     write_bin("pinyin_phrase_data.bin", &pinyin_phrases.phrase_data);
     write_bin("hmm.bin", hmm_blob);
 
-    // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET -----------------------------
+    // -- PHRASE_STARTER_BITSET ----------------------------------------------
     //
     // 328 × u64 = 2,624 bytes. Bit `(cp - CJK_BASE)` is set iff the pinyin
     // phrase trie contains a multi-char phrase starting at codepoint `cp`.
-    // Consumed by the Plain fast path (Task 1.3) as an O(1) phrase-trie guard.
+    // Consumed by the Plain fast path as an O(1) phrase-trie guard.
     write_phrase_starter_bitset(out_dir, &pinyin_phrases.phrase_keys);
 
-    // -- Task 18: heteronym codepoint → syllable-index lookup tables ---------
+    // -- Heteronym codepoint → syllable-index lookup tables -----------------
     //
     // Three parallel blobs enable O(log N) polyphonic lookup at runtime
     // (replacing the O(N) `syllables.iter().find(...)` scan that was in the
@@ -1757,12 +1756,11 @@ fn generate_dict_data_rs(
             .collect(),
     );
 
-    // -- Task 5: 5 flag-variant style tables ---------------------------------
+    // -- Flag-variant style tables ------------------------------------------
     //
     // Each blob stores the transform under the **non-default** setting of
-    // one `PinyinOptions` flag (see design §4.4). Dispatch (Task 6) picks
-    // between the default and flag blob at call time — no per-syllable
-    // branching inside the hot loop.
+    // one `PinyinOptions` flag. Dispatch picks between the default and flag
+    // blob at call time — no per-syllable branching inside the hot loop.
     emit_style(
         "syllables_plain_vtou",
         syllables
@@ -1799,7 +1797,7 @@ fn generate_dict_data_rs(
             .collect(),
     );
 
-    // Stage 2 (spec §6.1): Plain direct-gather tables.
+    // Plain direct-gather tables.
     let mut flat_u16 = [0u16; CJK_TABLE_LEN];
     for (i, slot) in flat_u16.iter_mut().enumerate() {
         let off = i * 2;
@@ -2003,10 +2001,10 @@ fn generate_dict_data_rs(
 // Verification
 // ============================================================================
 
-/// Filenames of the v0.3.0 pinyin style blob pair outputs (offsets + bytes) and
-/// the shared tone table. Single source of truth shared by `verify_output` and
-/// `enforce_pinyin_budget` so the budget check stays in sync when new styles
-/// are added. See design doc §4.1 (400 KiB growth budget).
+/// Filenames of the pinyin style blob pair outputs (offsets + bytes) and
+/// the shared tone table. Single source of truth shared by `verify_output`
+/// and `enforce_pinyin_budget` so the budget check stays in sync when new
+/// styles are added. The total is bounded by `PINYIN_BLOB_BUDGET` below.
 const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
     "syllable_tones.bin",
     "syllables_plain_offsets.bin",
@@ -2039,14 +2037,14 @@ const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
     "syllables_tone_number_neutral5_bytes.bin",
     "syllables_tone_number_inline_neutral5_offsets.bin",
     "syllables_tone_number_inline_neutral5_bytes.bin",
-    // -- Stage 2: Plain direct-gather tables (spec §6.1) ---------------------
+    // -- Plain direct-gather tables -----------------------------------------
     "plain_string_pool.bin",
     "plain_ptr_by_cp.bin",
-    // -- Task 18: heteronym codepoint → indices table ------------------------
+    // -- Heteronym codepoint → indices table --------------------------------
     "heteronym_codepoints.bin",
     "heteronym_offsets.bin",
     "heteronym_indices.bin",
-    // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET (330 × u64 = 2,640 bytes) ---
+    // -- PHRASE_STARTER_BITSET (328 × u64 = 2,624 bytes) --------------------
     "pinyin_phrase_starter_bitset.bin",
 ];
 
@@ -2137,12 +2135,12 @@ fn verify_output(out_dir: &Path) {
     }
 }
 
-/// Enforce the 400 KiB growth budget for the v0.3.0 pinyin style tables.
+/// Enforce the growth budget for the pinyin style tables.
 ///
 /// Sums the on-disk size of every blob in `PINYIN_STYLE_BLOB_NAMES` and panics
 /// if the total exceeds `PINYIN_BLOB_BUDGET`. Emits a `cargo:warning` with the
 /// measured total, headroom, and percentage used so drift is visible in every
-/// build. Design budget: §4.1.
+/// build.
 fn enforce_pinyin_budget(out_dir: &Path) {
     const PINYIN_BLOB_BUDGET: usize = 512 * 1024;
 

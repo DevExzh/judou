@@ -3,7 +3,7 @@
 #
 # Build judou-core with profile-guided optimisation.
 #
-# Pipeline (spec §8.3):
+# Pipeline:
 #   1. Instrument:  -Cprofile-generate=$PGO_DATA
 #   2. Train:       run pgo_train + throughput --quick across committed corpus
 #   3. Merge:       llvm-profdata merge -> $MERGED

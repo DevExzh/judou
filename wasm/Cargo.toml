@@ -2,7 +2,13 @@
 name = "judou-wasm"
 version = "0.1.0"
 edition = "2024"
-description = "WASM bindings for judou Chinese text processing"
+license = "Apache-2.0"
+repository = "https://github.com/DevExzh/judou"
+homepage = "https://github.com/DevExzh/judou"
+authors = ["The judou contributors"]
+description = "WebAssembly bindings for the judou Chinese text processing library."
+keywords = ["chinese", "pinyin", "segmentation", "wasm", "simd"]
+categories = ["text-processing", "wasm"]
 
 [workspace]
 

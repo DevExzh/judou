@@ -1,6 +1,6 @@
-//! AVX-512 widened variant of `convert_plain_borrowed`. Mirrors the
-//! 5-stage pipeline from `plain_borrowed_avx2.rs` (spec §7.2) at
-//! **32 chars/iter** — twice the AVX2 batch size.
+//! AVX-512 widened variant of the borrowed Plain converter. Mirrors
+//! the 5-stage pipeline from `plain_borrowed_avx2.rs` at **32 chars/iter**,
+//! twice the AVX2 batch size.
 //!
 //! # Safety
 //! The entry function `convert_plain_borrowed_avx512` is `unsafe`:
@@ -9,19 +9,19 @@
 //! that the host CPU advertises `avx512vl`, `avx512bw`, `avx512f`, and
 //! `bmi2`. The inner `#[target_feature]` worker stays `unsafe` and is
 //! invoked only from inside the trampoline. Keeping the feature gate in
-//! the caller (Task 3.6's runtime dispatcher) instead of the trampoline
+//! the caller (the runtime dispatcher) instead of the trampoline
 //! body keeps the is-enabled check out of the hot path.
 //!
 //! # Feature gate
 //! Behind Cargo feature `plain-avx512` (default OFF — AVX-512 adoption
-//! is uneven on consumer Zen, spec §5.1).
+//! is uneven on consumer Zen).
 
 #![cfg(all(target_arch = "x86_64", feature = "plain-avx512"))]
-// Task 3.5: this module is defined standalone and unit-tested in
-// isolation; Task 3.6 wires the runtime dispatcher that makes
-// `convert_plain_borrowed_avx512` reachable from release builds. Until
-// then, the release (non-test) build sees the whole module as
-// unreachable dead code — which is expected.
+// This module is defined standalone and unit-tested in isolation;
+// the runtime dispatcher in `plain_borrowed.rs` makes
+// `convert_plain_borrowed_avx512` reachable from release builds. Builds
+// that disable runtime dispatch may see the whole module as
+// unreachable dead code, which is expected.
 #![allow(dead_code)]
 // Every worker carries `#[target_feature(enable = "avx512...")]`, so the
 // whole body is an unsafe context. The redundant per-call `unsafe`
@@ -67,7 +67,7 @@ use super::{CJK_BASE, CJK_LIMIT, PinyinOptions, PinyinStyle};
 /// }
 /// ```
 ///
-/// The runtime dispatcher (Task 3.6) is the one-and-only in-crate caller
+/// The runtime dispatcher is the one-and-only in-crate caller
 /// that satisfies this contract; keeping the gate at the dispatcher
 /// level (rather than inside this body) keeps the feature check out of
 /// the Plain hot path. Calling this on a host without AVX-512 is
@@ -547,7 +547,7 @@ unsafe fn commit_lane_block(
         _mm512_storeu_si512(buf.as_mut_ptr() as *mut __m512i, packed);
     }
 
-    // Approach G fast path: when no lane is a sentinel (the overwhelming
+    // no-sentinel fast path: when no lane is a sentinel (the overwhelming
     // common case on real CJK text — phrase-starter bailout has already
     // fired so this block is dominated by monophonic chars with live
     // pool entries), the per-lane `plain_ptr_is_sentinel` branch is dead

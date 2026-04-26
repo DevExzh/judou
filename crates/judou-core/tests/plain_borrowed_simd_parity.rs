@@ -2,7 +2,8 @@
 //! Deterministic three-way parity: scalar vs AVX2 vs AVX-512 (feature-gated)
 //! Plain borrowed paths must produce the exact same Vec<Cow<'static, str>>
 //! on a curated mix of short, long, polyphone-heavy, yi/bu sandhi, and
-//! boundary-length inputs. Locks in the Task 3.6 CJK classifier fix.
+//! boundary-length inputs. Locks in the CJK classifier fix that prevents
+//! out-of-range codepoints from being funnelled into PLAIN_PTR_BY_CP.
 
 use judou_core::dict::DictData;
 use judou_core::pinyin::PinyinConverter;
@@ -20,10 +21,10 @@ const POLYPHONE_HEAVY: &str = "长长长长长 重重重重 还还还 行行行 
 const PHRASE_HEAVY: &str = "中国人民银行 北京大学 清华大学 上海交通大学 复旦大学";
 const YI_BU_ADVERSARIAL: &str = "一个 一个不 不一 一不二 不一二 一心一意 不亦乐乎";
 
-// Exercises the Task 3.6 classifier fix: the byte range 0xE4 0x80..0xB7
-// encodes U+4000..U+4DFF (Yijing Hexagrams etc.), which is NOT CJK and
-// must NOT be funnelled into PLAIN_PTR_BY_CP. Pre-fix, the gather would
-// wrap the subtraction and index ~4.3B into the flat table.
+// Exercises the classifier fix: the byte range 0xE4 0x80..0xB7 encodes
+// U+4000..U+4DFF (Yijing Hexagrams etc.), which is NOT CJK and must NOT
+// be funnelled into PLAIN_PTR_BY_CP. A naive gather would wrap the
+// subtraction and index ~4.3B into the flat table.
 const CLASSIFIER_GUARD: &str = "\u{4000}\u{4100}\u{4DFF} 中 \u{4000}";
 
 const CORPORA: &[(&str, &str)] = &[

@@ -1,29 +1,8 @@
-//! Heteronym (polyphonic "all readings") conversion path.
-//!
-//! Mirrors the monophonic ToneMark hot loop in
-//! [`super::PinyinConverter::convert_tonemark_borrowed`], but for every
-//! polyphonic codepoint emits **all** readings — borrowed from the
-//! global ToneMark syllable table when possible.
-//!
-//! # How it differs from Task 18's predecessor
-//!
-//! The pre-Task-18 implementation obtained reading strings via
-//! `char_trie.all_readings_for_char(ch, &syllable_refs)` and then
-//! linearly scanned `DictData::syllables()` to try to re-borrow each
-//! string. Task 18 landed `DictData::heteronym_indices(cp) -> &'static
-//! [u16]` which returns syllable-table indices directly — zero search,
-//! zero allocation, O(log N) dispatch via a binary-searched codepoint
-//! blob.
-//!
-//! This module uses `heteronym_indices` for every polyphonic CJK
-//! codepoint in `U+4E00..U+9FA0` (the flat-table range) and falls back
-//! to the old `disambiguate` / `default_reading` path only when the
-//! heteronym blob has no entry for the codepoint (e.g. a char the
-//! build step decided resolves via phrase/context heuristics, or a
-//! CJK-Ext-A/B codepoint outside the flat table).
-//!
-//! Sandhi is not run in heteronym mode (each cell already carries
-//! every reading), matching the pre-Task-19 behaviour.
+//! Heteronym (polyphonic "all readings") conversion path. Mirrors the
+//! monophonic ToneMark hot loop but for every polyphonic codepoint
+//! emits **all** readings, borrowed from the global ToneMark syllable
+//! table when possible. Sandhi is not run in heteronym mode (each cell
+//! already carries every reading).
 
 use super::{
     CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions, PinyinSyllable,
@@ -49,7 +28,7 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
     };
 
     // Produce a row of borrowed syllables from a list of heteronym
-    // syllable indices. Task 18's blob guarantees each `idx` points at
+    // syllable indices. The heteronym blob guarantees each `idx` points at
     // a valid `static_syllables` slot, so every element of the row can
     // be a zero-allocation borrow.
     let row_from_indices = |idx_list: &'static [u16]| -> Vec<PinyinSyllable<'static>> {
@@ -127,8 +106,7 @@ pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
                 let syllable_idx = indices[i];
 
                 if syllable_idx == POLYPHONIC {
-                    // O(log N) lookup — replaces the pre-Task-19
-                    // `static_syllables.iter().find(...)` linear scan.
+                    // O(log N) lookup.
                     let idx_list = dict.heteronym_indices(cp);
                     if !idx_list.is_empty() {
                         result.push(row_from_indices(idx_list));

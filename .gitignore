@@ -3,4 +3,4 @@ wasm/target/
 wasm/pkg/
 3rdparty/
 *.bin
-docs/superpowers/plans/
+/.claude/

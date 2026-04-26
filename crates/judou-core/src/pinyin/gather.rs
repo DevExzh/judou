@@ -3,8 +3,8 @@
 //! This module exposes a thin, `pub(crate)` wrapper over
 //! [`crate::simd::pinyin_gather`] that operates on a growable
 //! [`Vec<u16>`] output buffer. The wrapper is intended for use from the
-//! pinyin hot path (Tasks 10/11/12 of the v0.3.0 rework), where the
-//! syllable-index buffer is reused across CJK runs.
+//! pinyin hot path, where the syllable-index buffer is reused across
+//! CJK runs.
 //!
 //! Semantics (mirroring `crate::simd::scalar::pinyin_gather`):
 //!
@@ -15,11 +15,10 @@
 //!   used by the batched gather; callers must handle these via the
 //!   non-flat-table path, e.g. char-trie or passthrough).
 //!
-//! In addition, Task 23 moved the internal converter hot-loop bodies
-//! and a handful of small helpers here so `pinyin/mod.rs` can stay as
-//! a thin dispatcher. The public [`super::PinyinConverter`] methods in
-//! `mod.rs` are one-line delegators onto the free functions below;
-//! their behaviour is unchanged.
+//! The internal converter hot-loop bodies and a handful of small helpers
+//! live here so `pinyin/mod.rs` can stay a thin dispatcher; the public
+//! [`super::PinyinConverter`] methods are one-line delegators onto the
+//! free functions below.
 
 use crate::dict::DictData;
 
@@ -75,7 +74,7 @@ pub(crate) fn gather_cjk_run(codepoints: &[u32], char_table: &[u16], out: &mut V
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers (moved from mod.rs during Task 23)
+// Internal helpers
 // ---------------------------------------------------------------------------
 
 /// Look up a syllable string by index, returning "?" if out of bounds.
@@ -151,7 +150,7 @@ pub(super) fn disambiguate_phrase_indexed(
 }
 
 // ---------------------------------------------------------------------------
-// Converter hot loops (moved from mod.rs during Task 23)
+// Converter hot loops
 // ---------------------------------------------------------------------------
 
 /// Core conversion pass. Produces tone-mark syllables (with sandhi
@@ -371,12 +370,12 @@ pub(super) fn convert(
     if style == PinyinStyle::ToneMark {
         tone_mark_result
     } else {
-        // Task B: wire `pick_table` into the owned path. For every style
+        // Wire `pick_table` into the owned path. For every style
         // covered by the baked matrix (all non-ToneMark styles under
         // default flags), a single dispatcher call outside the loop plus
         // a direct index into the returned `&'static [&'static str]`
         // replaces the per-syllable `format_syllable` runtime formatter.
-        // Task E: emit `Cow::Borrowed` from the blob so CJK-heavy input
+        // Emit `Cow::Borrowed` from the blob so CJK-heavy input
         // remains zero-alloc-per-syllable.
         let opts = PinyinOptions::with_style(style);
         let table = pick_table(&opts);
@@ -401,10 +400,10 @@ pub(super) fn convert(
     }
 }
 
-// ToneMark borrowed hot loop: moved to
-// `super::tonemark_borrowed::convert_tonemark_borrowed` in Task G so
-// its hot loop does not contend for inlining budget with
-// `convert_raw` / `convert_prescan` in this compilation unit.
+// The ToneMark borrowed hot loop lives in
+// `super::tonemark_borrowed::convert_tonemark_borrowed` so it does not
+// contend for inlining budget with `convert_raw` / `convert_prescan`
+// in this compilation unit.
 
 // ---------------------------------------------------------------------------
 // convert_prescan (pipeline fusion path)
@@ -555,13 +554,13 @@ pub(crate) fn convert_prescan(
     if style == PinyinStyle::ToneMark {
         tone_mark_result
     } else {
-        // Task C: mirror Task B's owned-path pick_table hoist into the
-        // pre-scan fusion path. One dispatcher call outside the loop
-        // hands back a `&'static [&'static str]` whose entries we index
-        // by the post-sandhi dict index in `sandhi_indices`. Slots with
+        // Mirror the owned-path `pick_table` hoist into the pre-scan
+        // fusion path: one dispatcher call outside the loop hands back
+        // a `&'static [&'static str]` whose entries we index by the
+        // post-sandhi dict index in `sandhi_indices`. Slots with
         // `SANDHI_SENTINEL` (disambiguate fallback "?" / ASCII / Other)
         // fall through to the runtime formatter, preserving behaviour.
-        // Task E: emit `Cow::Borrowed` from the blob.
+        // Emit `Cow::Borrowed` from the blob.
         let opts = PinyinOptions::with_style(style);
         let table = pick_table(&opts);
         tone_mark_result
@@ -648,7 +647,7 @@ mod tests {
 
     // -- Scratch / convert_ref / sandhi / disambiguate tests ------------------
     //
-    // Moved from pinyin/mod.rs during Task 23 (file-split refactor) so
+    // Lives here (rather than in pinyin/mod.rs) so
     // mod.rs can stay at ≤ 400 lines. These tests exercise logic whose
     // implementation now lives in this module.
 
@@ -808,14 +807,14 @@ mod tests {
         assert_eq!(got2, "bú   duì");
     }
 
-    /// Task B invariant: blob-backed `pick_table` output equals the
+    /// Invariant: blob-backed `pick_table` output equals the
     /// runtime-formatter output syllable-by-syllable for a small fixed
     /// CJK fixture spanning tones 1/2/3/4/neutral plus a neutral-tone
     /// trailing particle. Guards against codegen drift between the
     /// baked ToneMark blob and `format_syllable_with`.
     ///
-    /// Task C extension: also exercises non-ToneMark styles (Plain,
-    /// ToneNumber) on both the owned `convert` path and the pre-scan
+    /// Also exercises non-ToneMark styles (Plain, ToneNumber) on both
+    /// the owned `convert` path and the pre-scan
     /// `convert_prescan` fusion path, per-syllable, to guard against
     /// blob drift in the newly hoisted `pick_table` call sites. Fixture
     /// widened with 四 (sì, tone 4) to cover all four lexical tones.
@@ -865,16 +864,16 @@ mod tests {
             }
         }
 
-        // Task B/C coverage: non-ToneMark styles on both the owned path
-        // (`convert`, post-Task-B) and the pre-scan fusion path
-        // (`convert_prescan`, Task C) must match `format_syllable_with`
+        // Coverage: non-ToneMark styles on both the owned path
+        // (`convert`) and the pre-scan fusion path (`convert_prescan`)
+        // must match `format_syllable_with`
         // syllable-by-syllable. Each failure points at the exact index
         // and style that diverged.
         let scan = crate::pipeline::pre_scan(fixture);
         for &style in &[PinyinStyle::Plain, PinyinStyle::ToneNumber] {
             let style_opts = PinyinOptions::with_style(style);
 
-            // Owned path — post-Task-B blob lookup.
+            // Owned path — blob lookup.
             let owned = conv.convert(fixture, style);
             assert_eq!(owned.len(), fixture.chars().count());
             for (i, syl) in owned.iter().enumerate() {
@@ -885,7 +884,7 @@ mod tests {
                 );
             }
 
-            // Pre-scan fusion path — Task C blob lookup. Must agree
+            // Pre-scan fusion path — blob lookup. Must agree
             // syllable-by-syllable with the owned-path output for the
             // same fixture/style.
             let prescan =

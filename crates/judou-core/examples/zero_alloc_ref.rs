@@ -29,6 +29,10 @@ fn main() {
     // Syllables are `'static` — they can outlive the reference we
     // originally handed in. Stop using `input` to make that explicit.
     let _ = input;
-    let joined: String = syls.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
+    let joined: String = syls
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     println!("joined (after input dropped): {joined}");
 }

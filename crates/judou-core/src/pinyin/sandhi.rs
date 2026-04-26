@@ -28,9 +28,6 @@
 //!   (ASCII passthrough, punctuation). [`apply_tone_sandhi`] skips
 //!   such slots both as the source and as the "next" slot, so
 //!   cross-gap sandhi (e.g. `"不 对"` → `"bú   duì"`) still fires.
-//!
-//! Introduced in Task 13 of the v0.3.0 pinyin rework; the
-//! index-based [`apply_tone_sandhi`] was added in Task 14.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -145,7 +142,7 @@ pub(crate) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones
         return;
     }
 
-    // Approach H: presence-check early-exit. If the input contains
+    // Presence-check early-exit. If the input contains
     // neither 不 nor 一, no sandhi rule can possibly fire — skip the
     // O(n²)-worst-case main loop and the `sandhi_map()` lookups.
     if !has_bu_or_yi(input_chars) {
@@ -221,7 +218,7 @@ pub(crate) fn apply_neutral_sandhi_syllables(
     if n < 3 {
         return;
     }
-    // Approach H: presence-check early-exit. The main loop only
+    // Presence-check early-exit. The main loop only
     // rewrites slots whose char is '不' or '一', so if the input
     // contains neither we skip the scan entirely.
     if !has_bu_or_yi(input_chars) {
@@ -258,7 +255,7 @@ pub(crate) fn apply_neutral_sandhi_cows(
     if n < 3 {
         return;
     }
-    // Approach H: presence-check early-exit. The main loop only
+    // Presence-check early-exit. The main loop only
     // rewrites slots whose char is '不' or '一', so if the input
     // contains neither we skip the scan entirely.
     if !has_bu_or_yi(input_chars) {
@@ -416,7 +413,7 @@ mod tests {
         assert_eq!(single_indices, before);
     }
 
-    // --- Approach H: presence-check fast path ----------------------------
+    // --- Presence-check fast path ----------------------------------------
 
     #[test]
     fn presence_check_detects_bu_and_yi() {
@@ -449,9 +446,6 @@ mod tests {
         let input = ['我', '说', '不', '对'];
         let mut indices = [idx("wǒ"), idx("shuō"), idx("bù"), idx("duì")];
         apply_tone_sandhi(&input, &mut indices, tones());
-        assert_eq!(
-            indices,
-            [idx("wǒ"), idx("shuō"), idx("bú"), idx("duì")]
-        );
+        assert_eq!(indices, [idx("wǒ"), idx("shuō"), idx("bú"), idx("duì")]);
     }
 }

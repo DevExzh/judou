@@ -25,7 +25,7 @@
 use crate::PinyinOptions;
 use crate::PinyinStyle;
 
-// -- Tone/initial helpers (moved from mod.rs during Task 23) ---------------
+// -- Tone/initial helpers ---------------------------------------------------
 
 /// Map a tone-marked letter to its tone number (1-4).
 /// Returns `None` for letters without tone marks (neutral tone / tone 5).
@@ -619,7 +619,7 @@ mod tests {
     use crate::pinyin::PinyinConverter;
 
     /// Parity test: the formatter's output for an exotic flag combination
-    /// must match the pre-Task-17 runtime-formatter output byte-for-byte.
+    /// must match the runtime formatter output byte-for-byte.
     /// The expected string was captured by running the pre-extract
     /// formatter (the logic this module now owns) on the probe input
     /// and pinning the result.

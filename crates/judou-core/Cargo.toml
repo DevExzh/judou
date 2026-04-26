@@ -2,8 +2,24 @@
 
 [package]
 name = "judou-core"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "High-performance Chinese text processing: word segmentation, T/S conversion, and pinyin lookup with SIMD acceleration."
+exclude = [
+    "fuzz/",
+    "benches/pgo_training/*.txt",
+    "benches/pgo_training/*.bin",
+    "tests/data/",
+    "*.bin",
+]
 
 [dependencies]
 crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
@@ -17,21 +33,19 @@ serde_json = "1"
 [features]
 default = []
 serde = ["dep:serde"]
-# Exposes internal hooks (e.g. the baked Stage-2 Plain tables via
+# Exposes internal hooks (e.g. baked Plain pinyin tables via
 # `pinyin::plain_borrowed_scalar::__test_hooks`) so integration tests can
-# re-verify spec §6.3 invariants at runtime. Not intended for
-# production use.
+# re-verify lookup-table invariants at runtime. Not for production use.
 test-hooks = []
-# Opt-in AVX-512 Plain borrowed variant (Task 3.5, spec §5.1 / §7.3).
-# Default OFF — AVX-512 adoption is uneven on consumer x86-64-v3 hosts,
-# so the widened 32-char/iter pipeline only compiles in when explicitly
-# requested. Task 3.6's runtime dispatcher is responsible for picking
-# this variant only when `is_x86_feature_detected!` confirms the host
-# advertises avx512vl + avx512bw + avx512f + bmi2.
+# Opt-in AVX-512 widened (32-char/iter) Plain pinyin variant. Default OFF —
+# AVX-512 adoption is uneven on consumer x86-64-v3 hosts, so this compiles
+# in only when explicitly requested. The runtime dispatcher selects this
+# variant only when `is_x86_feature_detected!` confirms
+# avx512vl + avx512bw + avx512f + bmi2.
 plain-avx512 = []
-# Gates the Stage 4 PGO training harness bench (`benches/pgo_train.rs`).
-# Default OFF so `cargo bench` never picks it up accidentally; enabled
-# only by `scripts/build-pgo.sh` during `-Cprofile-generate` training.
+# Gates the PGO training harness bench (`benches/pgo_train.rs`). Default OFF
+# so `cargo bench` never picks it up accidentally; enabled only by
+# `scripts/build-pgo.sh` during `-Cprofile-generate` training.
 pgo-training = []
 
 [[bench]]

@@ -1,5 +1,5 @@
 //! AVX2 variant of `convert_plain_borrowed`. Implements the 5-stage
-//! pipeline from design spec §7.2 at 16 chars/iter.
+//! pipeline at 16 chars/iter.
 //!
 //! # Safety
 //! The entry function `convert_plain_borrowed_avx2` is itself `unsafe`:
@@ -8,15 +8,15 @@
 //! that the host CPU advertises `avx2`, `bmi2`, and `fma`. The inner
 //! `#[target_feature]` worker stays `unsafe` and is invoked only from
 //! inside the trampoline. Keeping the feature gate in the caller
-//! (Task 3.6's runtime dispatcher) instead of the trampoline body keeps
+//! (the runtime dispatcher) instead of the trampoline body keeps
 //! the is-enabled check out of the hot path.
 
 #![cfg(target_arch = "x86_64")]
-// Task 3.4: this module is defined standalone and unit-tested in
-// isolation; Task 3.6 wires the runtime dispatcher that makes
-// `convert_plain_borrowed_avx2` reachable from release builds. Until
-// then, the release (non-test) build sees the whole module as
-// unreachable dead code — which is expected.
+// This module is defined standalone and unit-tested in isolation;
+// the runtime dispatcher in `plain_borrowed.rs` makes
+// `convert_plain_borrowed_avx2` reachable from release builds. Builds
+// that disable runtime dispatch may see the whole module as
+// unreachable dead code, which is expected.
 #![allow(dead_code)]
 // Every worker carries `#[target_feature(enable = "avx2,...")]`, so the
 // whole body is an unsafe context. The redundant per-call `unsafe` blocks
@@ -60,7 +60,7 @@ use super::{CJK_BASE, CJK_LIMIT, PinyinOptions, PinyinStyle};
 /// }
 /// ```
 ///
-/// The runtime dispatcher (Task 3.6) is the one-and-only in-crate caller
+/// The runtime dispatcher is the one-and-only in-crate caller
 /// that satisfies this contract; keeping the gate at the dispatcher
 /// level (rather than inside this body) keeps the feature check out of
 /// the Plain hot path.
@@ -552,7 +552,7 @@ unsafe fn commit_lane_block(
         _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, packed);
     }
 
-    // Approach G fast path: when no lane is a sentinel (the overwhelming
+    // no-sentinel fast path: when no lane is a sentinel (the overwhelming
     // common case on real CJK text — phrase-starter bailout already ran,
     // so this block is dominated by monophonic characters with live pool
     // entries), the per-lane `plain_ptr_is_sentinel` branch is dead and
@@ -596,8 +596,7 @@ unsafe fn commit_lane_block(
     }
     *sentinel_bitmap |= lane_bits << (block_index * 8);
 
-    for i in 0..8 {
-        let p = buf[i];
+    for (i, &p) in buf.iter().enumerate().take(8) {
         if plain_ptr_is_sentinel(p) {
             continue;
         }

@@ -34,18 +34,15 @@ pub(crate) mod plain_borrowed_scalar;
 #[cfg(feature = "test-hooks")]
 pub mod plain_borrowed_scalar;
 
-// Task 3.4: AVX2 variant of `convert_plain_borrowed`, defined standalone
-// here. Task 3.6 wires the runtime dispatcher that selects between
-// scalar / AVX2 / AVX-512 at `convert_with` entry.
+// Architecture-specific Plain backends; runtime dispatch lives in
+// `plain_borrowed.rs`.
 #[cfg(all(target_arch = "x86_64", not(feature = "test-hooks")))]
 pub(crate) mod plain_borrowed_avx2;
 #[cfg(all(target_arch = "x86_64", feature = "test-hooks"))]
 pub mod plain_borrowed_avx2;
 
-// Task 3.5: AVX-512 widened (32 char/iter) variant. Feature-gated via
-// `plain-avx512` (default OFF — AVX-512 adoption is uneven on consumer
-// Zen, spec §5.1). Like plain_borrowed_avx2, the module is defined
-// standalone here; Task 3.6's runtime dispatcher wires it in.
+// AVX-512 widened (32 char/iter) variant, feature-gated via
+// `plain-avx512` (default OFF — adoption is uneven on consumer Zen).
 #[cfg(all(
     target_arch = "x86_64",
     feature = "plain-avx512",
@@ -200,7 +197,6 @@ pub struct PinyinConverter<'a> {
     pub(super) char_trie: &'a DATrie<'static>,
     pub(super) syllables: &'static [&'static str],
     pub(super) syllable_refs: &'static [&'static str],
-    #[allow(dead_code)]
     pub(super) scratch: RefCell<Scratch>,
     pub(super) plain_fn: plain_borrowed::PlainFn,
 }
@@ -253,8 +249,7 @@ impl<'a> PinyinConverter<'a> {
     /// Same return-type note as [`Self::convert`]: CJK syllables are
     /// `Cow::Borrowed` from the static blob.
     pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
-        // Stage 2 (spec §5.2): scalar direct-gather for Plain under default flags.
-        // All other style/flag combos stay on the Task-B/G tone-mark path below.
+        // Plain + !v_to_u takes the dispatched fast path; everything else falls through.
         if opts.style == PinyinStyle::Plain && !opts.v_to_u {
             return (self.plain_fn)(self, input);
         }
@@ -262,13 +257,12 @@ impl<'a> PinyinConverter<'a> {
         if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             return tone_mark_result;
         }
-        // Task G: wire `pick_table_if_baked` into the options-aware
-        // owned path so every style (including Bopomofo/BopomofoFirst)
-        // with a pre-baked blob hits a single `&'static [&'static str]`
-        // lookup instead of the runtime `format_syllable_with`. For
-        // option combinations that are not baked (e.g.
-        // `ToneNumberInline + v_to_u=true`) we keep the runtime
-        // formatter for correctness.
+        // Wire `pick_table_if_baked` into the options-aware owned path so
+        // every style (including Bopomofo/BopomofoFirst) with a pre-baked
+        // blob hits a single `&'static [&'static str]` lookup instead of
+        // the runtime `format_syllable_with`. For option combinations
+        // that are not baked (e.g. `ToneNumberInline + v_to_u=true`) we
+        // keep the runtime formatter for correctness.
         if let Some(table) = tables::pick_table_if_baked(opts) {
             tone_mark_result
                 .iter()

@@ -318,12 +318,12 @@ impl DictData {
             .as_slice()
     }
 
-    // -- Task 5: flag-variant style tables -----------------------------------
+    // -- Flag-variant style tables --------------------------------------
     //
     // Each of the five getters below returns the parallel style table under
     // the **non-default** value of one `PinyinOptions` flag (defaults:
     // `v_to_u=false`, `neutral_tone_with_five=true`, `strict_initial=false`
-    // — see `src/pinyin/mod.rs:103-105`). Dispatch (Task 6) picks between
+    // — see `src/pinyin/mod.rs:103-105`). Dispatch picks between
     // the default blob and the flag-variant blob once per call and then
     // resolves every syllable via `&[&'static str]`. Parallel to
     // [`Self::syllables`].
@@ -378,7 +378,8 @@ impl DictData {
     /// runtime inline branch never emits a digit for neutral-tone
     /// syllables regardless of the flag, so this blob is byte-identical
     /// to [`Self::syllables_tone_number_inline`]; emitted for dispatch
-    /// symmetry (§4.4).
+    /// symmetry so the lookup table is dense across all (style, flag)
+    /// combinations.
     pub fn syllables_tone_number_inline_neutral5(&self) -> &'static [&'static str] {
         SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_DECODED
             .get_or_init(|| {
@@ -477,7 +478,7 @@ impl DictData {
 
     /// Test-only accessor exposing the decoded codepoint key array so the
     /// ascending-order invariant can be asserted at runtime. Not part of
-    /// the public API — Task 18 tests only.
+    /// the public API — heteronym tests only.
     #[cfg(test)]
     pub(crate) fn heteronym_codepoints_for_test(&self) -> &'static [u32] {
         HETERONYM_CODEPOINTS_DECODED
@@ -503,7 +504,7 @@ impl DictData {
 include!(concat!(env!("OUT_DIR"), "/dict_data.rs"));
 
 // ---------------------------------------------------------------------------
-// 4.3a  Task 3 + Task 4: precomputed style tables
+// Precomputed style tables
 //
 // Parallel to the `syllables` list: each entry at index `i` corresponds to
 // the same syllable as `syllables[i]`. Tables:
@@ -521,7 +522,6 @@ include!(concat!(env!("OUT_DIR"), "/dict_data.rs"));
 //
 // All under default `PinyinOptions` (`v_to_u = false`,
 // `neutral_tone_with_five = true`, `strict_initial = false`). Flag variants
-// arrive in Task 5.
 // ---------------------------------------------------------------------------
 
 static SYLLABLES_PLAIN_OFFSETS: &[u8] =
@@ -595,7 +595,7 @@ static SYLLABLES_BOPOMOFO_FIRST_BYTES: &[u8] = include_bytes!(concat!(
     "/syllables_bopomofo_first_bytes.bin"
 ));
 
-// -- Task 5: flag-variant blob refs -----------------------------------------
+// -- Flag-variant blob refs ------------------------------------------------
 static SYLLABLES_PLAIN_VTOU_OFFSETS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/syllables_plain_vtou_offsets.bin"
@@ -639,7 +639,7 @@ static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_BYTES: &[u8] = include_bytes!(conca
     "/syllables_tone_number_inline_neutral5_bytes.bin"
 ));
 
-// -- Task 18: heteronym codepoint → syllable-index lookup blobs --------------
+// -- Heteronym codepoint → syllable-index lookup blobs --------------------
 //
 // Three parallel arrays (LE on disk, decoded once on first access):
 //
@@ -663,12 +663,12 @@ static HETERONYM_OFFSETS_BYTES: &[u8] =
 static HETERONYM_INDICES_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/heteronym_indices.bin"));
 
-// -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET ---------------------------------
+// -- PHRASE_STARTER_BITSET ----------------------------------------------------
 //
 // 328 × u64 = 2,624-byte bitset covering U+4E00..U+A000, one bit per CJK
 // codepoint. Bit `(cp - CJK_BASE)` is set iff the pinyin phrase trie contains
-// a multi-character phrase starting at codepoint `cp` (spec §6.3 invariant 4).
-// Consumed by the Plain fast path (Task 1.3) as an O(1) phrase-trie guard.
+// a multi-character phrase starting at codepoint `cp`. Consumed by the Plain
+// fast path as an O(1) phrase-trie guard.
 //
 // Size derivation: `CJK_TABLE_LEN / 64 = 0x5200 / 64 = 20_992 / 64 = 328`.
 // (Plan doc says "330" but the arithmetic is 328 — the build emitter and
@@ -689,14 +689,14 @@ static SYLLABLES_TONE_NUMBER_DECODED: OnceLock<Vec<&'static str>> = OnceLock::ne
 static SYLLABLES_TONE_NUMBER_INLINE_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_BOPOMOFO_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_BOPOMOFO_FIRST_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
-// -- Task 5 decoded caches --
+// -- Flag-variant decoded caches --
 static SYLLABLES_PLAIN_VTOU_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_INITIAL_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_FIRST_LETTER_STRICT_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_TONE_NUMBER_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 static SYLLABLES_TONE_NUMBER_INLINE_NEUTRAL5_DECODED: OnceLock<Vec<&'static str>> = OnceLock::new();
 
-// -- Task 18 decoded caches --
+// -- Heteronym decoded caches --
 // All three arrays are decoded from their LE-on-disk `include_bytes!` blobs
 // into owned `Vec`s on first access and then served as `&'static` slices.
 // Decoding into typed `Vec`s (rather than reinterpreting the unaligned byte
@@ -809,7 +809,7 @@ fn decode_heteronym_indices(data: &'static [u8]) -> Vec<u16> {
     out
 }
 
-/// Decode the `pinyin_phrase_starter_bitset.bin` blob (Stage 1 Task 1.2) into
+/// Decode the `pinyin_phrase_starter_bitset.bin` blob into
 /// a fixed-size `[u64; 328]` array. The bitset covers the CJK block
 /// U+4E00..U+A000 with one bit per codepoint: bit `(cp - CJK_BASE)` is set
 /// iff the pinyin phrase trie contains a multi-character phrase starting at
@@ -1006,6 +1006,20 @@ mod tests {
     }
 
     #[test]
+    fn global_s2t_table_lookup_runs() {
+        // Smoke test for the public `st_char` surface, mirroring
+        // `global_t2s_table_has_mapping`. Some Simplified codepoints
+        // have no Traditional counterpart in the table (legitimately
+        // returning `None`), so we exercise both possible outcomes by
+        // calling on an out-of-range codepoint and on a CJK codepoint.
+        let dd = DictData::global();
+        assert!(dd.st_char(0x0041).is_none()); // 'A' is below CJK_BASE.
+        // Calling on a real CJK codepoint must not panic; the result
+        // may be `Some(char)` or `None` depending on the dict snapshot.
+        let _ = dd.st_char(0x56FD);
+    }
+
+    #[test]
     fn global_pinyin_table_has_entry() {
         let dd = DictData::global();
         // '我' (U+6211) is monophonic and should have a direct pinyin entry.
@@ -1020,7 +1034,7 @@ mod tests {
         );
     }
 
-    // -- 4.3a Tests (Task 3: syllables_plain + syllable_tones) ---------------
+    // -- syllables_plain + syllable_tones tests --------------------------
 
     #[test]
     fn plain_and_tones_tables_shape() {
@@ -1075,7 +1089,7 @@ mod tests {
         }
     }
 
-    // -- 4.3b Tests (Task 4: all 10 non-ToneMark style tables) ---------------
+    // -- Non-ToneMark style table tests -----------------------------------
 
     #[test]
     fn all_style_tables_present() {
@@ -1097,7 +1111,7 @@ mod tests {
         }
     }
 
-    // -- 4.3c Tests (Task 5: 5 flag-variant style tables) --------------------
+    // -- Flag-variant style table tests ----------------------------------
 
     #[test]
     fn flag_variant_tables_present() {
@@ -1141,7 +1155,7 @@ mod tests {
         }
     }
 
-    // -- 4.3d Tests (Task 18: heteronym codepoint → indices table) ------------
+    // -- Heteronym codepoint → indices table tests ------------------------
 
     #[test]
     fn heteronym_lookup_for_重() {
@@ -1217,7 +1231,7 @@ mod tests {
         );
     }
 
-    // -- Stage 1 Task 1.2: PHRASE_STARTER_BITSET spot check -------------------
+    // -- PHRASE_STARTER_BITSET spot check ------------------------------------
 
     #[test]
     fn phrase_starter_bitset_matches_trie() {

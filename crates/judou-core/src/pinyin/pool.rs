@@ -11,9 +11,7 @@
 //!
 //! The internal `Scratch` (codepoints / indices / sandhi / decode
 //! buffers) lives on the pooled `PinyinConverter` itself, so pooling a
-//! converter also pools those buffers for free. This subsumes the
-//! "pool pre_scan buffers" sub-idea from Approach E without adding a
-//! separate scratch struct.
+//! converter pools those buffers too.
 
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};

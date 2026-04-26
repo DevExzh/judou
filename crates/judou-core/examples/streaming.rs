@@ -31,7 +31,9 @@ fn main() {
     assert!(first3.len() <= 3);
     // Invariant: full iteration recovers the input.
     assert_eq!(
-        ju.segment_iter(input, SegmentMode::Dag).collect::<Vec<_>>().concat(),
+        ju.segment_iter(input, SegmentMode::Dag)
+            .collect::<Vec<_>>()
+            .concat(),
         input
     );
 }

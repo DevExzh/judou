@@ -85,11 +85,12 @@ fn find_split_points(input: &str, workers: usize) -> Vec<usize> {
         // to 2*target_chunk so pathological inputs (no punctuation at
         // all) bail out to fewer-workers gracefully.
         let scan_end = (ideal + target_chunk).min(total);
-        if let Some(boundary) = find_safe_boundary_after(bytes, ideal, scan_end) {
-            if boundary > cursor && boundary < total {
-                splits.push(boundary);
-                cursor = boundary;
-            }
+        if let Some(boundary) = find_safe_boundary_after(bytes, ideal, scan_end)
+            && boundary > cursor
+            && boundary < total
+        {
+            splits.push(boundary);
+            cursor = boundary;
         }
     }
 
@@ -147,10 +148,10 @@ fn find_safe_boundary_after(bytes: &[u8], start: usize, limit: usize) -> Option<
             // ASCII: safe to split after byte `i`.
             return Some(i + 1);
         }
-        if b == 0xE3 || b == 0xEF {
-            if let Some(len) = match_cjk_break(bytes, i) {
-                return Some(i + len);
-            }
+        if (b == 0xE3 || b == 0xEF)
+            && let Some(len) = match_cjk_break(bytes, i)
+        {
+            return Some(i + len);
         }
         // Advance by UTF-8 char length. Safe because `bytes` is valid
         // UTF-8 (it came from &str).
@@ -453,7 +454,13 @@ fn run_parallel_bidi(input: &str, chunks: &[(usize, usize)]) -> Vec<Range<usize>
 
     let total_len: usize = outs
         .iter()
-        .map(|o| if pick_reverse { o.rev.len() } else { o.fwd.len() })
+        .map(|o| {
+            if pick_reverse {
+                o.rev.len()
+            } else {
+                o.fwd.len()
+            }
+        })
         .sum();
     let mut combined = Vec::with_capacity(total_len);
     for o in outs {
@@ -483,7 +490,7 @@ fn desired_workers(input_bytes: usize) -> usize {
     let hw = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    by_size.min(hw).min(MAX_WORKERS).max(1)
+    by_size.min(hw).clamp(1, MAX_WORKERS)
 }
 
 #[cfg(test)]

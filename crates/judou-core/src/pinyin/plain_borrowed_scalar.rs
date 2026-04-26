@@ -1,19 +1,11 @@
-//! Stage 2 (spec §12): scalar direct-gather hot loop for Plain.
+//! Scalar direct-gather hot loop for Plain pinyin output.
 //!
 //! Consumes the two baked tables emitted by `build.rs`:
 //! `PLAIN_PTR_BY_CP` (packed 24:8 offset:len per slot) and
-//! `PLAIN_STRING_POOL`. Outer-layer structure mirrors
-//! `tonemark_borrowed.rs` (ASCII fast-skip via `simd::ascii_skip`, CJK-run
-//! gather); inner layer is scalar pending the Stage 3 SIMD pipeline.
-//!
-//! Sandhi is skipped outright: spec §6.3 invariant 5 guarantees Plain
-//! is sandhi-invariant, enforced at build time in `write_plain_tables`.
-//!
-//! Stage 3 (Task 3.3) renamed this file from `plain_borrowed.rs` to
-//! `plain_borrowed_scalar.rs` to make room for the AVX2 / AVX-512 siblings
-//! (Tasks 3.4 / 3.5) and retrofitted the slot writer onto
-//! [`PlainCowWriter`] so the scalar and SIMD variants share one audited
-//! `unsafe` writer (spec §11).
+//! `PLAIN_STRING_POOL`. Slot writes go through [`PlainCowWriter`] so the
+//! scalar and SIMD variants share one audited `unsafe` writer. Sandhi is
+//! skipped outright: Plain output is sandhi-invariant, enforced at build
+//! time in `write_plain_tables`.
 
 use super::plain_cow_writer::PlainCowWriter;
 use super::plain_tables::{
@@ -54,12 +46,10 @@ pub(crate) fn plain_for_idx(idx: u16) -> Cow<'static, str> {
 /// index via `plain_for_idx`, passing `SANDHI_SENTINEL` through as a
 /// `"?"` passthrough.
 ///
-/// Task 2.8: the slice is borrowed from the `'static` trie value region
-/// (`DictData::global()`), so this avoids the per-match `Vec<u16>`
-/// allocation that `get_phrase_pinyin_indices` used to return.
-///
-/// Task 3.3: writes go through [`PlainCowWriter`] so the scalar and
-/// SIMD Plain paths share one audited `unsafe` writer (spec §11).
+/// The slice is borrowed from the `'static` trie value region
+/// (`DictData::global()`), avoiding a per-match `Vec<u16>` allocation.
+/// Writes go through [`PlainCowWriter`] so the scalar and SIMD Plain
+/// paths share one audited `unsafe` writer.
 #[inline]
 pub(crate) fn emit_phrase_indices_from_bytes(
     writer: &mut PlainCowWriter,
@@ -114,8 +104,7 @@ fn plain_from_cp_packed(packed: u32) -> &'static str {
 /// scalar Plain hot loop (`convert_plain_borrowed_scalar`) and the
 /// AVX2 Stage-E sentinel slow path (`plain_borrowed_avx2.rs`).
 ///
-/// Semantics mirror the original inline block extracted in Task 3.4:
-/// (a) probe the phrase trie for a longest-prefix match; if the match
+/// Semantics: (a) probe the phrase trie for a longest-prefix match; if the match
 /// is multi-char, emit each phrase reading and consume `matched_len`
 /// bytes; (b) otherwise fall through to a single-char phrase-first-index
 /// lookup; (c) otherwise char-trie default; (d) otherwise `"?"`.
@@ -185,53 +174,8 @@ pub(crate) fn resolve_polyphonic(
     ch_len
 }
 
-/// Resolve a single sentinel lane encountered by the AVX2 pipeline's
-/// Stage E. The sentinel is at byte offset `cp_off` inside `input`; the
-/// corresponding slot `slot_idx` was skipped by Stage D, so this helper
-/// writes it now. Only used by the AVX2 path — the scalar path calls
-/// `resolve_polyphonic` directly inside its main loop.
-///
-/// The AVX2 pipeline's Stage B' already consumes every phrase-starter
-/// sentinel (via a full scalar bail-out), so by the time Stage E runs
-/// every sentinel is either (a) a non-phrase-starter POLYPHONIC char,
-/// or (b) a lane where the packed-ptr gather just happened to produce
-/// `u32::MAX` (defence-in-depth). Both cases resolve to exactly one
-/// output slot via `resolve_polyphonic`, which advances `*out_idx`.
-///
-/// Caller must hold `slot_idx == *out_idx` before calling — we reuse
-/// `resolve_polyphonic` which treats `*out_idx` as the write cursor.
-/// Advancement of the running AVX2 `out_idx` happens inside the
-/// 16-lane `commit_lane_block`; here we only want to patch the single
-/// sentinel slot, so the caller must save/restore the cursor.
-#[inline]
-// Retained for scalar callers that legitimately want phrase-trie
-// traversal at a single sentinel; Stage E itself uses the single-slot
-// sibling `resolve_sentinel_single_slot` (which cannot clobber
-// downstream lanes already filled by `commit_lane_block`).
-#[allow(dead_code)]
-pub(crate) fn resolve_sentinel(
-    conv: &PinyinConverter<'_>,
-    input: &str,
-    cp_off: usize,
-    writer: &mut PlainCowWriter,
-    slot_idx: usize,
-) {
-    let bytes = input.as_bytes();
-    let tail = &bytes[cp_off..];
-    // SAFETY: cp_off is the start of a CJK char (3-byte UTF-8), validated
-    // by the caller's UTF-8 decode + CJK classification.
-    let ch = unsafe { input[cp_off..].chars().next().unwrap_unchecked() };
-    let ch_len = ch.len_utf8();
-    let mut cursor = slot_idx;
-    let _consumed = resolve_polyphonic(conv, tail, ch, ch_len, writer, &mut cursor);
-    // `cursor` advanced by exactly 1 in practice (Stage B' handles
-    // multi-char phrases), but we only promise to patch slot_idx.
-    debug_assert!(cursor >= slot_idx + 1);
-}
-
-/// Variant of [`resolve_sentinel`] used by the AVX2 Stage E slow path
-/// that patches a single sentinel lane WITHOUT touching the phrase
-/// trie. This guarantees the write cursor advances by exactly one
+/// Patch a single sentinel lane found by the AVX2/AVX-512 SIMD slow
+/// path WITHOUT touching the phrase trie. This guarantees the write cursor advances by exactly one
 /// slot, so the helper can never clobber downstream lanes that
 /// `commit_lane_block` has already filled.
 ///
@@ -276,13 +220,10 @@ pub(crate) fn resolve_sentinel_single_slot(
     }
 }
 
-/// Stage 2 entry point — scalar direct-gather for Plain under default
-/// `PinyinOptions` (v_to_u=false). Caller (pinyin/mod.rs::convert_with)
-/// guarantees those preconditions.
-///
-/// Task 3.3: renamed from `convert_plain_borrowed` to
-/// `convert_plain_borrowed_scalar`; the Stage 3 runtime dispatcher
-/// (Task 3.6) will select between this and the AVX2 / AVX-512 siblings.
+/// Scalar Plain entry: gathers borrowed slices from the baked Plain
+/// tables under default `PinyinOptions` (v_to_u=false). The runtime
+/// dispatcher in `plain_borrowed.rs` selects between this and the
+/// AVX2 / AVX-512 siblings.
 pub fn convert_plain_borrowed_scalar(
     conv: &PinyinConverter<'_>,
     input: &str,
@@ -353,7 +294,7 @@ pub fn convert_plain_borrowed_scalar(
         // so that `银行` resolves to ["yin", "hang"] rather than
         // defaulting each char independently.
         //
-        // Task 2.8: read indices directly from the trie's byte region
+        // Read indices directly from the trie's byte region
         // (zero allocation) via `phrase_pinyin_indices_bytes`.
         let tail = &bytes[pos..];
         if let Some((matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
@@ -431,11 +372,11 @@ pub fn convert_plain_borrowed_scalar(
     writer.finish()
 }
 
-/// Test-only surface re-exporting the baked Stage-2 Plain tables so
-/// integration tests (see `tests/plain_tables_invariants.rs`) can
-/// re-verify spec §6.3 invariants 1, 2, 3, 5 at runtime. Gated behind
-/// the `test-hooks` Cargo feature; the production build keeps the
-/// statics crate-private via `plain_tables`' `pub(crate)` module gate.
+/// Test-only surface re-exporting the baked Plain tables so integration
+/// tests (see `tests/plain_tables_invariants.rs`) can re-verify the
+/// pool/pointer invariants at runtime. Gated behind the `test-hooks`
+/// Cargo feature; the production build keeps the statics crate-private
+/// via `plain_tables`' `pub(crate)` module gate.
 #[cfg(feature = "test-hooks")]
 pub mod __test_hooks {
     pub use crate::pinyin::plain_tables::{

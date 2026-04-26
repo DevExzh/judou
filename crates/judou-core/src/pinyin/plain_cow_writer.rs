@@ -27,8 +27,6 @@ use std::borrow::Cow;
 use std::mem::MaybeUninit;
 use std::ptr;
 
-// Task 3.2 introduces this type standalone; Task 3.3 retrofits `plain_borrowed`
-// to use it and Tasks 3.4/3.5 wire it into the AVX2 / AVX-512 Plain paths.
 pub(crate) struct PlainCowWriter {
     vec: Vec<Cow<'static, str>>,
     /// Number of slots that hold an initialized Cow. The DropGuard bumps
@@ -78,25 +76,6 @@ impl PlainCowWriter {
         debug_assert!(new_len >= self.high_water);
         debug_assert!(new_len <= self.vec.capacity());
         self.high_water = new_len;
-    }
-
-    // `capacity` and `len` are not consumed by the scalar path (which
-    // tracks `out_idx` locally) but will be consumed by the AVX2 / AVX-512
-    // siblings (Tasks 3.4 / 3.5) where the SIMD-store base pointer needs
-    // a capacity assertion and the tail cleanup needs the running length.
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.vec.capacity()
-    }
-
-    /// Number of slots currently marked as initialized (monotonic via
-    /// `commit_up_to`). Used by tests and Stage-3 SIMD lanes that want
-    /// to know the running output length without consuming the writer.
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn len(&self) -> usize {
-        self.high_water
     }
 
     /// Consume the writer, returning the `Vec` with `len = high_water`.
@@ -180,7 +159,7 @@ mod tests {
         drop(v);
     }
 
-    /// Stage-3 Task 3.9: drive the writer through the scalar Plain path
+    /// Drive the writer through the scalar Plain path
     /// under Miri. Covers ASCII passthrough, CJK mono (phrase-trie hit),
     /// CJK polyphone slow path (phrase-trie disambiguation), and the
     /// char-trie default lane (non-ASCII, non-CJK-Unified). Calls the

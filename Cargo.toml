@@ -1,12 +1,28 @@
-# Cargo.toml (workspace root)
-
 [workspace]
 members = [
     "crates/judou-core",
     "crates/judou-cli",
     "crates/judou-ffi",
 ]
+exclude = [
+    "wasm",
+    "3rdparty",
+    "data",
+    "scripts",
+]
 resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/DevExzh/judou"
+homepage = "https://github.com/DevExzh/judou"
+authors = ["The judou contributors"]
+readme = "README.md"
+keywords = ["chinese", "pinyin", "segmentation", "nlp", "simd"]
+categories = ["text-processing", "internationalization"]
 
 [profile.release]
 opt-level = 3

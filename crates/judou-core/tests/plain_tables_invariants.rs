@@ -1,5 +1,5 @@
 #![cfg(feature = "test-hooks")]
-//! Stage 2 invariants gate (spec §6.3 nos. 1, 2, 3, 5).
+//! Plain string-pool invariants gate (items 1, 2, 3, 5).
 //!
 //! The same invariants are enforced at build time inside
 //! `write_plain_tables`; this file re-checks them at runtime so any

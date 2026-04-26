@@ -1,14 +1,23 @@
 [package]
 name = "judou-cli"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Command-line interface for the judou Chinese text processing library."
 
 [[bin]]
 name = "judou"
 path = "src/main.rs"
 
 [dependencies]
-judou-core = { path = "../judou-core" }
+judou-core = { path = "../judou-core", version = "0.1.0" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

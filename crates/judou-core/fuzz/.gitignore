@@ -3,7 +3,7 @@ coverage
 Cargo.lock
 # Fuzz artifacts: ignore all fuzzer-produced crash/leak files by default,
 # but preserve the directory structure and allow explicit regression seeds
-# to be committed (see Task 3.8 crash-22a7c538…).
+# to be committed (regression seeds for known crashes).
 artifacts/*
 !artifacts/pinyin_plain_parity/
 artifacts/pinyin_plain_parity/*

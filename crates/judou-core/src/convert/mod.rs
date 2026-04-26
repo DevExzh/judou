@@ -11,9 +11,6 @@ const IDENTITY: u32 = 0;
 /// Lower 21 bits encode the fallback codepoint (the character-level mapping
 /// to use when no phrase matches). 0 in the lower bits = identity fallback.
 const PHRASE_FLAG: u32 = 0x8000_0000;
-/// Legacy constant kept for test compatibility.
-#[cfg(test)]
-const PHRASE_DEPENDENT: u32 = PHRASE_FLAG;
 /// First codepoint in the CJK Unified Ideographs block.
 const CJK_BASE: u32 = 0x4E00;
 /// One past the last codepoint covered by the flat table.
@@ -363,7 +360,7 @@ impl<'a> Converter<'a> {
         }
 
         // No phrase match -- apply single-char fast-path logic for the
-        // fallback character. Since we know it was PHRASE_DEPENDENT but
+        // fallback character. Since we know it was PHRASE_FLAG but
         // no phrase matched, push unchanged.
         output.push(fallback_char);
         fallback_char.len_utf8()
@@ -415,7 +412,7 @@ fn scan_cjk_run(bytes: &[u8]) -> usize {
 
 /// Core fast-path conversion loop.
 ///
-/// Returns `true` if no `PHRASE_DEPENDENT` entries were encountered.
+/// Returns `true` if no `PHRASE_FLAG` entries were encountered.
 fn convert_fast_path(input: &str, table: &[u32; 0x5200], output: &mut String) -> bool {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -594,7 +591,7 @@ mod tests {
 
     #[test]
     fn fast_path_phrase_dependent_returns_false() {
-        let table = make_test_table(&[('乾', PHRASE_DEPENDENT)]);
+        let table = make_test_table(&[('乾', PHRASE_FLAG)]);
         let mut out = String::new();
         let resolved = convert_fast_path("乾淨", &table, &mut out);
         assert!(!resolved);
@@ -768,9 +765,9 @@ mod tests {
     fn convert_phrase_match() {
         let tc = TestConverter::new(
             &[
-                ('記', PHRASE_DEPENDENT),
-                ('憶', PHRASE_DEPENDENT),
-                ('體', PHRASE_DEPENDENT),
+                ('記', PHRASE_FLAG),
+                ('憶', PHRASE_FLAG),
+                ('體', PHRASE_FLAG),
             ],
             &[("記憶體", "内存")],
         );
@@ -779,8 +776,8 @@ mod tests {
 
     #[test]
     fn convert_phrase_fallback_no_match() {
-        // Mark a char as PHRASE_DEPENDENT but provide no matching phrase
-        let tc = TestConverter::new(&[('記', PHRASE_DEPENDENT)], &[]);
+        // Mark a char as PHRASE_FLAG but provide no matching phrase
+        let tc = TestConverter::new(&[('記', PHRASE_FLAG)], &[]);
         // Should fall back to pushing the char unchanged
         assert_eq!(tc.converter().convert("記錄"), "記錄");
     }
@@ -789,9 +786,9 @@ mod tests {
     fn convert_mixed_phrase_and_char() {
         let tc = TestConverter::new(
             &[
-                ('記', PHRASE_DEPENDENT),
-                ('憶', PHRASE_DEPENDENT),
-                ('體', PHRASE_DEPENDENT),
+                ('記', PHRASE_FLAG),
+                ('憶', PHRASE_FLAG),
+                ('體', PHRASE_FLAG),
                 ('國', '国' as u32),
             ],
             &[("記憶體", "内存")],
@@ -803,7 +800,7 @@ mod tests {
     fn convert_phrase_partial_match_falls_back() {
         // The trie has "記憶體" but input is just "記憶" (incomplete phrase)
         let tc = TestConverter::new(
-            &[('記', PHRASE_DEPENDENT), ('憶', PHRASE_DEPENDENT)],
+            &[('記', PHRASE_FLAG), ('憶', PHRASE_FLAG)],
             &[("記憶體", "内存")],
         );
         // "記憶" doesn't match the trie entry "記憶體", so both chars
@@ -815,10 +812,10 @@ mod tests {
     fn convert_multiple_phrases() {
         let tc = TestConverter::new(
             &[
-                ('記', PHRASE_DEPENDENT),
-                ('憶', PHRASE_DEPENDENT),
-                ('體', PHRASE_DEPENDENT),
-                ('軟', PHRASE_DEPENDENT),
+                ('記', PHRASE_FLAG),
+                ('憶', PHRASE_FLAG),
+                ('體', PHRASE_FLAG),
+                ('軟', PHRASE_FLAG),
             ],
             &[("記憶體", "内存"), ("軟體", "软件")],
         );

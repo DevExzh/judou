@@ -49,7 +49,7 @@ impl std::error::Error for TrieError {}
 
 /// Zero-copy double-array trie backed by borrowed byte slices.
 ///
-/// Created from a binary blob produced by `serialize_trie()` (Task 3)
+/// Created from a binary blob produced by `serialize_trie()`
 /// and typically loaded via `include_bytes!`. All three arrays --
 /// `base`, `check`, `vals` -- are direct borrows into the input
 /// buffer with no heap allocation.
@@ -68,8 +68,6 @@ pub struct DATrie<'a> {
     base: &'a [i32],
     check: &'a [u32],
     vals: &'a [u8],
-    #[allow(dead_code)] // Used by downstream tasks for value-region layout.
-    num_values: u32,
 }
 
 impl<'a> DATrie<'a> {
@@ -84,7 +82,6 @@ impl<'a> DATrie<'a> {
             base: &[],
             check: &[],
             vals: &[],
-            num_values: 0,
         }
     }
 
@@ -124,7 +121,9 @@ impl<'a> DATrie<'a> {
         // flags at [6..8] -- reserved, ignored for now.
 
         let num_states = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-        let num_values = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+        // Bytes [12..16] hold `num_values` in the on-disk format; the
+        // runtime no longer reads it (value-region layout is derived
+        // from `vals.len()` and the per-call decoder).
 
         // -- Compute slice boundaries -----------------------------------------
         let base_offset = HEADER_SIZE;
@@ -144,7 +143,6 @@ impl<'a> DATrie<'a> {
                 base: &[],
                 check: &[],
                 vals: &data[vals_offset..],
-                num_values,
             });
         }
 
@@ -171,12 +169,7 @@ impl<'a> DATrie<'a> {
             unsafe { core::slice::from_raw_parts(check_ptr as *const u32, num_states) };
         let vals = &data[vals_offset..];
 
-        Ok(Self {
-            base,
-            check,
-            vals,
-            num_values,
-        })
+        Ok(Self { base, check, vals })
     }
 
     // -- Core operations ------------------------------------------------------

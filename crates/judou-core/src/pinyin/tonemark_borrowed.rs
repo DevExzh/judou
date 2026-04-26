@@ -159,8 +159,7 @@ pub(crate) fn convert_tonemark_borrowed(
                 // bitmap. ~95% of CJK chars are not phrase starters;
                 // this skips a full double-array-trie walk for them.
                 let bit = (cp - CJK_BASE) as usize;
-                let is_starter =
-                    (phrase_starter_bits[bit >> 6] >> (bit & 63)) & 1 != 0;
+                let is_starter = (phrase_starter_bits[bit >> 6] >> (bit & 63)) & 1 != 0;
                 if is_starter {
                     let tail = &bytes[pos..];
                     if let Some((matched_len, value_bytes)) =

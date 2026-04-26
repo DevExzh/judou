@@ -1,6 +1,6 @@
-//! Stage 2 parity gate (spec §12): the scalar direct-gather path must
-//! produce byte-identical output to the Stage 1 fast path (`convert`
-//! with `PinyinStyle::Plain`) on every corpus we ship tests for.
+//! Scalar direct-gather Plain pinyin output must match the canonical
+//! `convert` fast path with `PinyinStyle::Plain` byte-for-byte on every
+//! corpus we ship tests for.
 
 use judou_core::{Judou, PinyinOptions, PinyinStyle};
 
@@ -24,7 +24,7 @@ fn assert_parity(label: &str, s: &str) {
     let b = stage2(&ju, s);
     assert_eq!(
         a, b,
-        "[{label}] Stage 1 vs Stage 2 Plain output diverged\n  input = {s:?}\n  stage1 = {a:?}\n  stage2 = {b:?}"
+        "[{label}] Plain pinyin output diverged from canonical reference\n  input = {s:?}\n  reference = {a:?}\n  candidate = {b:?}"
     );
 }
 
@@ -73,7 +73,7 @@ fn parity_long_1mib_equivalent() {
 fn parity_all_cjk_block() {
     // Sweep every codepoint currently mapped in the flat table. Uses
     // a coarse stride so the test stays snappy; the invariants test
-    // (Task 2.7) exhaustively covers every slot.
+    // exhaustively covers every slot.
     let mut s = String::with_capacity(0x5200 * 3 / 16);
     for offset in (0..0x5200usize).step_by(16) {
         if let Some(c) = char::from_u32(0x4E00 + offset as u32) {

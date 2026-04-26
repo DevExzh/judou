@@ -17,13 +17,12 @@ fn tonemark_syllables_are_borrowed() {
 
 #[test]
 fn plain_syllables_borrow_from_baked_table() {
-    // Stage 2 (Task 2.5) rewires `convert_with` for Plain+!v_to_u into
-    // `convert_plain_borrowed_scalar`, which gathers directly from the baked
-    // PLAIN_PTR_BY_CP / PLAIN_STRING_POOL tables and emits
-    // `Cow::Borrowed` slices into the static string pool. This reverses
-    // the pre-Task-G invariant ("Plain must own (tone-stripped)")
-    // without breaking any public-API contract: `PinyinSyllable::is_borrowed`
-    // is documented as an opportunistic optimisation, not a guarantee.
+    // `convert_with` for Plain+!v_to_u runs the scalar direct-gather path,
+    // which reads directly from the baked PLAIN_PTR_BY_CP / PLAIN_STRING_POOL
+    // tables and emits `Cow::Borrowed` slices into the static string pool.
+    // `PinyinSyllable::is_borrowed` is documented as an opportunistic
+    // optimisation, not a public guarantee, so this is allowed to flip
+    // between releases for non-default flag combinations.
     let ju = Judou::new();
     let out = ju.pinyin_ref("中国", PinyinStyle::Plain);
     for s in &out {

@@ -3,8 +3,7 @@
 //! Given a [`PinyinOptions`], returns the pre-baked `&'static [&'static str]`
 //! blob matching that (style, flag) combination. This lets hot paths gather
 //! syllable text with a single table lookup instead of invoking the runtime
-//! formatter (`format_syllable_with`). Migration into the converters happens
-//! in Tasks 10/11/12; for now this module only exposes the dispatcher.
+//! formatter (`format_syllable_with`).
 
 use crate::PinyinOptions;
 use crate::PinyinStyle;
@@ -106,7 +105,7 @@ mod tests {
         // `push_vowel_plainstyle` (src/pinyin/mod.rs:1321-1331) rewrites ü
         // to the two ASCII chars `u:` under `v_to_u=true`. The plan text
         // spelled this as `"nü"`; the correct runtime output is `"nu:"`,
-        // matching Task 5's dict test at src/dict/mod.rs:921.
+        // matching the dict-side flag-variant test in src/dict/mod.rs.
         assert_eq!(t[nuu], "nu:");
     }
 

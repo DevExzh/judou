@@ -35,7 +35,11 @@ fn main() {
 
     for (i, h) in handles.into_iter().enumerate() {
         let (joined, py_len) = h.join().expect("worker panicked");
-        println!("thread {i}: joined.len()={}, pinyin slots={}", joined.len(), py_len);
+        println!(
+            "thread {i}: joined.len()={}, pinyin slots={}",
+            joined.len(),
+            py_len
+        );
         // Invariant: every thread's segmentation covers the full input.
         assert_eq!(joined, input);
         assert_eq!(py_len, reference_pinyin.len());

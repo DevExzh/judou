@@ -80,7 +80,7 @@ fn bench_segment(c: &mut Criterion) {
     });
 
     // Forward/Reverse/Bidirectional on >64 KiB CJK input — exercises the
-    // parallel max-match path (extended in Approach F). Uses the
+    // parallel max-match path. Uses the
     // punctuated CJK seed so `find_split_points` succeeds and the
     // scoped-thread workers actually engage.
     let cjk_punct = make_cjk_punctuated();
@@ -113,8 +113,7 @@ fn bench_segment(c: &mut Criterion) {
     );
 
     // Also benchmark Dag on the same punctuated input to confirm the
-    // parallel DAG path still benefits (baseline for Approach-F
-    // regression checks).
+    // parallel DAG path still benefits.
     group.throughput(Throughput::Bytes(cjk_punct.len() as u64));
     group.bench_with_input(
         BenchmarkId::new("dag", "cjk_punct"),
