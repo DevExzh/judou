@@ -1,0 +1,5 @@
+# Force LF line endings for all text files so include_str! fixtures and
+# cross-platform tests behave the same on Windows, macOS, and Linux.
+# Without this, Windows clones with core.autocrlf=true would rewrite
+# checked-in text files to CRLF and break golden tests.
+* text=auto eol=lf

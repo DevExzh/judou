@@ -1,8 +1,17 @@
 use judou_core::{Judou, PinyinOptions, PinyinStyle};
 use std::collections::BTreeMap;
 
-const INPUT: &str = include_str!("fixtures/pinyin_golden_input.txt");
+const INPUT_RAW: &str = include_str!("fixtures/pinyin_golden_input.txt");
 const EXPECTED: &str = include_str!("fixtures/pinyin_golden_expected.json");
+
+/// Normalised view of the input fixture. `include_str!` returns the file
+/// verbatim, so on Windows checkouts where git's autocrlf has rewritten
+/// the corpus to CRLF the engine would pass `\r\n` through and disagree
+/// with the LF-only baseline embedded in the expected JSON. Keeping the
+/// normalisation in one place lets the test stay platform-independent.
+fn input() -> String {
+    INPUT_RAW.replace("\r\n", "\n")
+}
 
 fn styles() -> &'static [PinyinStyle] {
     use PinyinStyle::*;
@@ -68,12 +77,13 @@ fn flag_variants() -> Vec<(&'static str, PinyinOptions)> {
 
 fn produce() -> BTreeMap<String, String> {
     let ju = Judou::new();
+    let input = input();
     let mut got: BTreeMap<String, String> = BTreeMap::new();
     for &style in styles() {
-        got.insert(format!("{style:?}"), ju.pinyin(INPUT, style).join(" "));
+        got.insert(format!("{style:?}"), ju.pinyin(&input, style).join(" "));
     }
     for (key, opts) in flag_variants() {
-        got.insert(key.to_string(), ju.pinyin_with(INPUT, &opts).join(" "));
+        got.insert(key.to_string(), ju.pinyin_with(&input, &opts).join(" "));
     }
     got
 }
