@@ -165,11 +165,14 @@ impl TrieBuilder {
 
 /// Build a double-array trie from sorted `(key, value)` pairs.
 ///
+/// Entries must be in nondecreasing lexicographic order by key bytes.
+/// This keeps a prefix before its extensions and equal prefixes contiguous.
 /// Each key is a byte sequence (typically UTF-8 text) and each value is
 /// a byte sequence that will be stored in the value region. Values are
 /// padded or truncated to exactly 4 bytes. For duplicate keys the first
 /// value wins. Byte zero is reserved for internal terminal values.
 pub fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
+    debug_assert!(entries.iter().is_sorted_by_key(|(key, _)| key));
     if entries.is_empty() {
         return TrieData {
             base: Vec::new(),
@@ -190,11 +193,17 @@ pub fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
 /// Pack at serialization time so users of the byte builder can still
 /// patch value offsets and append dictionary-specific data. In particular,
 /// the pinyin tables adjust every offset after assigning value indices.
+///
+/// If a caller has truncated the value table, write version 1 so a match
+/// with a missing value still returns an empty slice. Every version 2
+/// terminal must contain a complete four-byte value.
 pub fn serialize_trie(trie: &TrieData) -> Vec<u8> {
     let mut pack = Pack::new(trie);
     if !trie.base.is_empty() {
         pack.cells.push([0; 2]);
-        pack.emit(0, 0);
+        if pack.emit(0, 0).is_none() {
+            return legacy_blob(trie);
+        }
     }
     let mut buf =
         Vec::with_capacity(HEADER_SIZE + pack.cells.len() * CELL_SIZE + trie.values.len());
@@ -210,6 +219,23 @@ pub fn serialize_trie(trie: &TrieData) -> Vec<u8> {
     }
     buf.extend_from_slice(&trie.values);
     buf
+}
+
+/// Write the original format directly from the public byte builder.
+fn legacy_blob(trie: &TrieData) -> Vec<u8> {
+    let mut blob = MAGIC.to_le_bytes().to_vec();
+    blob.extend_from_slice(&1u16.to_le_bytes());
+    blob.extend_from_slice(&0u16.to_le_bytes());
+    blob.extend_from_slice(&(trie.base.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&trie.num_values.to_le_bytes());
+    for &base in &trie.base {
+        blob.extend_from_slice(&base.to_le_bytes());
+    }
+    for &check in &trie.check {
+        blob.extend_from_slice(&check.to_le_bytes());
+    }
+    blob.extend_from_slice(&trie.values);
+    blob
 }
 
 struct Pack<'a> {
@@ -293,17 +319,18 @@ impl<'a> Pack<'a> {
         Some(row)
     }
 
-    fn value(&self, leaf: i32) -> u32 {
-        let start = (!leaf as usize) * 4;
-        u32::from_le_bytes(self.trie.values[start..start + 4].try_into().unwrap())
+    fn value(&self, leaf: i32) -> Option<u32> {
+        let bytes = self.trie.values.as_chunks::<4>().0.get(!leaf as usize)?;
+        Some(u32::from_le_bytes(*bytes))
     }
 
-    fn emit(&mut self, state: usize, slot: usize) {
+    // A missing four-byte value cannot be encoded inline.
+    fn emit(&mut self, state: usize, slot: usize) -> Option<()> {
         let base = self.trie.base[state];
         if base < 0 {
             self.cells[slot][0] |= LEAF | TERMINAL;
-            self.cells[slot][1] = self.value(base);
-            return;
+            self.cells[slot][1] = self.value(base)?;
+            return Some(());
         }
 
         let mut row = self.labels(state).unwrap_or_else(|| {
@@ -320,7 +347,7 @@ impl<'a> Pack<'a> {
             row.remove(0);
             self.cells[slot][0] |= TERMINAL;
             self.cells
-                .push([LEAF | TERMINAL, self.value(self.trie.base[base as usize])]);
+                .push([LEAF | TERMINAL, self.value(self.trie.base[base as usize])?]);
         }
         // At 1024 children use a direct table for the entire alphabet.
         // Otherwise leave space for collisions, with one cell for a
@@ -357,8 +384,9 @@ impl<'a> Pack<'a> {
             *label = u32::try_from(idx).unwrap();
         }
         for (idx, child) in row {
-            self.emit(child, idx as usize);
+            self.emit(child, idx as usize)?;
         }
+        Some(())
     }
 }
 
@@ -428,23 +456,6 @@ mod tests {
     fn round_trip(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
         let trie = build_datrie(entries);
         serialize_trie(&trie)
-    }
-
-    /// Write the original format directly from the public byte builder.
-    fn legacy_blob(trie: &TrieData) -> Vec<u8> {
-        let mut blob = MAGIC.to_le_bytes().to_vec();
-        blob.extend_from_slice(&1u16.to_le_bytes());
-        blob.extend_from_slice(&0u16.to_le_bytes());
-        blob.extend_from_slice(&(trie.base.len() as u32).to_le_bytes());
-        blob.extend_from_slice(&trie.num_values.to_le_bytes());
-        for &base in &trie.base {
-            blob.extend_from_slice(&base.to_le_bytes());
-        }
-        for &check in &trie.check {
-            blob.extend_from_slice(&check.to_le_bytes());
-        }
-        blob.extend_from_slice(&trie.values);
-        blob
     }
 
     #[test]
@@ -588,6 +599,26 @@ mod tests {
 
         let version = u16::from_le_bytes([blob[4], blob[5]]);
         assert_eq!(version, VERSION);
+    }
+
+    #[test]
+    fn truncated_values_preserve_empty_matches() {
+        let entries = [(b"a".to_vec(), val_u32(1)), (b"ab".to_vec(), val_u32(2))];
+        for len in 0..8 {
+            let mut data = build_datrie(&entries);
+            data.values.truncate(len);
+            let blob = serialize_trie(&data);
+            let trie = DATrie::from_bytes(&blob).unwrap();
+            let first = data.values.get(..4).unwrap_or_default();
+            assert_eq!(trie.vals(), data.values);
+            assert_eq!(trie.exact_match(b"a"), Some(first));
+            assert_eq!(trie.exact_match(b"ab"), Some(&[][..]));
+            assert_eq!(trie.longest_prefix_match(b"abc"), Some((2, &[][..])));
+            assert!(
+                trie.common_prefix_iter(b"abc")
+                    .eq([(1, first), (2, &[][..])])
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,9 @@
-// crates/judou-core/src/trie/lookup.rs
+//! Zero-copy trie lookup.
+//!
+//! [`VERSION`] changed from 1 (split base and check arrays) to 2 (packed
+//! cells with inline values). [`DATrie::from_bytes`] accepts both formats.
+//! In version 2 a matched value borrows from the cells. [`DATrie::vals`]
+//! still exposes the original indexed table and any appended payload.
 
 use core::fmt;
 
