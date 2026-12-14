@@ -35,3 +35,7 @@ updates:
     labels:
       - dependencies
       - github-actions
+    ignore:
+      # The MSRV job pins dtolnay/rust-toolchain to the declared
+      # `rust-version`; bumping it would defeat the MSRV check.
+      - dependency-name: dtolnay/rust-toolchain

@@ -526,9 +526,8 @@ impl<'a> DATrie<'a> {
         };
         let count = slice.len() / 2;
         let mut result = Vec::with_capacity(count);
-        for c in slice.chunks_exact(2) {
-            result.push(u16::from_le_bytes([c[0], c[1]]));
-        }
+        let (pairs, _) = slice.as_chunks::<2>();
+        result.extend(pairs.iter().map(|&c| u16::from_le_bytes(c)));
         result
     }
 
