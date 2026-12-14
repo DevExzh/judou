@@ -99,7 +99,7 @@ impl Judou {
 
     /// Segment `input` into words and return string slices.
     ///
-    /// For inputs above a size threshold (currently 64 KiB) and for
+    /// For inputs above a size threshold (currently 32 KiB) and for
     /// any of the core modes ([`SegmentMode::Dag`], [`SegmentMode::Forward`],
     /// [`SegmentMode::Reverse`], [`SegmentMode::Bidirectional`]), this
     /// splits the input at positions no dictionary word crosses and
