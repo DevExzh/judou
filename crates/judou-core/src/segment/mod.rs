@@ -177,7 +177,7 @@ enum TablesRef {
 
 impl TablesRef {
     fn for_dict(dict: &DictData) -> Self {
-        if core::ptr::eq(dict, DictData::global()) {
+        if dict.is_global() {
             Self::Global(GLOBAL_TABLES.get_or_init(|| SegTables::new(dict)))
         } else {
             Self::Owned(Box::new(SegTables::new(dict)))
