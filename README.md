@@ -202,6 +202,15 @@ const pinyin = ju.pinyin("中国人", "tone-mark");
 Mode strings: `"dag"`, `"forward"`, `"reverse"`, `"bidi"`
 Style strings: `"tone-mark"`, `"tone-number"`, `"plain"`, `"initial"`, `"first-letter"`
 
+## Cargo Features (`judou-core`)
+
+| Feature | Default | Effect |
+|---------|---------|--------|
+| `convert-accel` | on | Embeds conversion data derived at build time: the UTF-8 pre-encoded character tables and the exact phrase-walk pre-filters (about 320 KB in total). The first `to_simplified`/`to_traditional` call then does no table construction (about 14/55 µs instead of 83/139 µs in a fresh process), and S->T walks its phrase trie far less often (about 30% faster on real text). Without it the tables are built on first use and phrase tries are walked unfiltered; the output is identical. |
+| `serde` | off | `Serialize`/`Deserialize` for public types. |
+
+The WebAssembly crate builds `judou-core` with `default-features = false`: `convert-accel` adds about 320 KB (2.2%) to the release `.wasm` (131 KB, 2.5% gzipped), which outweighs the conversion speedup for most web use. Re-enable it in `wasm/Cargo.toml` if conversion speed matters more than bundle size.
+
 ## SIMD Support
 
 The library auto-detects and uses the best available SIMD instruction set at runtime:

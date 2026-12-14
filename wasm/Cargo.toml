@@ -15,7 +15,11 @@ categories = ["text-processing", "wasm"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-judou-core = { path = "../crates/judou-core" }
+# `convert-accel` (on by default in judou-core) is left off: it embeds ~320 KB
+# of precomputed conversion data (+2.2% raw / +2.5% gzipped .wasm) for a
+# faster first conversion and ~30% faster S->T. Add
+# `features = ["convert-accel"]` if conversion speed matters more than size.
+judou-core = { path = "../crates/judou-core", default-features = false }
 wasm-bindgen = "0.2"
 
 [dev-dependencies]
