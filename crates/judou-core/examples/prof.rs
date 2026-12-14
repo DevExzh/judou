@@ -91,6 +91,15 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc(layout) }
     }
 
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if COUNT.load(Relaxed) {
+            ALLOCS.fetch_add(1, Relaxed);
+            BYTES.fetch_add(layout.size() as u64, Relaxed);
+        }
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` was allocated by `System` with `layout` (all our
         // allocations forward to it).
@@ -378,7 +387,10 @@ fn report(
 }
 
 fn main() {
-    COUNT.store(std::env::var_os("PROF_COUNT").is_some(), Relaxed);
+    COUNT.store(
+        std::env::var_os("PROF_COUNT").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
     let args: Vec<String> = std::env::args().collect();
     let workload = args.get(1).map_or("dag", String::as_str);
     let iters: usize = args
