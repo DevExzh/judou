@@ -30,7 +30,7 @@
 // 4. Emit (parallel): route words plus the HMM pass for each part,
 //    mirroring `Segmenter::segment_dag`.
 //
-// The buffers are kept across calls (up to 64 MiB) to avoid page faults.
+// The buffers are kept across calls (up to 32 MiB) to avoid page faults.
 //
 // # Max-match modes: split at forced points
 //
@@ -693,7 +693,12 @@ struct DagScratch {
 }
 
 /// Scratch holding more than this many bytes is released after the call.
-const DAG_SCRATCH_KEEP_BYTES: usize = 64 << 20;
+///
+/// Reuse avoids page-faulting fresh buffers on every call: on 1 MiB inputs
+/// (about 21-27 MiB of scratch) back-to-back calls run 1.2x (real text) to
+/// 2.1x (repetitive text) faster with reuse. Kept scratch stays resident
+/// for the process lifetime, so the cap bounds that RSS cost.
+const DAG_SCRATCH_KEEP_BYTES: usize = 32 << 20;
 
 impl DagScratch {
     fn heap_bytes(&self) -> usize {
