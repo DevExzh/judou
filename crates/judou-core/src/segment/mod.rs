@@ -489,6 +489,12 @@ fn is_single_unknown_cjk(bytes: &[u8], range: &Range<usize>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-element range vector, to check that results are appended.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn sentinel_vec() -> Vec<Range<usize>> {
+        vec![usize::MAX..usize::MAX]
+    }
     use crate::dict::DictData;
 
     // -- SegmentMode trait tests -----------------------------------------------
@@ -1132,9 +1138,9 @@ mod tests {
                 .collect();
             let run: String = chars.iter().collect();
             let offset = (rng(&mut st) % 100) as usize;
-            let mut expected = vec![0..0];
+            let mut expected = sentinel_vec();
             viterbi(&old_model, &chars, offset, &mut s1, &mut expected);
-            let mut got = vec![0..0];
+            let mut got = sentinel_vec();
             viterbi_str(&new_model, &run, offset, &mut s2, &mut got);
             assert_eq!(got, expected, "{run:?}");
         }

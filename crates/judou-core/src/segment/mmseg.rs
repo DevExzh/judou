@@ -236,6 +236,12 @@ fn utf8_char_len(lead: u8) -> usize {
 mod tests {
     use super::*;
 
+    /// A one-element range vector, to check that results are appended.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn sentinel_vec() -> Vec<Range<usize>> {
+        vec![usize::MAX..usize::MAX]
+    }
+
     // ---- forward_max_match ----
 
     #[test]
@@ -553,12 +559,12 @@ mod tests {
 
             let mut expected = Vec::new();
             reverse_reference(input, &trie, &mut expected);
-            let mut got = vec![0..0]; // results must be appended
+            let mut got = sentinel_vec(); // results must be appended
             reverse_max_match(input, &trie, &mut got);
             assert_eq!(&got[1..], &expected[..], "reverse mismatch on {s:?}");
 
             let expected = bidi_reference(input, &trie);
-            let mut got = vec![0..0];
+            let mut got = sentinel_vec();
             bidirectional_max_match(input, &trie, &mut got);
             assert_eq!(&got[1..], &expected[..], "bidi mismatch on {s:?}");
         }

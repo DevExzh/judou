@@ -347,14 +347,10 @@ impl EdgeWeights {
     pub fn new(trie: &DATrie<'_>, total_freq: f64) -> Self {
         let vals = trie.vals();
         let n = vals.len() / 4;
-        let cache = Box::<[AtomicU64]>::new_zeroed_slice(n);
-        // SAFETY: `AtomicU64` has the same in-memory representation as `u64`,
-        // for which the all-zero bit pattern is a valid value (`0`).
-        let cache = unsafe { cache.assume_init() };
         Self {
             ln_total: total_freq.ln(),
             vals_base: vals.as_ptr() as usize,
-            cache,
+            cache: zeroed_atomic_slice(n),
         }
     }
 
@@ -388,9 +384,12 @@ impl EdgeWeights {
     /// this cache was created for.
     #[inline]
     pub fn get(&self, value_bytes: &[u8]) -> f64 {
-        let idx = (value_bytes.as_ptr() as usize).wrapping_sub(self.vals_base) / 4;
-        match self.cache.get(idx) {
-            Some(slot) if value_bytes.len() >= 4 => {
+        // The cache key is the position of the 4 value bytes inside the
+        // trie's value region; the weight is a pure function of those bytes.
+        // Slices from anywhere else (or misaligned) bypass the cache.
+        let offset = (value_bytes.as_ptr() as usize).wrapping_sub(self.vals_base);
+        match self.cache.get(offset / 4) {
+            Some(slot) if offset.is_multiple_of(4) && value_bytes.len() >= 4 => {
                 let bits = slot.load(Ordering::Relaxed);
                 if bits != 0 {
                     return f64::from_bits(bits);
@@ -402,6 +401,27 @@ impl EdgeWeights {
             _ => self.compute(value_bytes),
         }
     }
+}
+
+/// A zero-initialised `[AtomicU64]` of length `n`, allocated with
+/// `alloc_zeroed` so untouched pages are never faulted in (the edge-weight
+/// cache is a few MB but only its hot part is ever used).
+fn zeroed_atomic_slice(n: usize) -> Box<[AtomicU64]> {
+    use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
+    if n == 0 {
+        return Box::new([]);
+    }
+    let layout = Layout::array::<AtomicU64>(n).expect("edge-weight cache size overflows");
+    // SAFETY: `layout` has non-zero size (n > 0).
+    let ptr = unsafe { alloc_zeroed(layout) }.cast::<AtomicU64>();
+    if ptr.is_null() {
+        handle_alloc_error(layout);
+    }
+    // SAFETY: `ptr` is a live, global-allocator allocation of exactly
+    // `Layout::array::<AtomicU64>(n)`, which is the layout `Box<[AtomicU64]>`
+    // frees with. Every element is initialised: `AtomicU64` has the same
+    // in-memory representation as `u64`, for which all-zero bytes is `0`.
+    unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, n)) }
 }
 
 /// Is `b` the first byte of a UTF-8 sequence (not a continuation byte)?
@@ -910,5 +930,36 @@ mod tests {
             byte_pos = end_byte;
         }
         assert_eq!(total_bytes, input.len());
+    }
+
+    // -- EdgeWeights -----------------------------------------------------------
+
+    #[test]
+    fn edge_weights_cached_equal_computed() {
+        use crate::dict::DictData;
+        let dd = DictData::global();
+        let trie = dd.seg_trie();
+        let w = EdgeWeights::new(trie, dd.total_freq() as f64);
+        let input = "中华人民共和国的长江大桥我们喜欢北京烤鸭AT&T";
+        for _ in 0..2 {
+            for (pos, _) in input.char_indices() {
+                for (_, v) in trie.common_prefix_iter(&input.as_bytes()[pos..]) {
+                    assert_eq!(w.get(v).to_bits(), w.compute(v).to_bits());
+                }
+            }
+        }
+        // Slices that are not 4-byte values of the trie bypass the cache.
+        let vals = trie.vals();
+        let foreign = 7u32.to_le_bytes();
+        assert_eq!(w.get(&foreign).to_bits(), w.compute(&foreign).to_bits());
+        assert_eq!(
+            w.get(&vals[1..5]).to_bits(),
+            w.compute(&vals[1..5]).to_bits()
+        );
+        assert_eq!(w.get(&[]).to_bits(), w.unknown().to_bits());
+        assert_eq!(
+            w.get(&vals[1..5]).to_bits(),
+            w.compute(&vals[1..5]).to_bits()
+        );
     }
 }
