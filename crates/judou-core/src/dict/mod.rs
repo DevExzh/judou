@@ -851,6 +851,15 @@ impl DictData {
             .get()
             .is_some_and(|global| core::ptr::eq(self, global))
     }
+
+    /// Build-time phrase-walk pre-filter blobs `(s2t, t2s)` (see
+    /// `convert::phrase_filter`). They describe the baked phrase tries, so
+    /// they are only returned for the global dictionary; a caller-assembled
+    /// `DictData` may carry different tries and gets `None` (no filter).
+    pub(crate) fn phrase_filter_blobs(&self) -> Option<(&'static [u8], &'static [u8])> {
+        self.is_global()
+            .then_some((ST_PHRASE_FILTER_DATA_BYTES, TS_PHRASE_FILTER_DATA_BYTES))
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -2,8 +2,10 @@
 
 pub mod chain;
 mod kernel;
+mod phrase_filter;
 
 use kernel::{BLOCK_CHARS, KernelFn};
+use phrase_filter::PhraseFilter;
 
 /// Consecutive fast characters before the scalar loop hands over to the
 /// SIMD kernel. Short runs (mixed text, or dense phrase characters in S->T)
@@ -211,6 +213,9 @@ struct Tables<'a> {
     string_table: &'a [u8],
     /// SIMD kernel for long runs of fast 3-byte characters, if supported.
     simd: Option<KernelFn>,
+    /// Exact pre-filter that skips trie walks no phrase key can satisfy.
+    /// Only available for the baked tries of the global dictionary.
+    filter: Option<PhraseFilter<'static>>,
 }
 
 impl<'a> Tables<'a> {
@@ -227,6 +232,7 @@ impl<'a> Tables<'a> {
             phrase_trie,
             string_table,
             simd: kernel::select(),
+            filter: None,
         }
     }
 
@@ -242,22 +248,32 @@ impl<'a> Tables<'a> {
             phrase_trie,
             string_table,
             simd: kernel::select(),
+            filter: None,
         }
     }
 
     fn for_direction(dict: &'a DictData, direction: ConvertDirection) -> Self {
-        match direction {
-            ConvertDirection::ToSimplified => Self::for_static(
-                dict.ts_char_table,
-                &dict.ts_phrase_trie,
-                dict.ts_string_table,
+        let blobs = dict.phrase_filter_blobs();
+        let (mut tables, blob) = match direction {
+            ConvertDirection::ToSimplified => (
+                Self::for_static(
+                    dict.ts_char_table,
+                    &dict.ts_phrase_trie,
+                    dict.ts_string_table,
+                ),
+                blobs.map(|(_, ts)| ts),
             ),
-            ConvertDirection::ToTraditional => Self::for_static(
-                dict.st_char_table,
-                &dict.st_phrase_trie,
-                dict.st_string_table,
+            ConvertDirection::ToTraditional => (
+                Self::for_static(
+                    dict.st_char_table,
+                    &dict.st_phrase_trie,
+                    dict.st_string_table,
+                ),
+                blobs.map(|(st, _)| st),
             ),
-        }
+        };
+        tables.filter = blob.and_then(PhraseFilter::new);
+        tables
     }
 
     /// Convert `input`, appending to `output`.
@@ -386,6 +402,7 @@ impl<'a> Tables<'a> {
                     let phrase = packed & 0xFF == SLOW_PHRASE;
                     if phrase
                         && PHRASES
+                        && self.filter.is_none_or(|f| f.may_match(idx, &bytes[pos..]))
                         && let Some((matched_len, replacement)) = self.match_phrase(&bytes[pos..])
                     {
                         // SAFETY: `olen` bytes are initialised whole characters.
