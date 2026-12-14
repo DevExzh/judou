@@ -276,10 +276,11 @@ impl<'a> Tables<'a> {
         // observable (including on unwind): we only ever append whole
         // characters, namely (a) complete characters copied from `input`
         // (we never split a sequence: lengths come from the lead byte of
-        // valid UTF-8), (b) packed entries built from `char::encode_utf8`
-        // with their exact `packed_len`, and (c) `&str` replacements from
-        // the string table. Bytes written past `len()` into spare capacity
-        // (the zero padding of a 4-byte store) are not part of the string.
+        // valid UTF-8), (b) packed characters (table entries built with
+        // `char::encode_utf8`, or the input's own 3 bytes) advanced by
+        // exactly their UTF-8 length, and (c) `&str` replacements from the
+        // string table. Bytes written past `len()` into spare capacity (the
+        // padding of a 4-byte store, SIMD scratch) are not part of the string.
         let out = unsafe { output.as_mut_vec() };
         // Tight upper bound for typical text; growth beyond this (4-byte
         // outputs, longer phrase replacements) is handled below.
@@ -502,8 +503,8 @@ fn read_string_table<'b>(string_table: &'b [u8], value_bytes: &[u8]) -> &'b str 
 ///
 /// Holds references to the flat lookup table (fast path) and the phrase
 /// trie (slow path). The struct is cheap to construct: it borrows static
-/// data, and the UTF-8 pre-encoded form of the flat table is built once per
-/// process and shared.
+/// data, and the UTF-8 pre-encoded form of the flat table is built on first
+/// use (once per process and direction) and shared.
 pub struct Converter<'a> {
     tables: Tables<'a>,
 }

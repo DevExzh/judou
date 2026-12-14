@@ -17,6 +17,11 @@ pub struct ConvertStep<'a> {
 
 impl<'a> ConvertStep<'a> {
     /// Create a new conversion step.
+    ///
+    /// This pre-encodes `flat_table` to UTF-8 (one 84 KB allocation and a
+    /// pass over the table, tens of microseconds), so build a step once and
+    /// reuse it. [`ConvertStep::for_direction`] over a `'static` dictionary
+    /// shares a process-wide encoded table instead.
     pub fn new(
         flat_table: &'a [u32; 0x5200],
         phrase_trie: &'a DATrie<'static>,
