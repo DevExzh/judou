@@ -117,6 +117,10 @@ pub struct Segmenter<'a> {
     tables: TablesRef,
     // Reusable Viterbi scratch buffers (avoids per-call allocation).
     viterbi_scratch: ViterbiScratch,
+    /// CutForSearch scratch: character positions of one word, and the
+    /// recycled buffer of DAG ranges.
+    char_positions: Vec<usize>,
+    search_scratch: Vec<Range<usize>>,
 }
 
 /// Tables derived from a [`DictData`] that never change after construction.
@@ -205,6 +209,8 @@ impl<'a> Segmenter<'a> {
             ranges: Vec::new(),
             tables: TablesRef::for_dict(dict),
             viterbi_scratch: ViterbiScratch::new(),
+            char_positions: Vec::new(),
+            search_scratch: Vec::new(),
         }
     }
 
@@ -236,7 +242,7 @@ impl<'a> Segmenter<'a> {
             SegmentMode::Dag => self.segment_dag(input, bytes, opts.use_hmm),
             SegmentMode::CutForSearch => {
                 self.segment_dag(input, bytes, opts.use_hmm);
-                self.expand_for_search(input, bytes);
+                self.expand_for_search(bytes);
             },
             SegmentMode::Full => {
                 self.segment_full(bytes);
@@ -363,41 +369,47 @@ impl<'a> Segmenter<'a> {
     /// emit in-dictionary 2-char and 3-char substrings before the full word.
     /// Produces overlapping ranges suitable for search indexing (jieba-style
     /// `cut_for_search`).
-    fn expand_for_search(&mut self, input: &str, bytes: &[u8]) {
+    fn expand_for_search(&mut self, bytes: &[u8]) {
         let trie = self.dict.seg_trie();
 
-        // Swap out the DAG ranges so we can iterate them while building new ones.
-        let dag_ranges = core::mem::take(&mut self.ranges);
+        // Swap the DAG ranges out so we can iterate them while building new
+        // ones; both buffers keep their capacity across calls.
+        let dag_ranges =
+            core::mem::replace(&mut self.ranges, core::mem::take(&mut self.search_scratch));
+        self.ranges.clear();
         self.ranges.reserve(dag_ranges.len() * 2);
 
+        let char_positions = &mut self.char_positions;
         for range in &dag_ranges {
-            let word = &input[range.start..range.end];
-            let char_count = word.chars().count();
+            let word = &bytes[range.start..range.end];
+            // At most 2 characters: emitted unchanged (cheap byte-length check
+            // first: a word of > 2 characters has at least 3 bytes).
+            if word.len() >= 3 {
+                // Absolute byte position of each character start, plus the end.
+                char_positions.clear();
+                char_positions.extend(
+                    word.iter()
+                        .enumerate()
+                        .filter(|&(_, &b)| (b as i8) >= -0x40)
+                        .map(|(i, _)| range.start + i),
+                );
+                let char_count = char_positions.len();
+                char_positions.push(range.end);
 
-            if char_count > 2 {
-                // Collect character byte positions (absolute) for this word.
-                let char_positions: Vec<usize> = word
-                    .char_indices()
-                    .map(|(i, _)| range.start + i)
-                    .chain(core::iter::once(range.end))
-                    .collect();
-
-                // Emit 2-char substrings found in the dictionary.
-                for i in 0..char_count - 1 {
-                    let start = char_positions[i];
-                    let end = char_positions[i + 2];
-                    if trie.exact_match(&bytes[start..end]).is_some() {
-                        self.ranges.push(start..end);
+                if char_count > 2 {
+                    // Emit 2-char substrings found in the dictionary.
+                    for w in char_positions.windows(3) {
+                        if trie.exact_match(&bytes[w[0]..w[2]]).is_some() {
+                            self.ranges.push(w[0]..w[2]);
+                        }
                     }
-                }
 
-                // Emit 3-char substrings found in the dictionary (if word > 3 chars).
-                if char_count > 3 {
-                    for i in 0..char_count - 2 {
-                        let start = char_positions[i];
-                        let end = char_positions[i + 3];
-                        if trie.exact_match(&bytes[start..end]).is_some() {
-                            self.ranges.push(start..end);
+                    // Emit 3-char substrings found in the dictionary (if word > 3 chars).
+                    if char_count > 3 {
+                        for w in char_positions.windows(4) {
+                            if trie.exact_match(&bytes[w[0]..w[3]]).is_some() {
+                                self.ranges.push(w[0]..w[3]);
+                            }
                         }
                     }
                 }
@@ -406,6 +418,7 @@ impl<'a> Segmenter<'a> {
             // Always emit the original word.
             self.ranges.push(range.clone());
         }
+        self.search_scratch = dag_ranges;
     }
 
     // -- Full (cut_all) mode -------------------------------------------------
