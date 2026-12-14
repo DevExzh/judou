@@ -15,10 +15,11 @@
 //!   reproducible on every platform.
 //!
 //! [`real_text`] is the canonical corpus. Its 1 MiB output is the `real`
-//! input of the profiling driver (`examples/prof.rs`) and of the golden
-//! hashes in `tests/fixtures/golden_outputs.tsv`, so **do not change the
-//! algorithm** (or the seed) without regenerating those fixtures and the
-//! saved criterion baselines.
+//! input of the criterion benches and the profiling driver
+//! (`examples/prof.rs`), and a shorter prefix of it is the `real` input of
+//! `tests/golden_outputs.rs`, so **do not change the algorithm** (or the
+//! seed) without regenerating the golden fixture and the saved criterion
+//! baselines.
 //!
 //! [`real_mixed_text`] draws from the same model with a different seed and
 //! additionally mixes in ASCII words, numbers, identifiers and URLs.
@@ -42,6 +43,12 @@ pub const TARGET_BYTES: usize = 1 << 20;
 
 /// Path of the segmentation dictionary the words are sampled from.
 const DICT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/segment/dict.txt");
+
+/// Path of the OpenCC-derived Simplified-to-Traditional character table.
+const ST_CHARS_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../data/convert/st_chars.txt"
+);
 
 /// Seed of the canonical [`real_text`] stream.
 const REAL_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -192,6 +199,37 @@ pub fn real_mixed_text(min_bytes: usize) -> String {
         }
         if words.is_multiple_of(400) {
             out.push('\n');
+        }
+    }
+    out
+}
+
+/// Traditional-script version of `text` built without the library: every
+/// character with an entry in `data/convert/st_chars.txt` is replaced by
+/// its first listed Traditional form (no phrase table). The result is
+/// plausible Traditional text whose generation cannot drift with
+/// `to_traditional`, used as T->S test input.
+pub fn naive_traditional(text: &str) -> String {
+    static TABLE: OnceLock<std::collections::HashMap<char, String>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let data = std::fs::read_to_string(ST_CHARS_PATH)
+            .unwrap_or_else(|e| panic!("cannot read {ST_CHARS_PATH}: {e}"));
+        data.lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let mut from = fields.next()?.chars();
+                let (Some(c), None) = (from.next(), from.next()) else {
+                    return None;
+                };
+                Some((c, fields.next()?.to_owned()))
+            })
+            .collect()
+    });
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    for c in text.chars() {
+        match table.get(&c) {
+            Some(t) => out.push_str(t),
+            None => out.push(c),
         }
     }
     out

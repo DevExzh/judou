@@ -46,14 +46,20 @@
 //! taskset -c 2 target-prof/release/examples/prof dag_serial 20 real
 //! ```
 //!
-//! `golden` prints the fingerprints of `benches/support/golden.rs` over nine
-//! inputs (the five 1 MiB inputs above minus `ascii`, a sandhi-heavy seed,
-//! the pinyin golden fixture, and two PGO training files). Diff its output
-//! between two builds: any difference is a behaviour change. The format and
-//! the inputs are frozen so that old reference files stay comparable.
+//! `golden` prints the fingerprints of `benches/support/golden.rs`: first
+//! `golden_lines` over nine inputs (the five 1 MiB inputs above minus
+//! `ascii`, a sandhi-heavy seed, the pinyin golden fixture, and two PGO
+//! training files), then `golden_lines_ext` over those nine plus three more
+//! (`long_phrases`, `sandhi_extra`, `real_mixed`; the all-styles pipeline
+//! sweep runs on six of them). Diff its output between
+//! two builds: any difference is a behaviour change. The format, the inputs
+//! and the line order are frozen, and new lines are only ever appended, so
+//! an old reference file stays a prefix of the current output
+//! (`head -n $(wc -l < old.tsv)` compares the shared part).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -191,7 +197,7 @@ fn style(name: &str) -> PinyinStyle {
 fn golden() {
     let ju = Judou::new();
     let real = corpus::real_text(corpus::TARGET_BYTES);
-    let inputs: Vec<(&str, String)> = vec![
+    let mut inputs: Vec<(&str, String)> = vec![
         ("rep", rep(SEED_CJK)),
         ("punct", rep(SEED_PUNCT)),
         ("mixed", rep(SEED_MIXED)),
@@ -211,8 +217,24 @@ fn golden() {
         ("trad", ju.to_traditional(&real)),
         ("real", real),
     ];
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for line in golden::golden_lines(&ju, &inputs) {
-        println!("{line}");
+        writeln!(out, "{line}").expect("write golden line");
+    }
+    // Appended later; never reorder the lines above.
+    inputs.push(("long_phrases", golden::LONG_PHRASES.to_owned()));
+    inputs.push(("sandhi_extra", golden::SANDHI_EXTRA.to_owned()));
+    inputs.push(("real_mixed", corpus::real_mixed_text(corpus::TARGET_BYTES)));
+    let pipeline_style_inputs = [
+        "sandhi",
+        "golden_fixture",
+        "polyphone",
+        "trad",
+        "real",
+        "long_phrases",
+    ];
+    for line in golden::golden_lines_ext(&ju, &inputs, &pipeline_style_inputs) {
+        writeln!(out, "{line}").expect("write golden line");
     }
 }
 
