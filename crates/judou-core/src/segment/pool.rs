@@ -15,10 +15,7 @@ pub(crate) struct SegmenterPool {
 
 impl SegmenterPool {
     pub(crate) fn new(dict: &'static DictData) -> Self {
-        let cap = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 32);
+        let cap = crate::segment::parallel::available_threads().clamp(2, 256);
         Self {
             queue: ArrayQueue::new(cap),
             dict,

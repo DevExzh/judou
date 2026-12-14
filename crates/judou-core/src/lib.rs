@@ -61,6 +61,8 @@ pub struct Judou {
     /// syllable-ref slice, plain-fn dispatch) across invocations of
     /// the pinyin APIs and the fused pipeline.
     pinyin_pool: PinyinConverterPool,
+    /// Cap on the threads one call may use (`0` = all available cores).
+    max_threads: usize,
 }
 
 // Judou is auto Send+Sync: &'static DictData is Sync, and SegmenterPool
@@ -81,20 +83,52 @@ impl Judou {
             dict,
             pool: SegmenterPool::new(dict),
             pinyin_pool: PinyinConverterPool::new(dict),
+            max_threads: 0,
         }
+    }
+
+    /// Cap the number of threads a single call ([`Self::segment`],
+    /// [`Self::pipeline`]) may use on large inputs. `1` disables
+    /// intra-call parallelism; `0` (the default) uses every available
+    /// core. Values above the number of available cores are clamped to
+    /// it. Output is identical for every setting.
+    ///
+    /// The process-wide default can be capped with the `JUDOU_MAX_THREADS`
+    /// environment variable (read once, on first use). Worker threads are
+    /// created lazily, on the first parallel call, and then stay parked for
+    /// the life of the process; they are shared by all `Judou` instances,
+    /// one call at a time (a call that finds them busy runs serially). A
+    /// forked child never uses them. A dynamic library containing judou
+    /// must not be unloaded once they exist; use `1` if it must be.
+    ///
+    /// Memory: each `Judou` caches up to `clamp(available threads, 2, 256)`
+    /// idle segmenters (about 0.25 MiB each), created on demand as calls
+    /// and worker threads use them. A parallel DAG call also keeps its
+    /// working buffers (about 20 bytes per input byte of CJK text) for
+    /// reuse by the next call, process-wide, while they total at most
+    /// 32 MiB, i.e. after inputs up to roughly 1.5 MiB; larger inputs
+    /// free them.
+    #[must_use]
+    pub fn with_max_threads(mut self, max_threads: usize) -> Self {
+        self.max_threads = max_threads;
+        self
     }
 
     /// Segment `input` into words and return string slices.
     ///
-    /// For inputs above a size threshold (currently 64 KiB) and for
+    /// For inputs above a size threshold (currently 32 KiB) and for
     /// any of the core modes ([`SegmentMode::Dag`], [`SegmentMode::Forward`],
     /// [`SegmentMode::Reverse`], [`SegmentMode::Bidirectional`]), this
-    /// will split the input at sentence punctuation / newlines and
-    /// segment chunks in parallel using a scoped thread pool,
-    /// producing byte-exact equivalent output to the serial path.
+    /// splits the input at positions no dictionary word crosses and
+    /// segments the chunks in parallel on a shared worker pool (see
+    /// [`Self::with_max_threads`]), producing byte-exact equivalent
+    /// output to the serial path.
     pub fn segment<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<&'a str> {
-        if let Some(ranges) = segment::parallel::segment_parallel(&self.pool, input, mode) {
-            return ranges.iter().map(|r| &input[r.start..r.end]).collect();
+        let params = segment::parallel::ParallelParams::for_threads(self.max_threads);
+        if let Some(words) =
+            segment::parallel::segment_parallel_strs(&self.pool, input, mode, params)
+        {
+            return words;
         }
         let mut seg = self.pool.acquire();
         seg.segment_str(input, mode)
@@ -296,6 +330,7 @@ impl Judou {
         PipelineBuilder::new(self.dict, input)
             .with_pool(&self.pool)
             .with_pinyin_pool(&self.pinyin_pool)
+            .with_max_threads(self.max_threads)
     }
 
     /// Build a fresh [`ConvertChain`] of conversion steps over the loaded
@@ -310,6 +345,36 @@ impl Judou {
     /// multi-step conversions.
     pub fn convert_step(&self, direction: ConvertDirection) -> ConvertStep<'_> {
         ConvertStep::for_direction(self.dict, direction)
+    }
+}
+
+/// Test-only access to the parallel segmentation driver with an explicit
+/// chunk layout (enabled by the `test-hooks` feature). Not a stable API.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod __parallel_test_hooks {
+    use crate::SegmentMode;
+    use crate::segment::parallel::{ParallelParams, segment_parallel};
+    use crate::segment::pool::SegmenterPool;
+
+    /// Segment `input` in parallel on up to `threads` threads with chunks
+    /// of at least `min_chunk_bytes` (`chunks_per_thread` per thread), or
+    /// `None` if the driver declines (see `segment_parallel`).
+    pub fn segment_parallel_with(
+        input: &str,
+        mode: SegmentMode,
+        threads: usize,
+        min_chunk_bytes: usize,
+        chunks_per_thread: usize,
+    ) -> Option<Vec<core::ops::Range<usize>>> {
+        let pool = SegmenterPool::new(crate::dict::DictData::global());
+        let params = ParallelParams {
+            threads,
+            min_input_bytes: 0,
+            min_chunk_bytes,
+            chunks_per_thread,
+        };
+        segment_parallel(&pool, input, mode, params)
     }
 }
 

@@ -79,6 +79,28 @@ pub extern "C" fn judou_new() -> *mut Judou {
     }
 }
 
+/// Create a new `Judou` instance whose calls use at most `max_threads`
+/// threads on large inputs. `1` disables intra-call parallelism (no worker
+/// threads are ever created); `0` means every available core, like
+/// [`judou_new`]. Values above the number of available cores are clamped.
+/// The process-wide default can also be capped with the
+/// `JUDOU_MAX_THREADS` environment variable (read once). Output is
+/// identical for every setting.
+///
+/// Worker threads, once created, stay parked for the life of the process
+/// and run this library's code: do not unload (`dlclose`) the library
+/// after using more than one thread.
+///
+/// The caller owns the returned pointer and **must** free it with
+/// `judou_free`. Returns null on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn judou_new_with_threads(max_threads: u32) -> *mut Judou {
+    match catch_unwind(|| Box::new(Judou::new().with_max_threads(max_threads as usize))) {
+        Ok(boxed) => Box::into_raw(boxed),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
 /// Free a `Judou` instance previously created with `judou_new`.
 ///
 /// Passing a null pointer is a safe no-op.
@@ -520,6 +542,33 @@ mod tests {
         assert!(!ju.is_null());
         unsafe {
             judou_free(ju);
+        }
+    }
+
+    #[test]
+    fn with_threads_matches_default() {
+        // Large enough to take the parallel path when threads > 1.
+        let text = "我们喜欢北京烤鸭，宝宝宝宝宝很多很多。".repeat(3000);
+        let input = std::ffi::CString::new(text).unwrap();
+        let collect = |ju: *mut Judou| unsafe {
+            let segs = judou_segment(ju, input.as_ptr(), 0);
+            assert!(!segs.is_null());
+            let out: Vec<String> = (0..judou_segments_len(segs))
+                .map(|i| {
+                    std::ffi::CStr::from_ptr(judou_segments_get(segs, i))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            judou_segments_free(segs);
+            judou_free(ju);
+            out
+        };
+        let expected = collect(judou_new_with_threads(1));
+        for threads in [0, 2, 4] {
+            let ju = judou_new_with_threads(threads);
+            assert!(!ju.is_null());
+            assert_eq!(collect(ju), expected, "threads={threads}");
         }
     }
 
