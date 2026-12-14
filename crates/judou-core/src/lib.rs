@@ -90,7 +90,8 @@ impl Judou {
     /// Cap the number of threads a single call ([`Self::segment`],
     /// [`Self::pipeline`]) may use on large inputs. `1` disables
     /// intra-call parallelism; `0` (the default) uses every available
-    /// core. Output is identical for every setting.
+    /// core. Values above the number of available cores are clamped to
+    /// it. Output is identical for every setting.
     #[must_use]
     pub fn with_max_threads(mut self, max_threads: usize) -> Self {
         self.max_threads = max_threads;

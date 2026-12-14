@@ -103,12 +103,14 @@ pub(crate) fn available_threads() -> usize {
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
-/// Resolve a user thread cap (`0` = automatic) into a thread count >= 1.
+/// Resolve a user thread cap (`0` = automatic) into a thread count:
+/// at least 1 and at most the available hardware threads.
 pub(crate) fn resolve_threads(max_threads: usize) -> usize {
+    let available = available_threads();
     if max_threads == 0 {
-        available_threads()
+        available
     } else {
-        max_threads
+        max_threads.min(available)
     }
 }
 
