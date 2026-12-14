@@ -6,7 +6,7 @@
 //! pre-encoded table entries are "fast" 3-byte outputs (see `EncodedTable`),
 //! writing the outputs back to back. It returns at the first block that is
 //! not made of 3-byte characters only (consuming nothing of it), or at the
-//! first character with a slow (0) entry or a 4-byte output (consuming the
+//! first character with a slow entry or a 4-byte output (consuming the
 //! characters before it). The scalar loop in `Tables::convert_into` handles
 //! everything else, so a kernel stopping early only costs speed.
 
@@ -127,6 +127,7 @@ pub(super) unsafe fn avx512vbmi(
         let base = _mm512_set1_epi32(CJK_BASE as i32);
         let limit = _mm512_set1_epi32(TABLE_LEN as i32);
         let zero = _mm512_setzero_si512();
+        let fast_bit = _mm512_set1_epi32(0x80);
 
         while chars + BLOCK_CHARS <= max_chars {
             let p = src.as_ptr().add(3 * chars);
@@ -151,10 +152,10 @@ pub(super) unsafe fn avx512vbmi(
             let packed =
                 _mm512_mask_i32gather_epi32::<4>(d, in_table, idx, enc.as_ptr().cast::<i32>());
 
-            // Stop at a slow entry (0) or a 4-byte output (sign bit set:
-            // byte 3 is a continuation byte).
+            // Stop at a slow entry (bit 7 clear) or a 4-byte output (sign
+            // bit set: byte 3 is a continuation byte).
             let stop =
-                _mm512_testn_epi32_mask(packed, packed) | _mm512_cmplt_epi32_mask(packed, zero);
+                _mm512_testn_epi32_mask(packed, fast_bit) | _mm512_cmplt_epi32_mask(packed, zero);
             let out = _mm512_permutexvar_epi8(compact, packed);
             if stop == 0 {
                 _mm512_mask_storeu_epi8(dst.add(3 * chars).cast(), BLOCK_BYTES, out);
@@ -196,7 +197,7 @@ mod tests {
                 } else {
                     u32::from_le_bytes([c[0], c[1], c[2], 0])
                 };
-                if packed == 0 || packed >> 31 != 0 {
+                if packed & 0x80 == 0 || packed >> 31 != 0 {
                     return (3 * chars, out);
                 }
                 out.extend_from_slice(&packed.to_le_bytes()[..3]);
@@ -229,11 +230,11 @@ mod tests {
             // Characters of every class: fast, slow, 4-byte output, outside
             // the table (3-byte punctuation and U+4000..U+4DFF), non-3-byte.
             let slow: Vec<char> = (0..TABLE_LEN)
-                .filter(|&i| enc[i] == 0)
+                .filter(|&i| enc[i] & 0x80 == 0)
                 .map(|i| char::from_u32(0x4E00 + i as u32).unwrap())
                 .collect();
             let four: Vec<char> = (0..TABLE_LEN)
-                .filter(|&i| enc[i] >> 31 != 0)
+                .filter(|&i| enc[i] & 0x80 != 0 && enc[i] >> 31 != 0)
                 .map(|i| char::from_u32(0x4E00 + i as u32).unwrap())
                 .collect();
             for iter in 0..3000 {

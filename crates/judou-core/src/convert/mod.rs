@@ -53,89 +53,86 @@ pub enum ConvertDirection {
 /// The flat character table with every output pre-encoded as UTF-8.
 ///
 /// Entry `i` describes the input character `U+4E00 + i`:
-/// * non-zero: the UTF-8 bytes of the 3- or 4-byte output character (the
-///   input character itself for identity entries), packed little-endian and
-///   zero-padded. Byte 3 is a continuation byte (top bit set) exactly for
+/// * fast entry (bit 7 set): the UTF-8 bytes of the 3- or 4-byte output
+///   character (the input character itself for identity entries), packed
+///   little-endian and zero-padded. The low byte is a lead byte `0xE0..=0xF4`,
+///   hence bit 7. Byte 3 is a continuation byte (top bit set) exactly for
 ///   4-byte outputs, so the length is `3 + (packed >> 31)`.
-/// * zero: the slow path. The character is phrase-dependent, or (never in
-///   the shipped data) maps to a 1- or 2-byte character. A real 3/4-byte
-///   output never packs to zero: its lead byte is non-zero.
+/// * slow entry (bit 7 clear): `kind | k << 8`, where `kind` is
+///   [`SLOW_PHRASE`] (phrase-dependent: try the phrase trie first) or
+///   [`SLOW_PLAIN`] (a 1- or 2-byte mapping target, never in the shipped
+///   data), and `slow_out[k]` is the packed output to emit when no phrase
+///   applies (0 meaning "the input character itself").
 ///
 /// This lets the hot loop emit any fast character with one table load and
-/// one fixed-width 4-byte store, without a branch on identity/mapped.
+/// one fixed-width 4-byte store, without a branch on identity/mapped. The
+/// slow outputs live in a small dense side table rather than a second
+/// sparse 0x5200-entry table.
 struct EncodedTable {
     entries: Box<[u32; TABLE_LEN]>,
-    /// Packed output for slow entries when no phrase applies: the
-    /// character-level fallback of a phrase-dependent character (0 meaning
-    /// "the input character itself"), or the 1/2-byte mapping target.
-    /// 0 for every fast entry.
-    fallback: Box<[u32; TABLE_LEN]>,
+    slow_out: Box<[u32]>,
+}
+
+/// Slow entry kind: phrase-dependent character.
+const SLOW_PHRASE: u32 = 0x01;
+/// Slow entry kind: character-level mapping only the scalar path can emit.
+const SLOW_PLAIN: u32 = 0x02;
+
+/// Whether a packed entry is a fast (3/4-byte output) entry.
+#[inline(always)]
+fn is_fast(packed: u32) -> bool {
+    packed & 0x80 != 0
 }
 
 impl EncodedTable {
     fn build(raw: &[u32; TABLE_LEN]) -> Self {
-        let entries: Vec<u32> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, &mapped)| {
-                if is_phrase_dependent(mapped) {
-                    return 0;
-                }
-                // Every codepoint in U+4E00..U+9FFF is a valid scalar value.
-                let input = char::from_u32(CJK_BASE + i as u32).unwrap_or('\u{FFFD}');
-                let output = output_char(input, mapped);
-                // The bulk kernels only handle 3- and 4-byte outputs.
-                if output.len_utf8() < 3 {
+        // One pass; most entries are identity, packed arithmetically (every
+        // codepoint in U+4E00..U+9FFF is a 3-byte character).
+        let mut entries = vec![0u32; TABLE_LEN];
+        let mut slow_out = Vec::new();
+        for (i, (&mapped, entry)) in raw.iter().zip(entries.iter_mut()).enumerate() {
+            let cp = CJK_BASE + i as u32;
+            let identity = (0xE0 | (cp >> 12))
+                | ((0x80 | ((cp >> 6) & 0x3F)) << 8)
+                | ((0x80 | (cp & 0x3F)) << 16);
+            let mut slow = |kind: u32, out: u32| {
+                let k = slow_out.len() as u32;
+                slow_out.push(out);
+                kind | (k << 8)
+            };
+            *entry = if is_phrase_dependent(mapped) {
+                // 0 or an invalid fallback means "the input character".
+                let fb_cp = phrase_fallback_cp(mapped);
+                let fb = if fb_cp == 0 {
                     0
                 } else {
-                    pack_char(output)
+                    char::from_u32(fb_cp).map_or(0, pack_char)
+                };
+                slow(SLOW_PHRASE, fb)
+            } else {
+                // An invalid mapping target falls back to the input character,
+                // exactly like the original `char::from_u32(mapped)` check.
+                match char::from_u32(mapped) {
+                    Some(out) if mapped != IDENTITY => {
+                        // The fast path only handles 3- and 4-byte outputs.
+                        if out.len_utf8() >= 3 {
+                            pack_char(out)
+                        } else {
+                            slow(SLOW_PLAIN, pack_char(out))
+                        }
+                    },
+                    _ => identity,
                 }
-            })
-            .collect();
-        let fallback: Vec<u32> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, &mapped)| {
-                if is_phrase_dependent(mapped) {
-                    let fb_cp = phrase_fallback_cp(mapped);
-                    // 0 or an invalid fallback means "the input character".
-                    return if fb_cp == 0 {
-                        0
-                    } else {
-                        char::from_u32(fb_cp).map_or(0, pack_char)
-                    };
-                }
-                let input = char::from_u32(CJK_BASE + i as u32).unwrap_or('\u{FFFD}');
-                let output = output_char(input, mapped);
-                if output.len_utf8() < 3 {
-                    pack_char(output)
-                } else {
-                    0
-                }
-            })
-            .collect();
+            };
+        }
         Self {
-            entries: boxed_table(entries),
-            fallback: boxed_table(fallback),
+            entries: entries
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("table has TABLE_LEN entries")),
+            slow_out: slow_out.into_boxed_slice(),
         }
     }
-}
-
-/// Character-level output for a non-phrase raw table value.
-fn output_char(input: char, mapped: u32) -> char {
-    // An invalid mapping target falls back to the input character, exactly
-    // like the original `char::from_u32(mapped)` check.
-    if mapped == IDENTITY {
-        input
-    } else {
-        char::from_u32(mapped).unwrap_or(input)
-    }
-}
-
-fn boxed_table(v: Vec<u32>) -> Box<[u32; TABLE_LEN]> {
-    v.into_boxed_slice()
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("table has TABLE_LEN entries"))
 }
 
 /// Pack the UTF-8 encoding of `ch` little-endian into a `u32`.
@@ -195,8 +192,8 @@ impl Encoded {
     }
 
     #[inline]
-    fn fallback(&self) -> &[u32; TABLE_LEN] {
-        &self.table().fallback
+    fn slow_out(&self) -> &[u32] {
+        &self.table().slow_out
     }
 }
 
@@ -335,7 +332,7 @@ impl<'a> Tables<'a> {
                     let idx = cp.wrapping_sub(CJK_BASE) as usize;
                     let identity = u32::from_le_bytes([b0, b1, b2, 0]);
                     let packed = if idx < TABLE_LEN { enc[idx] } else { identity };
-                    if packed != 0 {
+                    if is_fast(packed) {
                         // SAFETY: `olen + 4 <= capacity` by the invariant.
                         unsafe {
                             out.as_mut_ptr()
@@ -370,12 +367,12 @@ impl<'a> Tables<'a> {
                     }
 
                     // Slow entry: a phrase-dependent ideograph, or a mapping to
-                    // a 1- or 2-byte character (only table entries can be 0).
+                    // a 1- or 2-byte character (only table entries are slow).
                     // If the kernel just stopped here inside a long run, let
                     // the next fast character go straight back to it.
                     streak = if hot { SIMD_STREAK - 1 } else { 0 };
                     hot = false;
-                    let phrase = is_phrase_dependent(self.flat_table[idx]);
+                    let phrase = packed & 0xFF == SLOW_PHRASE;
                     if phrase
                         && PHRASES
                         && let Some((matched_len, replacement)) = self.match_phrase(&bytes[pos..])
@@ -391,8 +388,8 @@ impl<'a> Tables<'a> {
                         all_resolved = false;
                         identity
                     } else {
-                        // The character-level fallback, 0 meaning the input.
-                        let fallback = self.encoded.fallback()[idx];
+                        // The character-level output, 0 meaning the input.
+                        let fallback = self.encoded.slow_out()[(packed >> 8) as usize];
                         if fallback != 0 { fallback } else { identity }
                     };
                     // SAFETY: `olen + 4 <= capacity` by the invariant.
@@ -1158,6 +1155,60 @@ mod reference_parity {
         ] {
             assert_eq!(packed_len(pack_char(ch)), ch.len_utf8(), "{ch:?}");
         }
+    }
+
+    #[test]
+    fn encoded_table_matches_definition() {
+        let dd = DictData::global();
+        for raw in [dd.ts_char_table, dd.st_char_table] {
+            let t = EncodedTable::build(raw);
+            for (i, &mapped) in raw.iter().enumerate() {
+                let input = char::from_u32(CJK_BASE + i as u32).unwrap();
+                let e = t.entries[i];
+                if is_phrase_dependent(mapped) {
+                    let fb = phrase_fallback_cp(mapped);
+                    let want = if fb == 0 {
+                        0
+                    } else {
+                        char::from_u32(fb).map_or(0, pack_char)
+                    };
+                    assert_eq!(e & 0xFF, SLOW_PHRASE, "{input:?}");
+                    assert_eq!(t.slow_out[(e >> 8) as usize], want, "{input:?}");
+                    continue;
+                }
+                let out = if mapped == IDENTITY {
+                    input
+                } else {
+                    char::from_u32(mapped).unwrap_or(input)
+                };
+                if out.len_utf8() >= 3 {
+                    assert!(is_fast(e), "{input:?}");
+                    assert_eq!(e, pack_char(out), "{input:?}");
+                    assert_eq!(3 + (e >> 31) as usize, out.len_utf8(), "{input:?}");
+                } else {
+                    assert_eq!(e & 0xFF, SLOW_PLAIN, "{input:?}");
+                    assert_eq!(t.slow_out[(e >> 8) as usize], pack_char(out), "{input:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_mapping_targets_use_the_slow_path() {
+        // 1- and 2-byte targets never occur in the shipped data.
+        let mut table = [IDENTITY; TABLE_LEN];
+        for (ch, to) in [('國', 'g'), ('體', 'é'), ('中', '\u{20000}')] {
+            table[(ch as u32 - CJK_BASE) as usize] = to as u32;
+        }
+        let trie = DATrie::empty();
+        let conv = Converter {
+            tables: Tables::new(&table, &trie, &[]),
+        };
+        let long = "國體中".repeat(40);
+        assert_eq!(conv.convert(&long), "gé\u{20000}".repeat(40));
+        let mut out = String::new();
+        assert!(conv.convert_fast_path(&long, &mut out));
+        assert_eq!(out, "gé\u{20000}".repeat(40));
     }
 
     #[test]
