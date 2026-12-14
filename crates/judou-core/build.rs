@@ -472,7 +472,9 @@ fn build_pinyin_phrases(
             phrase_data.extend_from_slice(&idx.to_le_bytes());
         }
 
-        readings_by_key.entry(phrase).or_insert(offset);
+        readings_by_key
+            .entry(phrase)
+            .or_insert((offset, pinyin_str));
     }
 
     let (entries, fold) = phrase_keys::build(data_path, &readings_by_key, ts);

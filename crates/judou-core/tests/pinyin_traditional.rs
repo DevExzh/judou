@@ -29,6 +29,10 @@ fn traditional_and_mixed_phrases() {
         ("重覆", "chóng fù"),
         ("應徵", "yìng zhēng"),
         ("幷州", "bīng zhōu"),
+        ("船伕曲", "chuán fū qǔ"),
+        ("揹着手", "bèi zhe shǒu"),
+        ("重山覆水", "chóng shān fù shuǐ"),
+        ("鉅人長德", "jù rén cháng dé"),
         ("乾燥", "gān zào"),
         ("扭轉乾坤", "niǔ zhuǎn qián kūn"),
         ("兢兢乾乾", "jīng jīng qián qián"),
@@ -84,6 +88,28 @@ fn all_entry_points_keep_original_positions_and_character_readings() {
         ju.pinyin_heteronym_ref_with("銀行", &opts)[1],
         ju.pinyin_heteronym_ref_with("行", &opts)[0]
     );
+}
+
+#[test]
+fn every_converted_dictionary_phrase_uses_a_source_reading() {
+    let ju = Judou::new();
+    let mut spellings = std::collections::HashMap::new();
+    for line in include_str!("../../../data/pinyin/phrases.txt").lines() {
+        let source = line.split_whitespace().next().unwrap();
+        let traditional = ju.to_traditional(source);
+        if source.chars().count() != traditional.chars().count() {
+            continue;
+        }
+        // Different source readings can converge on a single spelling,
+        // e.g. both 兢兢干干 and 兢兢乾乾 become 兢兢乾乾. At least one
+        // source must agree, even when conversion spans only part of a key.
+        let same = ju.pinyin(source, PinyinStyle::ToneMark)
+            == ju.pinyin(&traditional, PinyinStyle::ToneMark);
+        *spellings.entry(traditional).or_insert(false) |= same;
+    }
+    for (key, found) in spellings {
+        assert!(found, "no matching source reading for {key}");
+    }
 }
 
 proptest! {
