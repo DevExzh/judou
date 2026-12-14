@@ -18,6 +18,11 @@ exclude = [
     "benches/pgo_training/*.bin",
     "tests/data/",
     "*.bin",
+    # Maintainer tools that include_str! the excluded PGO corpora above.
+    "examples/prof.rs",
+    "tests/golden_outputs.rs",
+    "tests/fixtures/golden_outputs.tsv",
+    "benches/support/golden.rs",
 ]
 
 [dependencies]
