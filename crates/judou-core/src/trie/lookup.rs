@@ -524,12 +524,8 @@ impl<'a> DATrie<'a> {
         let Some(slice) = self.phrase_pinyin_indices_bytes(value_bytes, expected_count) else {
             return Vec::new();
         };
-        let count = slice.len() / 2;
-        let mut result = Vec::with_capacity(count);
-        for c in slice.chunks_exact(2) {
-            result.push(u16::from_le_bytes([c[0], c[1]]));
-        }
-        result
+        let (pairs, _) = slice.as_chunks::<2>();
+        pairs.iter().map(|&c| u16::from_le_bytes(c)).collect()
     }
 
     /// Get the default pinyin reading index for a single character.
