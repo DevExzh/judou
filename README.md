@@ -174,7 +174,9 @@ about 0.25 MiB each), and a large DAG call keeps up to 32 MiB of working
 buffers for reuse by later calls (inputs up to about 1.5 MiB).
 
 DAG mode keeps one serial step (exact route scoring), which caps its speedup:
-beyond 8-16 threads more cores barely help. A forked child never uses the parent's workers. Do not unload (`dlclose`) the
+beyond 8-16 threads more cores barely help.
+
+A forked child never uses the parent's workers. Do not unload (`dlclose`) the
 library once worker threads exist; cap threads at 1 if you need to.
 
 All returned pointers must be freed through their matching `judou_*_free` function. Null pointers are safe to pass to all free functions.
