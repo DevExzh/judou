@@ -7,7 +7,10 @@ use judou_wasm::Judou;
 fn segment_basic() {
     let ju = Judou::new();
     let words = ju.segment("我们喜欢北京烤鸭", "dag");
-    assert!(!words.is_empty(), "segmentation should produce at least one token");
+    assert!(
+        !words.is_empty(),
+        "segmentation should produce at least one token"
+    );
 }
 
 #[wasm_bindgen_test]

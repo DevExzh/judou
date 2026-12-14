@@ -27,6 +27,11 @@ pub(crate) mod avx512bw;
 
 pub(crate) mod neon;
 
+// Without `simd128` the wasm32 kernels are compiled but never dispatched to.
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_feature = "simd128")),
+    allow(dead_code)
+)]
 pub(crate) mod wasm_simd;
 
 use std::sync::OnceLock;
