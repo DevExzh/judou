@@ -16,12 +16,13 @@ pub(crate) mod pool;
 
 use core::ops::Range;
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
-use crate::dict::DictData;
-use dag::{Dag, build_dag, dp_route, unpack_entry};
+use crate::dict::{DictData, HmmData};
+use dag::{EdgeWeights, Route, best_route, utf8_char_len};
 use hmm::{
-    CJK_BASE, CJK_TABLE_LEN, HmmEmission as HmmEmissionSeg, HmmModel, NUM_STATES,
-    UNSEEN_EMISSION_PENALTY, ViterbiScratch, viterbi,
+    CJK_BASE, CJK_TABLE_LEN, EmitRow, FastHmm, NUM_STATES, UNSEEN_EMISSION_PENALTY, ViterbiScratch,
+    viterbi_str,
 };
 use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
 
@@ -109,74 +110,101 @@ pub struct Token<'a> {
 /// buffers so that repeated calls do not allocate fresh memory.
 pub struct Segmenter<'a> {
     dict: &'a DictData,
-    dag: Dag,
-    route: Vec<(u32, f64)>,
+    route: Route,
     ranges: Vec<Range<usize>>,
-    /// Scratch buffer for DAG route walk (avoids per-call allocation).
-    raw_ranges: Vec<Range<usize>>,
-    // Pre-computed HMM parallel arrays bridging HmmData -> HmmModel.
-    hmm_keys: [Vec<u32>; NUM_STATES],
-    hmm_values: [Vec<f64>; NUM_STATES],
+    /// Derived tables (HMM emission arrays, edge-weight cache), shared by all
+    /// segmenters of the global dictionary.
+    tables: TablesRef,
     // Reusable Viterbi scratch buffers (avoids per-call allocation).
     viterbi_scratch: ViterbiScratch,
-    // Flat emission tables for O(1) CJK lookup: one Vec<f64> of length
-    // CJK_TABLE_LEN per HMM state.
-    hmm_flat_emit: [Vec<f64>; NUM_STATES],
+}
+
+/// Tables derived from a [`DictData`] that never change after construction.
+struct SegTables {
+    /// Flat emission table for O(1) CJK lookup: the four state
+    /// log-probabilities of each codepoint in `CJK_BASE..CJK_BASE +
+    /// CJK_TABLE_LEN`, adjacent so one lookup touches one cache line. Built
+    /// on the first OOV run.
+    hmm_flat: OnceLock<Box<[EmitRow]>>,
+    /// Lazily filled DAG edge weights.
+    weights: EdgeWeights,
+}
+
+impl SegTables {
+    fn new(dict: &DictData) -> Self {
+        Self {
+            hmm_flat: OnceLock::new(),
+            weights: EdgeWeights::new(dict.seg_trie(), dict.total_freq() as f64),
+        }
+    }
+
+    /// The flat CJK emission table for `hmm` (the HMM of the dictionary these
+    /// tables were created for).
+    fn hmm_flat(&self, hmm: &HmmData) -> &[EmitRow] {
+        self.hmm_flat.get_or_init(|| {
+            let mut flat = vec![[UNSEEN_EMISSION_PENALTY; NUM_STATES]; CJK_TABLE_LEN];
+            let emissions = [
+                &hmm.emission_b,
+                &hmm.emission_m,
+                &hmm.emission_e,
+                &hmm.emission_s,
+            ];
+            for (state, table) in emissions.iter().enumerate() {
+                for e in table.iter() {
+                    if let Some(row) = flat.get_mut(e.codepoint.wrapping_sub(CJK_BASE) as usize) {
+                        row[state] = e.log_prob;
+                    }
+                }
+            }
+            flat.into_boxed_slice()
+        })
+    }
+}
+
+/// Tables of the global dictionary, built on first use.
+static GLOBAL_TABLES: OnceLock<SegTables> = OnceLock::new();
+
+/// Either the process-wide tables of [`DictData::global`] or tables owned by
+/// a segmenter over some other dictionary.
+enum TablesRef {
+    Global(&'static SegTables),
+    Owned(Box<SegTables>),
+}
+
+impl TablesRef {
+    fn for_dict(dict: &DictData) -> Self {
+        if core::ptr::eq(dict, DictData::global()) {
+            Self::Global(GLOBAL_TABLES.get_or_init(|| SegTables::new(dict)))
+        } else {
+            Self::Owned(Box::new(SegTables::new(dict)))
+        }
+    }
+}
+
+impl core::ops::Deref for TablesRef {
+    type Target = SegTables;
+    #[inline]
+    fn deref(&self) -> &SegTables {
+        match self {
+            Self::Global(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
 }
 
 impl<'a> Segmenter<'a> {
     /// Create a new `Segmenter` backed by the given dictionary data.
     ///
-    /// Pre-extracts the HMM emission parallel arrays from `HmmData` so
-    /// that an `HmmModel` can be cheaply constructed on every call.
-    /// Also pre-computes flat CJK emission tables for O(1) lookup.
+    /// The HMM emission arrays, flat CJK emission tables and edge-weight
+    /// cache derived from the global dictionary are built once per process
+    /// and shared; other dictionaries get their own copy.
     pub fn new(dict: &'a DictData) -> Self {
-        let hmm_data = dict.hmm();
-
-        let mut hmm_keys: [Vec<u32>; NUM_STATES] = [vec![], vec![], vec![], vec![]];
-        let mut hmm_values: [Vec<f64>; NUM_STATES] = [vec![], vec![], vec![], vec![]];
-
-        let emissions = [
-            &hmm_data.emission_b,
-            &hmm_data.emission_m,
-            &hmm_data.emission_e,
-            &hmm_data.emission_s,
-        ];
-        for (state, table) in emissions.iter().enumerate() {
-            hmm_keys[state].reserve(table.len());
-            hmm_values[state].reserve(table.len());
-            for e in table.iter() {
-                hmm_keys[state].push(e.codepoint);
-                hmm_values[state].push(e.log_prob);
-            }
-        }
-
-        // Build flat emission tables for O(1) CJK lookup.
-        let mut hmm_flat_emit: [Vec<f64>; NUM_STATES] = [
-            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
-            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
-            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
-            vec![UNSEEN_EMISSION_PENALTY; CJK_TABLE_LEN],
-        ];
-
-        for state in 0..NUM_STATES {
-            for (i, &key) in hmm_keys[state].iter().enumerate() {
-                if key >= CJK_BASE && ((key - CJK_BASE) as usize) < CJK_TABLE_LEN {
-                    hmm_flat_emit[state][(key - CJK_BASE) as usize] = hmm_values[state][i];
-                }
-            }
-        }
-
         Self {
             dict,
-            dag: Dag::new(),
-            route: Vec::new(),
+            route: Route::default(),
             ranges: Vec::new(),
-            raw_ranges: Vec::new(),
-            hmm_keys,
-            hmm_values,
+            tables: TablesRef::for_dict(dict),
             viterbi_scratch: ViterbiScratch::new(),
-            hmm_flat_emit,
         }
     }
 
@@ -251,93 +279,80 @@ impl<'a> Segmenter<'a> {
 
     fn segment_dag(&mut self, input: &str, bytes: &[u8], use_hmm: bool) {
         let trie = self.dict.seg_trie();
-        let total_freq = self.dict.total_freq() as f64;
+        let weights = &self.tables.weights;
+        best_route(
+            input,
+            trie,
+            |v| weights.get(v),
+            weights.unknown(),
+            &mut self.route,
+        );
 
-        build_dag(bytes, trie, &mut self.dag);
-        dp_route(&self.dag, total_freq, &mut self.route);
+        let starts = &self.route.starts[..];
+        let next = &self.route.next[..];
+        let num_chars = self.route.num_chars();
+        let word = |ci: usize| starts[ci] as usize..starts[next[ci] as usize] as usize;
 
-        let byte_to_char = &self.dag.byte_to_char;
-        let num_chars = self.dag.num_chars();
-
-        // Walk route to collect raw word ranges.
-        self.raw_ranges.clear();
-        let mut char_idx: usize = 0;
-        let mut byte_pos: usize = 0;
-
-        while char_idx < num_chars {
-            let end_byte = self.route[char_idx].0 as usize;
-            self.raw_ranges.push(byte_pos..end_byte);
-            char_idx = byte_to_char[end_byte] as usize;
-            byte_pos = end_byte;
-        }
-
-        // Fast path: HMM disabled -> just copy raw ranges.
+        // Fast path: HMM disabled -> emit the route's words.
         if !use_hmm {
-            self.ranges.extend(self.raw_ranges.iter().cloned());
+            let mut ci = 0;
+            while ci < num_chars {
+                self.ranges.push(word(ci));
+                ci = next[ci] as usize;
+            }
             return;
         }
 
-        // Build HMM model referencing pre-computed parallel arrays.
+        // HMM pass: runs of two or more consecutive single-CJK-character
+        // words are re-segmented with Viterbi; everything else is emitted as
+        // routed. The model (and its lazily built emission table) is only
+        // set up once a run is found.
+        let tables = &*self.tables;
         let hmm_data = self.dict.hmm();
-        let hmm_emissions: [HmmEmissionSeg; NUM_STATES] = [
-            HmmEmissionSeg {
-                keys: &self.hmm_keys[0],
-                values: &self.hmm_values[0],
-            },
-            HmmEmissionSeg {
-                keys: &self.hmm_keys[1],
-                values: &self.hmm_values[1],
-            },
-            HmmEmissionSeg {
-                keys: &self.hmm_keys[2],
-                values: &self.hmm_values[2],
-            },
-            HmmEmissionSeg {
-                keys: &self.hmm_keys[3],
-                values: &self.hmm_values[3],
-            },
-        ];
-        let hmm_model = HmmModel {
-            initial: &hmm_data.initial,
-            transition: &hmm_data.transition,
-            emission: &hmm_emissions,
-            flat_emit: Some(&self.hmm_flat_emit),
-        };
-
-        // HMM pass: merge consecutive single-unknown-CJK ranges.
-        let mut i = 0;
-        while i < self.raw_ranges.len() {
-            let range = &self.raw_ranges[i];
-
-            if is_single_unknown_cjk(bytes, range) {
-                // Start of a potential OOV run.
-                let run_start = i;
-                let mut run_end = i + 1;
-                while run_end < self.raw_ranges.len()
-                    && is_single_unknown_cjk(bytes, &self.raw_ranges[run_end])
-                {
-                    run_end += 1;
+        let mut model: Option<FastHmm<'_>> = None;
+        let mut ci = 0;
+        while ci < num_chars {
+            let range = word(ci);
+            ci = next[ci] as usize;
+            if !is_single_unknown_cjk(bytes, &range) {
+                self.ranges.push(range);
+                continue;
+            }
+            // Start of a potential OOV run: extend it while the following
+            // words are single CJK characters too.
+            let oov_start = range.start;
+            let mut oov_end = range.end;
+            let mut run_len = 1;
+            while ci < num_chars {
+                let r = word(ci);
+                if !is_single_unknown_cjk(bytes, &r) {
+                    break;
                 }
-                if run_end - run_start > 1 {
-                    // Multi-char OOV run: apply Viterbi.
-                    let oov_start = self.raw_ranges[run_start].start;
-                    let oov_end = self.raw_ranges[run_end - 1].end;
-                    let oov_chars: Vec<char> = input[oov_start..oov_end].chars().collect();
-                    viterbi(
-                        &hmm_model,
-                        &oov_chars,
-                        oov_start,
-                        &mut self.viterbi_scratch,
-                        &mut self.ranges,
-                    );
-                    i = run_end;
-                } else {
-                    self.ranges.push(range.clone());
-                    i += 1;
-                }
+                oov_end = r.end;
+                run_len += 1;
+                ci = next[ci] as usize;
+            }
+            if run_len > 1 {
+                let model = model.get_or_insert_with(|| FastHmm {
+                    initial: &hmm_data.initial,
+                    transition: &hmm_data.transition,
+                    flat: tables.hmm_flat(hmm_data),
+                    emission: [
+                        &hmm_data.emission_b,
+                        &hmm_data.emission_m,
+                        &hmm_data.emission_e,
+                        &hmm_data.emission_s,
+                    ],
+                });
+                viterbi_str(
+                    model,
+                    &input[oov_start..oov_end],
+                    oov_start,
+                    &mut self.viterbi_scratch,
+                    &mut self.ranges,
+                );
             } else {
-                self.ranges.push(range.clone());
-                i += 1;
+                self.ranges.push(range);
             }
         }
     }
@@ -401,25 +416,20 @@ impl<'a> Segmenter<'a> {
     /// there. Positions with no dictionary match still emit their
     /// single-character fallback edge so every character is represented.
     fn segment_full(&mut self, bytes: &[u8]) {
-        build_dag(bytes, self.dict.seg_trie(), &mut self.dag);
-
-        let num_chars = self.dag.num_chars();
-        let byte_to_char = &self.dag.byte_to_char;
-
-        let mut byte_pos: usize = 0;
-        for ci in 0..num_chars {
-            for &packed in self.dag.edges(ci) {
-                let (end_byte, _freq) = unpack_entry(packed);
-                self.ranges.push(byte_pos..end_byte as usize);
+        let trie = self.dict.seg_trie();
+        let len = bytes.len();
+        let mut pos: usize = 0;
+        while pos < len {
+            let clen = utf8_char_len(bytes[pos]);
+            let before = self.ranges.len();
+            for (end_rel, _value) in trie.common_prefix_iter(&bytes[pos..]) {
+                self.ranges.push(pos..pos + end_rel);
             }
-            // Advance byte_pos to the start of the next character.
-            // The next character start is the smallest byte offset > byte_pos
-            // whose char index is ci + 1. Walk the byte_to_char map.
-            let mut next_pos = byte_pos + 1;
-            while next_pos < byte_to_char.len() && byte_to_char[next_pos] as usize == ci {
-                next_pos += 1;
+            if self.ranges.len() == before {
+                // No dictionary word starts here: single-character fallback.
+                self.ranges.push(pos..(pos + clen).min(len));
             }
-            byte_pos = next_pos;
+            pos += clen;
         }
     }
 }
@@ -949,5 +959,211 @@ mod tests {
             assert_eq!(t.text, *w);
             assert_eq!(&input[t.start..t.end], *w);
         }
+    }
+
+    // -- Parity with the reference (pre-optimisation) pipeline -----------------
+
+    /// Deterministic xorshift (no extra dev-dependency).
+    fn rng(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Random strings mixing dictionary words, OOV CJK (incl. Extension A/B),
+    /// ASCII, NUL, emoji and punctuation.
+    fn random_inputs(count: usize) -> Vec<String> {
+        let pieces = [
+            "我们",
+            "喜欢",
+            "北京",
+            "烤鸭",
+            "研究",
+            "生命",
+            "的",
+            "了",
+            "中华人民共和国",
+            "长江大桥",
+            "\u{3400}",
+            "\u{4DB5}",
+            "\u{20000}",
+            "\u{2A6D6}",
+            "\u{9FA5}",
+            "\u{9FFF}",
+            "鑫",
+            "龘",
+            "a",
+            "AT&T",
+            "B超",
+            "c#",
+            "\0",
+            "\u{1F600}",
+            "，",
+            "。",
+            " ",
+            "\n",
+            "é",
+            "ab\0c",
+            "囧",
+            "犇",
+            "垚",
+            "叒",
+            "叕",
+            "曌",
+            "嫑",
+        ];
+        let mut st = 0x2545_F491_4F6C_DD1D_u64;
+        (0..count)
+            .map(|_| {
+                let n = (rng(&mut st) % 40) as usize;
+                let mut s = String::new();
+                for _ in 0..n {
+                    s.push_str(pieces[(rng(&mut st) % pieces.len() as u64) as usize]);
+                }
+                s
+            })
+            .collect()
+    }
+
+    /// The fused right-to-left DAG + DP must pick exactly the route of
+    /// `build_dag` + `dp_route`, including bit-identical probabilities.
+    #[test]
+    fn best_route_matches_build_dag_dp_route() {
+        use dag::{Dag, build_dag, dp_route};
+        let dd = DictData::global();
+        let trie = dd.seg_trie();
+        let tables = SegTables::new(dd);
+        let mut dag = Dag::new();
+        let mut old_route = Vec::new();
+        let mut route = Route::default();
+        let mut inputs = random_inputs(3000);
+        inputs.push("我们喜欢北京烤鸭和上海小笼包也喜欢广州早茶".repeat(50));
+        for input in &inputs {
+            build_dag(input.as_bytes(), trie, &mut dag);
+            dp_route(&dag, dd.total_freq() as f64, &mut old_route);
+            let w = &tables.weights;
+            // Twice: the second pass reads cached weights.
+            for _ in 0..2 {
+                best_route(input, trie, |v| w.get(v), w.unknown(), &mut route);
+                assert_eq!(route.num_chars(), dag.num_chars(), "{input:?}");
+                for ci in 0..route.num_chars() {
+                    let (old_end, old_prob) = old_route[ci];
+                    let end = route.starts[route.next[ci] as usize];
+                    assert_eq!(end, old_end, "end of char {ci} in {input:?}");
+                    assert_eq!(
+                        route.prob[ci].to_bits(),
+                        old_prob.to_bits(),
+                        "prob of char {ci} in {input:?}"
+                    );
+                    assert_eq!(dag.byte_to_char[route.starts[ci] as usize] as usize, ci);
+                }
+            }
+        }
+    }
+
+    /// `viterbi_str` must reproduce `viterbi` on the same model.
+    #[test]
+    fn viterbi_str_matches_viterbi() {
+        use hmm::{HmmModel, viterbi};
+        let dd = DictData::global();
+        use hmm::HmmEmission;
+        let t = SegTables::new(dd);
+        let hmm_data = dd.hmm();
+        let tables = [
+            &hmm_data.emission_b,
+            &hmm_data.emission_m,
+            &hmm_data.emission_e,
+            &hmm_data.emission_s,
+        ];
+        let keys: Vec<Vec<u32>> = tables
+            .iter()
+            .map(|t| t.iter().map(|e| e.codepoint).collect())
+            .collect();
+        let values: Vec<Vec<f64>> = tables
+            .iter()
+            .map(|t| t.iter().map(|e| e.log_prob).collect())
+            .collect();
+        let emission = |state: usize| HmmEmission {
+            keys: &keys[state],
+            values: &values[state],
+        };
+        let emissions = [emission(0), emission(1), emission(2), emission(3)];
+        let flat = t.hmm_flat(hmm_data);
+        let mut flat_vecs: [Vec<f64>; NUM_STATES] = Default::default();
+        for (state, v) in flat_vecs.iter_mut().enumerate() {
+            *v = flat.iter().map(|row| row[state]).collect();
+        }
+        let old_model = HmmModel {
+            initial: &hmm_data.initial,
+            transition: &hmm_data.transition,
+            emission: &emissions,
+            flat_emit: Some(&flat_vecs),
+        };
+        let new_model = FastHmm {
+            initial: &hmm_data.initial,
+            transition: &hmm_data.transition,
+            flat,
+            emission: tables.map(|t| &t[..]),
+        };
+        let alphabet: Vec<char> = "我们喜欢北京烤鸭研究生命的了鑫龘囧犇垚叒叕曌嫑\u{3400}\u{4DB5}\u{20000}\u{2A6D6}\u{9FA5}\u{9FFF}a，"
+            .chars()
+            .collect();
+        let mut st = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut s1 = ViterbiScratch::new();
+        let mut s2 = ViterbiScratch::new();
+        for _ in 0..5000 {
+            let n = (rng(&mut st) % 30) as usize;
+            let chars: Vec<char> = (0..n)
+                .map(|_| alphabet[(rng(&mut st) % alphabet.len() as u64) as usize])
+                .collect();
+            let run: String = chars.iter().collect();
+            let offset = (rng(&mut st) % 100) as usize;
+            let mut expected = vec![0..0];
+            viterbi(&old_model, &chars, offset, &mut s1, &mut expected);
+            let mut got = vec![0..0];
+            viterbi_str(&new_model, &run, offset, &mut s2, &mut got);
+            assert_eq!(got, expected, "{run:?}");
+        }
+    }
+
+    /// Full mode emits every DAG edge of `build_dag`, in order.
+    #[test]
+    fn segment_full_matches_dag_edges() {
+        use dag::{Dag, build_dag, unpack_entry};
+        let dd = DictData::global();
+        let mut seg = Segmenter::new(dd);
+        let mut dag = Dag::new();
+        for input in random_inputs(1000) {
+            build_dag(input.as_bytes(), dd.seg_trie(), &mut dag);
+            let mut expected = Vec::new();
+            let mut byte_pos = 0usize;
+            for ci in 0..dag.num_chars() {
+                for &packed in dag.edges(ci) {
+                    expected.push(byte_pos..unpack_entry(packed).0 as usize);
+                }
+                let mut next_pos = byte_pos + 1;
+                while next_pos < dag.byte_to_char.len() && dag.byte_to_char[next_pos] as usize == ci
+                {
+                    next_pos += 1;
+                }
+                byte_pos = next_pos;
+            }
+            assert_eq!(
+                seg.segment(&input, SegmentMode::Full),
+                &expected[..],
+                "{input:?}"
+            );
+        }
+    }
+
+    /// Segmenters over the global dictionary share one set of tables.
+    #[test]
+    fn global_tables_are_shared() {
+        let dd = DictData::global();
+        let a = Segmenter::new(dd);
+        let b = Segmenter::new(dd);
+        assert!(matches!(a.tables, TablesRef::Global(_)));
+        assert!(core::ptr::eq(&*a.tables, &*b.tables));
     }
 }

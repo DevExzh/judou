@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+use crate::dict::HmmEmission as DictEmission;
+
 /// HMM states for Chinese word segmentation.
 /// B = Begin (first char of multi-char word)
 /// M = Middle (interior char of multi-char word)
@@ -82,6 +84,10 @@ pub struct ViterbiScratch {
     prob: Vec<[f64; NUM_STATES]>,
     prev: Vec<[usize; NUM_STATES]>,
     states: Vec<usize>,
+    /// Codepoints of the run being decoded (`viterbi_str`).
+    cps: Vec<u32>,
+    /// Back-pointers of `viterbi_str`, one byte per state.
+    prev_u8: Vec<[u8; NUM_STATES]>,
 }
 
 impl Default for ViterbiScratch {
@@ -97,6 +103,8 @@ impl ViterbiScratch {
             prob: Vec::new(),
             prev: Vec::new(),
             states: Vec::new(),
+            cps: Vec::new(),
+            prev_u8: Vec::new(),
         }
     }
 }
@@ -200,6 +208,141 @@ pub fn viterbi(
 
     // Convert state sequence to byte ranges.
     states_to_ranges(chars, &scratch.states, byte_offset_start, result);
+}
+
+/// Emission log-probabilities of all four states for one codepoint.
+pub(crate) type EmitRow = [f64; NUM_STATES];
+
+/// HMM tables in the layout used by [`viterbi_str`].
+pub(crate) struct FastHmm<'a> {
+    pub initial: &'a [f64; NUM_STATES],
+    pub transition: &'a [[f64; NUM_STATES]; NUM_STATES],
+    /// `flat[cp - CJK_BASE]` holds the four emission log-probabilities of a
+    /// CJK Unified Ideograph (length `CJK_TABLE_LEN`).
+    pub flat: &'a [EmitRow],
+    /// Per-state emission tables sorted by codepoint, binary-searched for
+    /// codepoints outside the flat range.
+    pub emission: [&'a [DictEmission]; NUM_STATES],
+}
+
+impl FastHmm<'_> {
+    #[inline(always)]
+    fn emit(&self, cp: u32) -> EmitRow {
+        let idx = cp.wrapping_sub(CJK_BASE) as usize;
+        if let Some(row) = self.flat.get(idx) {
+            *row
+        } else {
+            // Same search as `HmmEmission::get` over the same sorted keys.
+            let get =
+                |table: &[DictEmission]| match table.binary_search_by_key(&cp, |e| e.codepoint) {
+                    Ok(idx) => table[idx].log_prob,
+                    Err(_) => UNSEEN_EMISSION_PENALTY,
+                };
+            [
+                get(self.emission[B]),
+                get(self.emission[M]),
+                get(self.emission[E]),
+                get(self.emission[S]),
+            ]
+        }
+    }
+}
+
+/// Best of two predecessors with [`viterbi`]'s tie-breaking: candidates are
+/// tried in ascending state order with a strict `>` against an initial
+/// `(-inf, 0)`, so if neither beats `-inf` the back-pointer is `0`.
+#[inline(always)]
+fn best2(p0: usize, s0: f64, p1: usize, s1: f64) -> (f64, u8) {
+    let mut best = f64::NEG_INFINITY;
+    let mut prev = 0u8;
+    if s0 > best {
+        best = s0;
+        prev = p0 as u8;
+    }
+    if s1 > best {
+        best = s1;
+        prev = p1 as u8;
+    }
+    (best, prev)
+}
+
+/// [`viterbi`] over the characters of `run`, without materialising a
+/// `Vec<char>` and with one emission-table row per character.
+///
+/// Produces bit-identical scores (same additions in the same order) and
+/// therefore the same state sequence and ranges as [`viterbi`] with the
+/// equivalent [`HmmModel`].
+pub(crate) fn viterbi_str(
+    model: &FastHmm<'_>,
+    run: &str,
+    byte_offset_start: usize,
+    scratch: &mut ViterbiScratch,
+    result: &mut Vec<Range<usize>>,
+) {
+    scratch.cps.clear();
+    scratch.cps.extend(run.chars().map(|c| c as u32));
+    let cps = &scratch.cps[..];
+    let n = cps.len();
+    if n == 0 {
+        return;
+    }
+
+    scratch.prev_u8.clear();
+    scratch.prev_u8.resize(n, [0; NUM_STATES]);
+    let prev = &mut scratch.prev_u8[..];
+    let tr = model.transition;
+
+    let e0 = model.emit(cps[0]);
+    let mut p = [0.0f64; NUM_STATES];
+    for st in 0..NUM_STATES {
+        p[st] = model.initial[st] + e0[st];
+    }
+
+    for t in 1..n {
+        let em = model.emit(cps[t]);
+        // Legal predecessors, ascending: B <- {E, S}; M, E <- {B, M}; S <- {E, S}.
+        let (pb, bb) = best2(E, p[E] + tr[E][B] + em[B], S, p[S] + tr[S][B] + em[B]);
+        let (pm, bm) = best2(B, p[B] + tr[B][M] + em[M], M, p[M] + tr[M][M] + em[M]);
+        let (pe, be) = best2(B, p[B] + tr[B][E] + em[E], M, p[M] + tr[M][E] + em[E]);
+        let (ps, bs) = best2(E, p[E] + tr[E][S] + em[S], S, p[S] + tr[S][S] + em[S]);
+        p = [pb, pm, pe, ps];
+        prev[t] = [bb, bm, be, bs];
+    }
+
+    // Termination: valid final states are E and S.
+    let mut state = if p[S] > p[E] { S } else { E };
+
+    // Backtrace into `prev[t][0]` (no longer needed) to avoid another buffer.
+    for t in (0..n).rev() {
+        let before = prev[t][state] as usize;
+        prev[t][0] = state as u8;
+        state = before;
+    }
+
+    // Convert the state sequence to byte ranges (as `states_to_ranges`).
+    let mut byte_pos = byte_offset_start;
+    let mut word_start = byte_pos;
+    let mut last = S;
+    for (t, &cp) in cps.iter().enumerate() {
+        let ch_len = utf8_len(cp);
+        last = prev[t][0] as usize;
+        match last {
+            B => word_start = byte_pos,
+            M => {},
+            E => result.push(word_start..byte_pos + ch_len),
+            _ => result.push(byte_pos..byte_pos + ch_len),
+        }
+        byte_pos += ch_len;
+    }
+    if last == B || last == M {
+        result.push(word_start..byte_pos);
+    }
+}
+
+/// UTF-8 length of a valid scalar value.
+#[inline(always)]
+fn utf8_len(cp: u32) -> usize {
+    1 + (cp >= 0x80) as usize + (cp >= 0x800) as usize + (cp >= 0x1_0000) as usize
 }
 
 /// Convert a state sequence (B/M/E/S) into word-boundary byte ranges.
