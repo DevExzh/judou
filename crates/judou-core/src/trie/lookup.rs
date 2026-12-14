@@ -68,6 +68,7 @@ pub struct DATrie<'a> {
     base: &'a [i32],
     check: &'a [u32],
     vals: &'a [u8],
+    utf8_keys: bool,
 }
 
 impl<'a> DATrie<'a> {
@@ -82,6 +83,7 @@ impl<'a> DATrie<'a> {
             base: &[],
             check: &[],
             vals: &[],
+            utf8_keys: false,
         }
     }
 
@@ -143,6 +145,7 @@ impl<'a> DATrie<'a> {
                 base: &[],
                 check: &[],
                 vals: &data[vals_offset..],
+                utf8_keys: false,
             });
         }
 
@@ -169,7 +172,21 @@ impl<'a> DATrie<'a> {
             unsafe { core::slice::from_raw_parts(check_ptr as *const u32, num_states) };
         let vals = &data[vals_offset..];
 
-        Ok(Self { base, check, vals })
+        Ok(Self {
+            base,
+            check,
+            vals,
+            utf8_keys: false,
+        })
+    }
+
+    /// The baked dictionaries are built from strings. Public byte tries
+    /// can also store keys that end part way through a UTF-8 sequence.
+    pub(crate) fn from_utf8_bytes(data: &'a [u8]) -> Result<Self, TrieError> {
+        Ok(Self {
+            utf8_keys: true,
+            ..Self::from_bytes(data)?
+        })
     }
 
     // -- Core operations ------------------------------------------------------
@@ -253,75 +270,67 @@ impl<'a> DATrie<'a> {
             return None;
         }
 
-        let mut state: usize = 0;
-        let mut last_match: Option<(usize, &'a [u8])> = None;
-
-        // Check if the root itself is terminal (empty-string key).
-        if self.base[state] < 0 {
-            let vi = (-self.base[state] - 1) as usize;
-            last_match = Some((0, self.value_bytes(vi)));
-        } else {
-            // Check null-byte child at root.
-            let null_child = self.base[state] as isize;
-            if null_child >= 0
-                && (null_child as usize) < self.base.len()
-                && self.check[null_child as usize] == state as u32
-                && self.base[null_child as usize] < 0
-            {
-                let vi = (-self.base[null_child as usize] - 1) as usize;
-                last_match = Some((0, self.value_bytes(vi)));
+        let mut state = 0;
+        let mut pos = 0;
+        let mut last = None;
+        loop {
+            let base = self.base[state];
+            if base < 0 {
+                return Some((pos, self.value_bytes(!base as usize)));
             }
-        }
-
-        for (i, &byte) in input.iter().enumerate() {
-            // DATrie reserves byte 0x00 as the null-child terminal encoding
-            // for "internal terminal" states (Case 2 below: a stored key
-            // whose suffix is a proper prefix of another stored key). An
-            // input byte of 0x00 must never be consumed as a real
-            // transition, otherwise a user-supplied NUL could walk into a
-            // terminal slot and cause `last_match` to be overwritten with
-            // a semantically invalid longer match (a match length not
-            // corresponding to any actually-stored key).
-            //
-            // Callers that want to support arbitrary binary keys must
-            // escape 0x00 before insertion; the phrase/char tries used by
-            // pinyin only contain CJK UTF-8 keys which never include 0x00,
-            // so breaking at NUL is always correct for them. Preserve the
-            // last valid terminal (if any) by breaking before the NUL is
-            // consumed.
-            if byte == 0 {
+            if let Some(index) = self.internal_value(state, base as usize) {
+                last = Some((pos, index));
+            }
+            // A NUL would consume an internal terminal's virtual child.
+            if pos == input.len() || input[pos] == 0 {
                 break;
             }
-            let next = self.base[state] as isize + byte as isize;
-            if next < 0 || next as usize >= self.base.len() {
+            let Some(next) = self.advance(state, &input[pos..], &mut pos) else {
                 break;
-            }
-            let next = next as usize;
-            if self.check[next] != state as u32 {
-                break;
-            }
+            };
             state = next;
+        }
+        last.map(|(len, index)| (len, self.value_bytes(index)))
+    }
 
-            // Case 1: leaf terminal.
-            if self.base[state] < 0 {
-                let vi = (-self.base[state] - 1) as usize;
-                last_match = Some((i + 1, self.value_bytes(vi)));
-                break; // leaf -- no further transitions possible.
-            }
-
-            // Case 2: internal terminal via null-byte child.
-            let null_child = self.base[state] as isize;
-            if null_child >= 0
-                && (null_child as usize) < self.base.len()
-                && self.check[null_child as usize] == state as u32
-                && self.base[null_child as usize] < 0
-            {
-                let vi = (-self.base[null_child as usize] - 1) as usize;
-                last_match = Some((i + 1, self.value_bytes(vi)));
+    #[inline]
+    fn internal_value(&self, state: usize, child: usize) -> Option<usize> {
+        if self.check.get(child) == Some(&(state as u32)) {
+            let leaf = self.base[child];
+            if leaf < 0 {
+                return Some(!leaf as usize);
             }
         }
+        None
+    }
 
-        last_match
+    /// Walk a whole character before looking for a terminal. Use the
+    /// lead byte, since even a valid key can be followed by a stray
+    /// continuation byte in a caller's arbitrary byte slice.
+    #[inline]
+    fn advance(&self, mut state: usize, input: &[u8], pos: &mut usize) -> Option<usize> {
+        let step = |parent: usize, byte: u8| {
+            let next = (self.base[parent] as usize).wrapping_add(byte as usize);
+            (self.check.get(next) == Some(&(parent as u32))).then_some(next)
+        };
+        let first = input[0];
+        state = step(state, first)?;
+        if self.utf8_keys && first >= 0xc0 {
+            if (0xe0..0xf0).contains(&first) {
+                let [_, b, c, ..] = *input else { return None };
+                state = step(step(state, b)?, c)?;
+                *pos += 3;
+            } else {
+                let width = if first < 0xe0 { 2 } else { 4 };
+                for &byte in input.get(1..width)? {
+                    state = step(state, byte)?;
+                }
+                *pos += width;
+            }
+        } else {
+            *pos += 1;
+        }
+        Some(state)
     }
 
     // -- Value access helpers -------------------------------------------------
@@ -592,43 +601,22 @@ where
                 return None;
             }
 
-            let byte = self.input[self.pos];
-            let next = self.trie.base[self.state] as isize + byte as isize;
-            if next < 0 || next as usize >= self.trie.base.len() {
+            let Some(next) = self
+                .trie
+                .advance(self.state, &self.input[self.pos..], &mut self.pos)
+            else {
                 self.done = true;
                 return None;
-            }
-            let next = next as usize;
-            if self.trie.check[next] != self.state as u32 {
-                self.done = true;
-                return None;
-            }
-
+            };
             self.state = next;
-            self.pos += 1;
-
-            // Case 1: leaf terminal (base < 0).
-            if self.trie.base[self.state] < 0 {
-                let vi = (-self.trie.base[self.state] - 1) as usize;
-                let val = self.trie.value_bytes(vi);
-                self.done = true; // leaf -- no further transitions.
-                return Some((self.pos, val));
+            let base = self.trie.base[next];
+            if base < 0 {
+                self.done = true;
+                return Some((self.pos, self.trie.value_bytes(!base as usize)));
             }
-
-            // Case 2: internal terminal -- check for virtual null-byte child.
-            let null_child = self.trie.base[self.state] as isize; // base[state] + 0
-            if null_child >= 0
-                && (null_child as usize) < self.trie.base.len()
-                && self.trie.check[null_child as usize] == self.state as u32
-                && self.trie.base[null_child as usize] < 0
-            {
-                let vi = (-self.trie.base[null_child as usize] - 1) as usize;
-                let val = self.trie.value_bytes(vi);
-                // Do NOT set done -- there may be longer prefixes.
-                return Some((self.pos, val));
+            if let Some(index) = self.trie.internal_value(next, base as usize) {
+                return Some((self.pos, self.trie.value_bytes(index)));
             }
-
-            // Not a terminal at this position -- continue to next byte.
         }
     }
 }
@@ -887,6 +875,52 @@ mod tests {
             matches[0].1[3],
         ]);
         assert_eq!(num, 42);
+    }
+
+    #[test]
+    fn text_walk_matches_byte_walk_at_character_boundaries() {
+        use crate::trie::build::{build_datrie, serialize_trie};
+
+        let keys = ["", "a", "aé", "aé中", "aé中𠀀", "aé中𠀀b"];
+        let entries: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.as_bytes().to_vec(), vec![i as u8]))
+            .collect();
+        let blob = serialize_trie(&build_datrie(&entries));
+        let bytes = DATrie::from_bytes(&blob).unwrap();
+        let text = DATrie::from_utf8_bytes(&blob).unwrap();
+        let input = keys.last().unwrap().as_bytes();
+        for end in 0..=input.len() {
+            for suffix in [b"".as_slice(), b"\0", b"\x80", b"x"] {
+                let query = [&input[..end], suffix].concat();
+                assert_eq!(
+                    text.longest_prefix_match(&query),
+                    bytes.longest_prefix_match(&query)
+                );
+                assert!(
+                    text.common_prefix_iter(&query)
+                        .eq(bytes.common_prefix_iter(&query))
+                );
+            }
+        }
+        assert_eq!(text.longest_prefix_match(b"a\x80").unwrap().0, 1);
+        assert_eq!(text.longest_prefix_match(b"a\0").unwrap().0, 1);
+    }
+
+    #[test]
+    fn byte_walk_can_end_inside_a_character() {
+        use crate::trie::build::{build_datrie, serialize_trie};
+
+        let entries = [(vec![0xe4], vec![1]), ("中".as_bytes().to_vec(), vec![2])];
+        let blob = serialize_trie(&build_datrie(&entries));
+        let trie = DATrie::from_bytes(&blob).unwrap();
+        let lengths: Vec<_> = trie
+            .common_prefix_iter("中".as_bytes())
+            .map(|m| m.0)
+            .collect();
+        assert_eq!(lengths, [1, 3]);
+        assert_eq!(trie.longest_prefix_match(&[0xe4, 0x80]).unwrap().0, 1);
     }
 
     // -- get_value ------------------------------------------------------------
