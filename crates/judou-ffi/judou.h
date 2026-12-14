@@ -32,6 +32,24 @@ typedef struct JudouSegments JudouSegments;
 Judou *judou_new(void);
 
 /**
+ * Create a new `Judou` instance whose calls use at most `max_threads`
+ * threads on large inputs. `1` disables intra-call parallelism (no worker
+ * threads are ever created); `0` means every available core, like
+ * [`judou_new`]. Values above the number of available cores are clamped.
+ * The process-wide default can also be capped with the
+ * `JUDOU_MAX_THREADS` environment variable (read once). Output is
+ * identical for every setting.
+ *
+ * Worker threads, once created, stay parked for the life of the process
+ * and run this library's code: do not unload (`dlclose`) the library
+ * after using more than one thread.
+ *
+ * The caller owns the returned pointer and **must** free it with
+ * `judou_free`. Returns null on failure.
+ */
+Judou *judou_new_with_threads(uint32_t max_threads);
+
+/**
  * Free a `Judou` instance previously created with `judou_new`.
  *
  * Passing a null pointer is a safe no-op.

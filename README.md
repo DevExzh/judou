@@ -158,6 +158,20 @@ judou_pinyin_free(py);
 judou_free(ju);
 ```
 
+### Threads
+
+Large inputs (32 KiB and up) are segmented on several cores; the output is
+identical for every thread count. Worker threads are created on first use and
+then stay parked for the life of the process, shared by all instances (a call
+that finds them busy runs single-threaded). To limit them:
+
+- Rust: `Judou::new().with_max_threads(n)` (`1` = never use worker threads).
+- C: `judou_new_with_threads(n)` instead of `judou_new()`.
+- Process-wide: set `JUDOU_MAX_THREADS=n` before the first call.
+
+A forked child never uses the parent's workers. Do not unload (`dlclose`) the
+library once worker threads exist; cap threads at 1 if you need to.
+
 All returned pointers must be freed through their matching `judou_*_free` function. Null pointers are safe to pass to all free functions.
 
 ## WebAssembly
