@@ -6,7 +6,7 @@ use crate::simd;
 #[derive(Clone, Copy)]
 pub(super) struct Backend {
     pub(super) ascii_skip: fn(&[u8]) -> usize,
-    decode: fn(&str, &mut Vec<u32>),
+    decode_fn: fn(&str, &mut Vec<u32>),
     gather: unsafe fn(&[u32], &[u16], &mut [u16]),
 }
 
@@ -23,7 +23,7 @@ impl Backend {
         // Retain runtime dispatch to SSE, NEON, wasm SIMD or scalar.
         Self {
             ascii_skip: simd::ascii_skip,
-            decode: decode_scalar,
+            decode_fn: decode_scalar,
             gather: simd::pinyin_gather,
         }
     }
@@ -31,7 +31,7 @@ impl Backend {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) const SCALAR: Self = Self {
         ascii_skip: simd::scalar::ascii_skip,
-        decode: decode_scalar,
+        decode_fn: decode_scalar,
         gather: simd::scalar::pinyin_gather,
     };
 
@@ -44,7 +44,7 @@ impl Backend {
             // SAFETY: AVX2 was detected above.
             ascii_skip: |bytes| unsafe { simd::avx2::ascii_skip(bytes) },
             // SAFETY: AVX2 was detected above.
-            decode: |s, out| unsafe { decode_avx2(s, out) },
+            decode_fn: |s, out| unsafe { decode_avx2(s, out) },
             gather: simd::avx2::pinyin_gather,
         })
     }
@@ -58,7 +58,7 @@ impl Backend {
             // SAFETY: AVX-512BW was detected above.
             ascii_skip: |bytes| unsafe { simd::avx512bw::ascii_skip(bytes) },
             // Widen the gather but keep the eight-character UTF-8 decoder.
-            decode: Self::avx2().map_or(decode_scalar, |backend| backend.decode),
+            decode_fn: Self::avx2().map_or(decode_scalar, |backend| backend.decode_fn),
             gather: simd::avx512bw::pinyin_gather,
         })
     }
@@ -66,11 +66,7 @@ impl Backend {
     pub(super) fn decode(self, input: &str, out: &mut Vec<u32>) {
         out.clear();
         out.reserve(input.len() / 3);
-        if matches!(input.as_bytes().first(), Some(0xe0..=0xef)) {
-            (self.decode)(input, out);
-        } else {
-            decode_scalar(input, out);
-        }
+        (self.decode_fn)(input, out);
     }
 
     pub(super) fn gather(self, codepoints: &[u32], table: &[u16], out: &mut Vec<u16>) {
@@ -113,9 +109,15 @@ fn decode_avx2(input: &str, cps: &mut Vec<u32>) {
         // to avoid retrying the vector check for each mixed-width scalar.
         let lead = _mm256_and_si256(w, _mm256_set1_epi32(0xf0));
         if _mm256_movemask_epi8(_mm256_cmpeq_epi32(lead, _mm256_set1_epi32(0xe0))) != -1 {
-            let mut chars = rest.chars();
-            cps.extend(chars.by_ref().take(32).map(u32::from));
-            rest = chars.as_str();
+            // Decode up to eight blocks as one slice so mixed text pays
+            // neither a vector probe nor an iterator limit per character.
+            const MIXED_BATCH_BYTES: usize = 8 * 24;
+            let mut end = rest.len().min(MIXED_BATCH_BYTES);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            decode_scalar(&rest[..end], cps);
+            rest = &rest[end..];
             continue;
         }
         // 1110aaaa 10bbbbbb 10cccccc -> aaaabbbbbbcccccc
@@ -143,6 +145,12 @@ mod tests {
         let triples: String = (0x800..=0xffff).filter_map(char::from_u32).collect();
         backend.decode(&triples, &mut out);
         assert!(out.iter().copied().eq(triples.chars().map(u32::from)));
+        // Split the mixed-width fallback batch inside a four-byte scalar.
+        for n in 189..=192 {
+            let input = format!("{}🙂{}", "a".repeat(n), "好".repeat(16));
+            backend.decode(&input, &mut out);
+            assert!(out.iter().copied().eq(input.chars().map(u32::from)));
+        }
         for n in 0..=33 {
             let prefix = "中".repeat(n);
             for suffix in ["", "a", "é", "🙂", "𠀀好", "\0", " unaligned中国人"] {
