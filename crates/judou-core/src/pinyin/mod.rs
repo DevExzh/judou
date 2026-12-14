@@ -4,8 +4,11 @@
 //!
 //! All styles resolve phrase readings before applying sandhi and formatting.
 //! With the built-in dictionary, Traditional and mixed spellings participate
-//! in the same longest-phrase search (e.g. 銀行 and 银行). Explicit phrase
-//! readings take precedence over generated variants. Unmatched characters
+//! in the same longest-phrase search (e.g. 銀行 and 银行). Each position
+//! may use the literal character or its spelling from converting the whole
+//! phrase to Traditional. A converted character that also occurs in literal
+//! keys must support the phrase reading. Explicit phrase readings take
+//! precedence over generated variants. Unmatched characters
 //! keep their own defaults. Heteronyms expand each original character in
 //! dictionary order, consulting phrases only for missing readings.
 

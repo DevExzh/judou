@@ -441,7 +441,8 @@ struct PinyinPhrasesResult {
 
 fn build_pinyin_phrases(
     data_path: &Path,
-    ts: &ConvertResult,
+    st: &ConvertResult,
+    chars: &PinyinCharsResult,
     syllable_map: &HashMap<String, u16>,
 ) -> PinyinPhrasesResult {
     let phrases_path = data_path.join("pinyin/phrases.txt");
@@ -477,7 +478,8 @@ fn build_pinyin_phrases(
             .or_insert((offset, pinyin_str));
     }
 
-    let (entries, fold) = phrase_keys::build(data_path, &readings_by_key, ts);
+    let char_trie = lookup::DATrie::from_bytes(&chars.char_trie_bytes).unwrap();
+    let (entries, fold) = phrase_keys::build(&readings_by_key, st, &char_trie, syllable_map);
     let phrase_keys = entries.iter().map(|(k, _)| k.clone()).collect();
     let phrase_trie_bytes = bake_trie(&entries, Some(&phrase_data));
 
@@ -1848,6 +1850,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/trie/nodes.rs");
     println!("cargo:rerun-if-changed=src/convert/phrase_filter.rs");
     println!("cargo:rerun-if-changed=src/convert/encode.rs");
+    println!("cargo:rerun-if-changed=build/phrase_keys.rs");
+    println!("cargo:rerun-if-changed=src/pinyin/prefix.rs");
 
     // Load syllables first (needed by pinyin builders).
     let (syllables, syllable_map) = load_syllables(&data_path);
@@ -1857,7 +1861,7 @@ fn main() {
     let st = build_convert(&data_path, "st");
     let ts = build_convert(&data_path, "ts");
     let pinyin_chars = build_pinyin_chars(&data_path, &syllable_map);
-    let pinyin_phrases = build_pinyin_phrases(&data_path, &ts, &syllable_map);
+    let pinyin_phrases = build_pinyin_phrases(&data_path, &st, &pinyin_chars, &syllable_map);
     let hmm_blob = build_hmm(&data_path);
 
     // Generate the Rust source file.
