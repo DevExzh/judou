@@ -302,7 +302,9 @@ impl<'a> PipelineResult<'a> {
         self.converted.as_deref()
     }
 
-    /// Returns pinyin syllables if pinyin was requested. CJK syllables
+    /// Returns pinyin syllables if pinyin was requested. They are computed
+    /// from the original input (not the converted text) and equal
+    /// [`Judou::pinyin`](crate::Judou::pinyin) on that input. CJK syllables
     /// are `Cow::Borrowed` from the static dictionary blob; non-CJK
     /// output also borrows ASCII and common punctuation.
     pub fn pinyin(&self) -> Option<&[Cow<'static, str>]> {

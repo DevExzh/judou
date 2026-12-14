@@ -263,6 +263,15 @@ mod tests {
     }
 
     #[test]
+    fn standalone_reads_phrases_and_extension_chars() {
+        let conv = PinyinConverter::new(DictData::global());
+        assert_eq!(
+            conv.convert("银行㐀不 对", PinyinStyle::ToneMark),
+            ["yín", "háng", "qiū", "bú", " ", "duì"]
+        );
+    }
+
+    #[test]
     fn cached_and_uncached_defaults_resolve_identically() {
         let conv = PinyinConverter::new(DictData::global());
         let text: String = (super::CJK_BASE..CJK_LIMIT)
