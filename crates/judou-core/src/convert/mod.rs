@@ -1,9 +1,13 @@
 // crates/judou-core/src/convert/mod.rs
 
 pub mod chain;
+mod encode;
 mod kernel;
 mod phrase_filter;
 
+use encode::SLOW_PHRASE;
+#[cfg(test)]
+use encode::{SLOW_PLAIN, pack_char};
 use kernel::{BLOCK_CHARS, KernelFn};
 use phrase_filter::PhraseFilter;
 
@@ -18,10 +22,12 @@ use crate::dict::DictData;
 use crate::trie::DATrie;
 
 /// Sentinel: character has no conversion (identity mapping).
+#[cfg(test)]
 const IDENTITY: u32 = 0;
 /// Bit flag: character is phrase-dependent, needs trie slow path.
 /// Lower 21 bits encode the fallback codepoint (the character-level mapping
 /// to use when no phrase matches). 0 in the lower bits = identity fallback.
+#[cfg(test)]
 const PHRASE_FLAG: u32 = 0x8000_0000;
 /// First codepoint in the CJK Unified Ideographs block.
 const CJK_BASE: u32 = 0x4E00;
@@ -29,6 +35,7 @@ const CJK_BASE: u32 = 0x4E00;
 const TABLE_LEN: usize = 0x5200;
 
 /// Check whether a flat-table value is phrase-dependent.
+#[cfg(test)]
 #[inline]
 fn is_phrase_dependent(mapped: u32) -> bool {
     (mapped & PHRASE_FLAG) != 0
@@ -36,6 +43,7 @@ fn is_phrase_dependent(mapped: u32) -> bool {
 
 /// Extract the fallback codepoint from a phrase-dependent value.
 /// Returns 0 for identity (no character-level mapping).
+#[cfg(test)]
 #[inline]
 fn phrase_fallback_cp(mapped: u32) -> u32 {
     mapped & 0x001F_FFFF
@@ -75,11 +83,6 @@ struct EncodedTable {
     slow_out: Box<[u32]>,
 }
 
-/// Slow entry kind: phrase-dependent character.
-const SLOW_PHRASE: u32 = 0x01;
-/// Slow entry kind: character-level mapping only the scalar path can emit.
-const SLOW_PLAIN: u32 = 0x02;
-
 /// Whether a packed entry is a fast (3/4-byte output) entry.
 #[inline(always)]
 fn is_fast(packed: u32) -> bool {
@@ -88,45 +91,7 @@ fn is_fast(packed: u32) -> bool {
 
 impl EncodedTable {
     fn build(raw: &[u32; TABLE_LEN]) -> Self {
-        // One pass; most entries are identity, packed arithmetically (every
-        // codepoint in U+4E00..U+9FFF is a 3-byte character).
-        let mut entries = vec![0u32; TABLE_LEN];
-        let mut slow_out = Vec::new();
-        for (i, (&mapped, entry)) in raw.iter().zip(entries.iter_mut()).enumerate() {
-            let cp = CJK_BASE + i as u32;
-            let identity = (0xE0 | (cp >> 12))
-                | ((0x80 | ((cp >> 6) & 0x3F)) << 8)
-                | ((0x80 | (cp & 0x3F)) << 16);
-            let mut slow = |kind: u32, out: u32| {
-                let k = slow_out.len() as u32;
-                slow_out.push(out);
-                kind | (k << 8)
-            };
-            *entry = if is_phrase_dependent(mapped) {
-                // 0 or an invalid fallback means "the input character".
-                let fb_cp = phrase_fallback_cp(mapped);
-                let fb = if fb_cp == 0 {
-                    0
-                } else {
-                    char::from_u32(fb_cp).map_or(0, pack_char)
-                };
-                slow(SLOW_PHRASE, fb)
-            } else {
-                // An invalid mapping target falls back to the input character,
-                // exactly like the original `char::from_u32(mapped)` check.
-                match char::from_u32(mapped) {
-                    Some(out) if mapped != IDENTITY => {
-                        // The fast path only handles 3- and 4-byte outputs.
-                        if out.len_utf8() >= 3 {
-                            pack_char(out)
-                        } else {
-                            slow(SLOW_PLAIN, pack_char(out))
-                        }
-                    },
-                    _ => identity,
-                }
-            };
-        }
+        let (entries, slow_out) = encode::encode_table(raw);
         Self {
             entries: entries
                 .into_boxed_slice()
@@ -135,14 +100,6 @@ impl EncodedTable {
             slow_out: slow_out.into_boxed_slice(),
         }
     }
-}
-
-/// Pack the UTF-8 encoding of `ch` little-endian into a `u32`.
-#[inline]
-fn pack_char(ch: char) -> u32 {
-    let mut buf = [0u8; 4];
-    ch.encode_utf8(&mut buf);
-    u32::from_le_bytes(buf)
 }
 
 /// UTF-8 length of a packed entry, derived from its lead byte (the low byte).
@@ -161,9 +118,13 @@ fn packed_len(packed: u32) -> usize {
 /// `'static` table can never be freed, so its address is a stable key.
 static ENCODED_CACHE: [OnceLock<(usize, EncodedTable)>; 4] = [const { OnceLock::new() }; 4];
 
-/// An encoded table, either shared from [`ENCODED_CACHE`] or owned.
+/// An encoded table: shared for the process (baked at build time, or built
+/// once and cached), or owned by caller-supplied tables.
 enum Encoded {
-    Cached(&'static EncodedTable),
+    Shared {
+        entries: &'static [u32; TABLE_LEN],
+        slow_out: &'static [u32],
+    },
     Owned(EncodedTable),
 }
 
@@ -174,29 +135,100 @@ impl Encoded {
         for slot in &ENCODED_CACHE {
             let (k, table) = slot.get_or_init(|| (key, EncodedTable::build(raw)));
             if *k == key {
-                return Encoded::Cached(table);
+                return Encoded::Shared {
+                    entries: &table.entries,
+                    slow_out: &table.slow_out,
+                };
             }
         }
         Encoded::Owned(EncodedTable::build(raw))
     }
 
     #[inline]
-    fn table(&self) -> &EncodedTable {
+    fn entries(&self) -> &[u32; TABLE_LEN] {
         match self {
-            Encoded::Cached(t) => t,
-            Encoded::Owned(t) => t,
+            Encoded::Shared { entries, .. } => entries,
+            Encoded::Owned(t) => &t.entries,
         }
     }
 
     #[inline]
-    fn entries(&self) -> &[u32; TABLE_LEN] {
-        &self.table().entries
-    }
-
-    #[inline]
     fn slow_out(&self) -> &[u32] {
-        &self.table().slow_out
+        match self {
+            Encoded::Shared { slow_out, .. } => slow_out,
+            Encoded::Owned(t) => &t.slow_out,
+        }
     }
+}
+
+/// What the global dictionary's conversion needs beyond the dictionary
+/// itself, resolved once per process and direction: the encoded table (baked
+/// by `build.rs` under the `convert-accel` feature, else built here) and the
+/// validated phrase-walk filter (baked, `convert-accel` only).
+struct GlobalDirection {
+    entries: &'static [u32; TABLE_LEN],
+    slow_out: &'static [u32],
+    filter: Option<PhraseFilter<'static>>,
+}
+
+/// Index 0: T->S, index 1: S->T.
+static GLOBAL_DIRECTIONS: [OnceLock<GlobalDirection>; 2] = [const { OnceLock::new() }; 2];
+
+impl GlobalDirection {
+    /// `dict` must be the global dictionary.
+    fn get(dict: &'static DictData, direction: ConvertDirection) -> &'static Self {
+        let to_traditional = direction == ConvertDirection::ToTraditional;
+        let (slot, raw) = if to_traditional {
+            (&GLOBAL_DIRECTIONS[1], dict.st_char_table)
+        } else {
+            (&GLOBAL_DIRECTIONS[0], dict.ts_char_table)
+        };
+        slot.get_or_init(|| {
+            let baked = dict.baked_convert(to_traditional);
+            let filter = baked.and_then(|b| PhraseFilter::new(b.phrase_filter));
+            let (entries, slow_out) = baked
+                .and_then(|b| baked_encoded(b.entries, b.slow_out))
+                .unwrap_or_else(|| match Encoded::for_static(raw) {
+                    Encoded::Shared { entries, slow_out } => (entries, slow_out),
+                    // Only if the address cache is full: keep this one table
+                    // for the process lifetime, like the cache would.
+                    Encoded::Owned(t) => {
+                        let t: &'static EncodedTable = Box::leak(Box::new(t));
+                        (&*t.entries, &*t.slow_out)
+                    },
+                });
+            GlobalDirection {
+                entries,
+                slow_out,
+                filter,
+            }
+        })
+    }
+}
+
+/// View baked little-endian `u32` blobs as tables, without copying.
+///
+/// `None` (the caller then builds the table at runtime) on big-endian
+/// targets, or if a blob is misaligned or has the wrong size.
+fn baked_encoded(
+    entries: &'static [u8],
+    slow_out: &'static [u8],
+) -> Option<(&'static [u32; TABLE_LEN], &'static [u32])> {
+    fn as_u32s(bytes: &'static [u8]) -> Option<&'static [u32]> {
+        if cfg!(target_endian = "big")
+            || !bytes.len().is_multiple_of(4)
+            || bytes.as_ptr().align_offset(core::mem::align_of::<u32>()) != 0
+        {
+            return None;
+        }
+        // SAFETY: the pointer is aligned for u32 (checked above), the length
+        // is a whole number of u32s, every bit pattern is a valid u32, and
+        // the bytes are 'static and never mutated. On a little-endian target
+        // each value reads back as the little-endian value build.rs stored.
+        Some(unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<u32>(), bytes.len() / 4) })
+    }
+    let entries: &'static [u32; TABLE_LEN] = as_u32s(entries)?.try_into().ok()?;
+    Some((entries, as_u32s(slow_out)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -253,27 +285,35 @@ impl<'a> Tables<'a> {
     }
 
     fn for_direction(dict: &'a DictData, direction: ConvertDirection) -> Self {
-        let blobs = dict.phrase_filter_blobs();
-        let (mut tables, blob) = match direction {
+        let (flat_table, phrase_trie, string_table) = match direction {
             ConvertDirection::ToSimplified => (
-                Self::for_static(
-                    dict.ts_char_table,
-                    &dict.ts_phrase_trie,
-                    dict.ts_string_table,
-                ),
-                blobs.map(|(_, ts)| ts),
+                dict.ts_char_table,
+                &dict.ts_phrase_trie,
+                dict.ts_string_table,
             ),
             ConvertDirection::ToTraditional => (
-                Self::for_static(
-                    dict.st_char_table,
-                    &dict.st_phrase_trie,
-                    dict.st_string_table,
-                ),
-                blobs.map(|(st, _)| st),
+                dict.st_char_table,
+                &dict.st_phrase_trie,
+                dict.st_string_table,
             ),
         };
-        tables.filter = blob.and_then(PhraseFilter::new);
-        tables
+        let Some(global) = dict.as_global() else {
+            return Self::for_static(flat_table, phrase_trie, string_table);
+        };
+        // The baked tables and filter describe exactly the global dictionary;
+        // resolved once per process, so this path does no construction work.
+        let g = GlobalDirection::get(global, direction);
+        Self {
+            flat_table,
+            encoded: Encoded::Shared {
+                entries: g.entries,
+                slow_out: g.slow_out,
+            },
+            phrase_trie,
+            string_table,
+            simd: kernel::select(),
+            filter: g.filter,
+        }
     }
 
     /// Convert `input`, appending to `output`.
@@ -1231,6 +1271,41 @@ mod reference_parity {
         let mut out = String::new();
         assert!(conv.convert_fast_path(&long, &mut out));
         assert_eq!(out, "gé\u{20000}".repeat(40));
+    }
+
+    /// The tables the global path uses (baked by build.rs under
+    /// `convert-accel`) are identical to the runtime builder's output.
+    #[test]
+    fn global_encoded_tables_match_runtime_build() {
+        let dd = DictData::global();
+        for (direction, raw) in [
+            (ConvertDirection::ToSimplified, dd.ts_char_table),
+            (ConvertDirection::ToTraditional, dd.st_char_table),
+        ] {
+            let g = GlobalDirection::get(dd, direction);
+            let built = EncodedTable::build(raw);
+            assert_eq!(&g.entries[..], &built.entries[..], "{direction:?}");
+            assert_eq!(g.slow_out, &built.slow_out[..], "{direction:?}");
+            assert_eq!(
+                g.filter.is_some(),
+                cfg!(feature = "convert-accel"),
+                "{direction:?}"
+            );
+            if cfg!(all(feature = "convert-accel", target_endian = "little")) {
+                // Baked: borrowed from the binary, not from the runtime cache.
+                assert!(
+                    dd.baked_convert(direction == ConvertDirection::ToTraditional)
+                        .is_some()
+                );
+                assert_eq!(
+                    g.entries.as_ptr().cast::<u8>(),
+                    dd.baked_convert(direction == ConvertDirection::ToTraditional)
+                        .unwrap()
+                        .entries
+                        .as_ptr()
+                );
+            }
+        }
     }
 
     #[test]

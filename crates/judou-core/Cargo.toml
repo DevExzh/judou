@@ -35,7 +35,16 @@ proptest = "1"
 serde_json = "1"
 
 [features]
-default = []
+default = ["convert-accel"]
+# Embed data derived at build time for Traditional/Simplified conversion:
+# the UTF-8 pre-encoded char tables (2 x ~84 KB) and the exact phrase-walk
+# pre-filters (~137 KB), ~320 KB in all. With it the first conversion does no
+# table construction (fresh process: ~14/55 us for t2s/s2t instead of
+# ~83/139 us) and S->T walks the phrase trie far less often (~30% faster on
+# real text). Without it the tables are built on first use and phrase tries
+# are walked unfiltered; output is identical either way. Disable for
+# size-sensitive builds (the wasm crate does: +2.2% .wasm size).
+convert-accel = []
 serde = ["dep:serde"]
 # Expose explicit scalar and SIMD pinyin backends for parity tests.
 test-hooks = []

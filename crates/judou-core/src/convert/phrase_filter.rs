@@ -71,7 +71,7 @@ pub(crate) fn build_blob<'k>(keys: impl Iterator<Item = &'k [u8]> + Clone) -> Ve
 
 /// Table index of the first character of `key`, if it is a 3-byte
 /// character in U+4E00..U+9FFF.
-fn first_char_index(key: &[u8]) -> Option<usize> {
+pub(crate) fn first_char_index(key: &[u8]) -> Option<usize> {
     let [b0, b1, b2, ..] = *key else { return None };
     if b0 & 0xF0 != 0xE0 || b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
         return None;
@@ -143,16 +143,27 @@ mod tests {
 
     /// No false negatives: every phrase key of both shipped directions passes
     /// the baked filter, alone and followed by more text.
+    /// Filter blobs for both shipped directions: the baked ones (feature
+    /// `convert-accel`), else built here from the same key lists.
+    fn shipped_filters() -> [(Vec<u8>, &'static str); 2] {
+        let st_text = include_str!("../../../../data/convert/st_phrases.txt");
+        let ts_text = include_str!("../../../../data/convert/ts_phrases.txt");
+        let blob = |to_traditional: bool, text: &'static str| match DictData::global()
+            .baked_convert(to_traditional)
+        {
+            Some(b) => b.phrase_filter.to_vec(),
+            None => build_blob(keys(text).into_iter()),
+        };
+        [
+            (blob(true, st_text), st_text),
+            (blob(false, ts_text), ts_text),
+        ]
+    }
+
     #[test]
     fn every_shipped_phrase_key_passes_the_baked_filter() {
-        let (st, ts) = DictData::global()
-            .phrase_filter_blobs()
-            .expect("global dict has filters");
-        for (blob, text) in [
-            (st, include_str!("../../../../data/convert/st_phrases.txt")),
-            (ts, include_str!("../../../../data/convert/ts_phrases.txt")),
-        ] {
-            let filter = PhraseFilter::new(blob).expect("baked blob parses");
+        for (blob, text) in shipped_filters() {
+            let filter = PhraseFilter::new(&blob).expect("baked blob parses");
             let keys = keys(text);
             assert!(keys.len() > 200);
             let mut checked = 0;
@@ -177,8 +188,8 @@ mod tests {
     /// The filter actually filters: most random continuations are rejected.
     #[test]
     fn baked_s2t_filter_rejects_most_non_phrases() {
-        let (st, _) = DictData::global().phrase_filter_blobs().unwrap();
-        let filter = PhraseFilter::new(st).unwrap();
+        let [(st, _), _] = shipped_filters();
+        let filter = PhraseFilter::new(&st).unwrap();
         let mut rejected = 0;
         let total = 20_000u32;
         for i in 0..total {
@@ -193,6 +204,34 @@ mod tests {
             rejected += u32::from(!filter.may_match(idx, s.as_bytes()));
         }
         assert!(rejected > total * 8 / 10, "rejected {rejected} of {total}");
+    }
+
+    /// The shipped data has no key shorter than the 6-byte prefix, so the
+    /// "always walk" path is otherwise untested on real data: add such keys
+    /// to the real key list and check that every key still passes.
+    #[test]
+    fn real_keys_plus_short_keys_all_pass() {
+        let mut keys = keys(include_str!("../../../../data/convert/st_phrases.txt"));
+        let extra = [
+            "了".as_bytes(),
+            "干a".as_bytes(),
+            "发".as_bytes(),
+            "後x".as_bytes(),
+        ];
+        keys.extend(extra);
+        let blob = build_blob(keys.iter().copied());
+        let f = PhraseFilter::new(&blob).unwrap();
+        for key in &keys {
+            // Keys starting outside U+4E00..U+9FFF never start a walk.
+            let Some(idx) = first_char_index(key) else {
+                continue;
+            };
+            assert!(f.may_match(idx, key), "{:?}", std::str::from_utf8(key));
+        }
+        // A short key makes its first character walk whatever follows.
+        let idx = first_char_index("干".as_bytes()).unwrap();
+        assert!(f.may_match(idx, "干".as_bytes()));
+        assert!(f.may_match(idx, "干燥无比".as_bytes()));
     }
 
     #[test]
