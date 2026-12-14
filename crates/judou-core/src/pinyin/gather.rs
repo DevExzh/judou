@@ -7,7 +7,6 @@ use super::{
     output::{ASCII, Formatter, Output, passthrough},
     sandhi,
 };
-use crate::dict::DictData;
 use crate::pipeline::InputChunk;
 use std::borrow::Cow;
 
@@ -21,25 +20,22 @@ pub(crate) struct Scratch {
 /// matches still take precedence. Only long inputs pay the initial cost of
 /// walking the character trie for ~7,000 slots. Short inputs can reuse the
 /// table once it exists, or fall back to individual lookups.
-fn defaults<'a>(conv: &'a PinyinConverter<'_>, count: usize) -> &'a [u16] {
+fn defaults(conv: &PinyinConverter<'_>, count: usize) -> &'static [u16] {
     static DEFAULTS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
-    let dict = DictData::global();
-    // DictData has public fields. Never cache a caller's custom entries.
-    if !std::ptr::eq(conv.char_trie, dict.pinyin_char_trie())
-        || !std::ptr::eq(conv.flat_table, dict.pinyin_char_table())
-    {
-        return conv.flat_table;
+    let dict = conv.dict;
+    if !dict.is_global() {
+        return dict.pinyin_char_table;
     }
     if count < 16 * 1024 {
-        return DEFAULTS.get().map_or(conv.flat_table, Vec::as_slice);
+        return DEFAULTS.get().map_or(dict.pinyin_char_table, Vec::as_slice);
     }
     DEFAULTS.get_or_init(|| {
-        let mut table = conv.flat_table.to_vec();
+        let mut table = dict.pinyin_char_table.to_vec();
         for (off, idx) in table.iter_mut().enumerate() {
             if *idx == POLYPHONIC {
                 let ch = char::from_u32(CJK_BASE + off as u32).unwrap();
-                *idx = conv
-                    .char_trie
+                *idx = dict
+                    .pinyin_char_trie
                     .default_reading(ch)
                     .unwrap_or(SANDHI_SENTINEL);
             }
@@ -121,7 +117,8 @@ fn resolve<const PRESCAN: bool>(
     codepoints: &[u32],
     indices: &mut [u16],
 ) {
-    let starters = DictData::global().pinyin_phrase_starter_bitset();
+    let starters = conv.phrase_starters();
+    let dict = conv.dict;
     let mut pos = 0;
     let mut i = 0;
     while i < codepoints.len() {
@@ -132,7 +129,7 @@ fn resolve<const PRESCAN: bool>(
             indices[i] = if ch.is_ascii() || (PRESCAN && !(0x4000..CJK_BASE).contains(&cp)) {
                 SANDHI_SENTINEL
             } else {
-                conv.char_trie
+                dict.pinyin_char_trie
                     .default_reading(ch)
                     .unwrap_or(SANDHI_SENTINEL)
             };
@@ -146,12 +143,14 @@ fn resolve<const PRESCAN: bool>(
         // A match overwrites the gathered defaults, one index per char.
         // The pipeline must test the original polyphonic flag even
         // when the gathered default is already a concrete index.
-        if (!PRESCAN || conv.flat_table[off] == POLYPHONIC)
+        if (!PRESCAN || dict.pinyin_char_table[off] == POLYPHONIC)
             && starters[off / 64] & (1 << (off % 64)) != 0
-            && let Some((len, value)) = conv.phrase_trie.longest_prefix_match(&bytes[pos..])
+            && let Some((len, value)) = dict.pinyin_phrase_trie.longest_prefix_match(&bytes[pos..])
             && len > 3
             && len.is_multiple_of(3)
-            && let Some(raw) = conv.phrase_trie.phrase_pinyin_indices_bytes(value, len / 3)
+            && let Some(raw) = dict
+                .pinyin_phrase_trie
+                .phrase_pinyin_indices_bytes(value, len / 3)
             && raw.len() == len / 3 * 2
         {
             let pairs = raw.as_chunks::<2>().0;
@@ -163,8 +162,8 @@ fn resolve<const PRESCAN: bool>(
             continue;
         }
         if indices[i] == POLYPHONIC {
-            indices[i] = conv
-                .char_trie
+            indices[i] = dict
+                .pinyin_char_trie
                 .default_reading(char::from_u32(cp).unwrap())
                 .unwrap_or(SANDHI_SENTINEL);
         }
@@ -181,9 +180,9 @@ fn emit<T: Output>(
     opts: &PinyinOptions,
 ) -> Vec<T> {
     if opts.style != PinyinStyle::Plain {
-        sandhi::apply_tone_sandhi(codepoints, indices, DictData::global().syllable_tones());
+        sandhi::apply_tone_sandhi(codepoints, indices, conv.dict.syllable_tones());
     }
-    let format = Formatter::new(opts, conv.syllables);
+    let format = Formatter::new(opts, conv.dict);
     indices
         .iter()
         .zip(codepoints)
@@ -265,7 +264,6 @@ mod tests {
     }
 
     use crate::pinyin::{PinyinConverter, PinyinOptions, PinyinStyle};
-    use std::cell::RefCell;
 
     #[test]
     fn tonemark_is_borrowed_direct() {
@@ -335,7 +333,7 @@ mod tests {
             .filter_map(char::from_u32)
             .collect();
         let cps: Vec<_> = text.chars().map(u32::from).collect();
-        let mut uncached = conv.flat_table.to_vec();
+        let mut uncached = conv.dict.pinyin_char_table.to_vec();
         let mut cached = defaults(&conv, cps.len()).to_vec();
         assert_ne!(uncached, cached);
         resolve::<false>(&conv, text.as_bytes(), &cps, &mut uncached);
@@ -528,7 +526,7 @@ mod tests {
         }
 
         // The resolved indices must point to the same tone-mark entries.
-        let tonemark_table = pick_table(&opts);
+        let tonemark_table = pick_table(conv.dict, &opts);
         let scratch = conv.scratch.borrow();
         assert_eq!(got.len(), scratch.indices.len());
         for (s, &idx) in got.iter().zip(&scratch.indices) {
@@ -574,20 +572,9 @@ mod tests {
 
     #[test]
     fn disambiguate_falls_back_gracefully() {
-        use crate::trie::DATrie;
-        let empty_phrase = DATrie::empty();
-        let empty_char = DATrie::empty();
-        static SYLLABLES: &[&str] = &["zhong1"];
-        let conv = PinyinConverter {
-            flat_table: &[0u16; 0x5200],
-            phrase_trie: &empty_phrase,
-            char_trie: &empty_char,
-            syllables: SYLLABLES,
-            scratch: RefCell::new(Scratch::default()),
-            backend: Backend::SCALAR,
-        };
+        let conv = PinyinConverter::new(DictData::global());
         let mut indices = [POLYPHONIC];
-        resolve::<false>(&conv, "中".as_bytes(), &['中' as u32], &mut indices);
+        resolve::<false>(&conv, "兙".as_bytes(), &['兙' as u32], &mut indices);
         assert_eq!(indices, [SANDHI_SENTINEL]);
     }
 }

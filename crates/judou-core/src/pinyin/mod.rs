@@ -42,7 +42,6 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::dict::DictData;
-use crate::trie::DATrie;
 
 use gather::Scratch;
 
@@ -155,25 +154,32 @@ impl PinyinOptions {
 /// trie (slow path). The struct is cheap to construct — it borrows
 /// static data and reuses scratch space across conversions.
 pub struct PinyinConverter<'a> {
-    pub(super) flat_table: &'a [u16; 0x5200],
-    pub(super) phrase_trie: &'a DATrie<'static>,
-    pub(super) char_trie: &'a DATrie<'static>,
-    pub(super) syllables: &'static [&'static str],
+    dict: &'a DictData,
     pub(super) scratch: RefCell<Scratch>,
     backend: backend::Backend,
 }
 
 impl<'a> PinyinConverter<'a> {
     /// Create a pinyin converter from dictionary data.
+    ///
+    /// ToneMark reads from the supplied dictionary's syllable list.
+    /// The precomputed style and sandhi tables use the built-in syllable
+    /// indices, so custom tries should preserve that numbering.
     pub fn new(dict: &'a DictData) -> Self {
-        let syllables = dict.syllables();
         Self {
-            flat_table: dict.pinyin_char_table(),
-            phrase_trie: dict.pinyin_phrase_trie(),
-            char_trie: dict.pinyin_char_trie(),
-            syllables,
+            dict,
             scratch: RefCell::new(Scratch::default()),
             backend: backend::Backend::detect(),
+        }
+    }
+
+    /// Only the built-in trie is covered by the generated bitset. Allow
+    /// every CJK position when a caller supplies a different dictionary.
+    fn phrase_starters(&self) -> &'static [u64; crate::dict::CJK_TABLE_LEN / 64] {
+        if self.dict.is_global() {
+            self.dict.pinyin_phrase_starter_bitset()
+        } else {
+            &[u64::MAX; crate::dict::CJK_TABLE_LEN / 64]
         }
     }
 

@@ -4,15 +4,15 @@ use super::{
     CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions,
     output::{ASCII, Formatter, Output, passthrough},
 };
-use crate::dict::DictData;
 
 pub(super) fn convert<T: Output>(
     conv: &PinyinConverter<'_>,
     input: &str,
     opts: &PinyinOptions,
 ) -> Vec<Vec<T>> {
-    let format = Formatter::new(opts, conv.syllables);
-    let starters = DictData::global().pinyin_phrase_starter_bitset();
+    let dict = conv.dict;
+    let format = Formatter::new(opts, dict);
+    let starters = conv.phrase_starters();
     let mut result = Vec::with_capacity(input.chars().count());
     let bytes = input.as_bytes();
     for (pos, ch) in input.char_indices() {
@@ -23,8 +23,8 @@ pub(super) fn convert<T: Output>(
         let cp = ch as u32;
         let cjk = (CJK_BASE..CJK_LIMIT).contains(&cp);
         let off = cp.wrapping_sub(CJK_BASE) as usize;
-        if cjk && conv.flat_table[off] != POLYPHONIC {
-            result.push(vec![format.reading(conv.flat_table[off])]);
+        if cjk && dict.pinyin_char_table[off] != POLYPHONIC {
+            result.push(vec![format.reading(dict.pinyin_char_table[off])]);
             continue;
         }
 
@@ -32,9 +32,9 @@ pub(super) fn convert<T: Output>(
         // same length-prefixed LE indices as a phrase. Borrow that slice
         // directly, avoiding both a binary search and an intermediate row.
         let tail = &bytes[pos..];
-        if let Some(value) = conv.char_trie.exact_match(&tail[..ch.len_utf8()])
-            && let Some(indices) = conv
-                .char_trie
+        if let Some(value) = dict.pinyin_char_trie.exact_match(&tail[..ch.len_utf8()])
+            && let Some(indices) = dict
+                .pinyin_char_trie
                 .phrase_pinyin_indices_bytes(value, usize::MAX)
             && !indices.is_empty()
         {
@@ -50,7 +50,7 @@ pub(super) fn convert<T: Output>(
                     if styled {
                         format.reading(idx)
                     } else {
-                        T::from(conv.syllables[idx as usize])
+                        T::from(dict.syllables[idx as usize])
                     }
                 })
                 .collect();
@@ -59,8 +59,8 @@ pub(super) fn convert<T: Output>(
             // A phrase may supply a missing reading, but never consume
             // the following positions in heteronym mode.
             let reading = if starters[off / 64] & (1 << (off % 64)) != 0
-                && let Some((_, value)) = conv.phrase_trie.longest_prefix_match(tail)
-                && let Some(idx) = conv.phrase_trie.get_first_pinyin_index(value)
+                && let Some((_, value)) = dict.pinyin_phrase_trie.longest_prefix_match(tail)
+                && let Some(idx) = dict.pinyin_phrase_trie.get_first_pinyin_index(value)
             {
                 format.reading(idx)
             } else {
@@ -85,6 +85,7 @@ pub(super) fn convert<T: Output>(
 mod tests {
     use super::*;
     use crate::PinyinStyle;
+    use crate::dict::DictData;
     use std::borrow::Cow;
 
     #[test]

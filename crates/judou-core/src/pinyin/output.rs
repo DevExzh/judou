@@ -15,11 +15,12 @@ pub(super) struct Formatter<'a> {
 }
 
 impl<'a> Formatter<'a> {
-    pub(super) fn new(opts: &'a PinyinOptions, syllables: &'static [&'static str]) -> Self {
+    pub(super) fn new(opts: &'a PinyinOptions, dict: &crate::dict::DictData) -> Self {
+        let syllables = dict.syllables();
         let table = if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             Some(syllables)
         } else {
-            tables::pick_table_if_baked(opts)
+            tables::pick_table_if_baked(dict, opts)
         };
         Self {
             opts,

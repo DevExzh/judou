@@ -1852,7 +1852,7 @@ fn generate_dict_data_rs(
     }
 
     // Write syllable list.
-    writeln!(f, "const SYLLABLE_LIST: &[&str] = &[").unwrap();
+    writeln!(f, "pub(crate) const SYLLABLE_LIST: &[&str] = &[").unwrap();
     for s in syllables {
         writeln!(f, "    {:?},", s).unwrap();
     }

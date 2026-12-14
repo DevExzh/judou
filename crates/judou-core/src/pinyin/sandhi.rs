@@ -2,8 +2,6 @@
 
 use std::sync::OnceLock;
 
-use crate::dict::DictData;
-
 /// ASCII, punctuation and unknown readings have no tone.
 pub(crate) const ASCII_SENTINEL: u16 = u16::MAX;
 
@@ -20,7 +18,7 @@ struct Readings {
 fn readings() -> &'static Readings {
     static READINGS: OnceLock<Readings> = OnceLock::new();
     READINGS.get_or_init(|| {
-        let syllables = DictData::global().syllables();
+        let syllables = crate::dict::SYLLABLE_LIST;
         let index = |s: &str| {
             syllables
                 .iter()
@@ -89,6 +87,7 @@ fn is_counting_digit(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dict::DictData;
 
     fn idx(s: &str) -> u16 {
         DictData::global()
