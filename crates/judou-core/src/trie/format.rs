@@ -1,4 +1,40 @@
-//! On-disk constants shared by the build script and the library.
+//! Judou trie binary format
+//!
+//! All integers are little-endian. The 16-byte header holds the magic
+//! (u32), version (u16), reserved flags (u16), slot count (u32) and
+//! value count (u32). Version 1 stores separate base and check arrays.
+//! Version 2 stores eight bytes per slot in the following layout.
+//!
+//! A nonempty trie starts at cell 0. The first word holds the incoming
+//! label in bits 0..16, the child row shift in bits 16..21 and four flags
+//! in bits 28..32. The second word holds the child row's base cell index,
+//! or four value bytes for a leaf. A leaf has both LEAF and TERMINAL set.
+//! An internal terminal sets TERMINAL and stores its value in a separate
+//! cell at base - 1 with label 0 and LEAF | TERMINAL. This represents
+//! the v1 virtual NUL edge for exact and common-prefix walks. Longest
+//! prefix stops before NUL.
+//!
+//! Labels must be below FREE_LABEL, which marks empty cells. Labels
+//! 0..=255 denote bytes. Labels 256..LABEL_COUNT encode U+4000..=U+9FFF
+//! in code point order. BYTE disables folding for an entire row if any
+//! of its E4..E9 paths is incomplete or has invalid continuation bytes.
+//!
+//! Each parent owns a separate row. For n < 1024 children the initial
+//! width is the next power of two at least n + floor(n / 2), minimum 1.
+//! Larger rows have LABEL_COUNT slots and index directly by label.
+//! The stored shift is 16 - ceil(log2(width)), so the first probe is
+//! base + (label & (0xffff >> shift)). Collisions spill right without
+//! wrapping. Insertion sets MORE on every occupied slot it passes and
+//! extends the row as needed. A probe succeeds on a matching label and
+//! advances on a mismatch only if MORE is set. An empty slot or the
+//! final occupied slot in a chain therefore terminates a miss.
+//!
+//! Both versions end with the original value region, including four
+//! bytes per value in builder order, then any dictionary payload.
+//! Version 2 duplicates those four bytes in cells so walks avoid an
+//! extra load. Dropping the table (about 1.4 MB for segmentation) would
+//! change the public vals() and get_value(index) results and invalidate
+//! pinyin payload offsets measured from the start of this region.
 
 /// Judou trie magic, stored little-endian.
 pub const MAGIC: u32 = 0x4A44_4F55;
@@ -7,10 +43,6 @@ pub const VERSION: u16 = 2;
 /// Magic, version, flags, number of slots and number of values.
 pub const HEADER_SIZE: usize = 16;
 
-// Each v2 cell contains two little-endian words. The low 16 bits of
-// the first word identify the incoming edge. Bits 16..21 encode the
-// shift for this node's child table. The second word is the base of
-// that table, or the four value bytes themselves for a leaf.
 pub const CELL_SIZE: usize = 8;
 pub const TERMINAL: u32 = 1 << 31;
 pub const MORE: u32 = 1 << 30; // a colliding edge was placed further right

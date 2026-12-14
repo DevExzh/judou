@@ -21,6 +21,10 @@ include!("build/blobs.rs");
 mod build;
 #[path = "src/trie/format.rs"]
 mod format;
+// Reuse the production reader for the build-time round trip.
+#[allow(dead_code)]
+#[path = "src/trie/lookup.rs"]
+mod lookup;
 use build::{build_datrie, serialize_trie};
 use format::{HEADER_SIZE, MAGIC};
 
@@ -41,6 +45,36 @@ const PHRASE_FLAG: u32 = 0x8000_0000;
 fn data_dir() -> PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     Path::new(&manifest_dir).join("../../data")
+}
+
+/// Serialize a baked dictionary and verify every distinct key with the
+/// runtime reader. Pinyin values are offsets into a payload appended to
+/// the four-byte value table. The other dictionaries need no relocation.
+fn bake_trie(entries: &[(Vec<u8>, Vec<u8>)], payload: Option<&[u8]>) -> Vec<u8> {
+    let mut trie = build_datrie(entries);
+    let mut offset_base = 0;
+    if let Some(bytes) = payload {
+        offset_base = trie.num_values * 4;
+        for slot in trie.values.as_chunks_mut::<4>().0 {
+            *slot = (u32::from_le_bytes(*slot) + offset_base).to_le_bytes();
+        }
+        trie.values.extend_from_slice(bytes);
+    }
+
+    let blob = serialize_trie(&trie);
+    let reader = lookup::DATrie::from_bytes(&blob).expect("invalid serialized trie");
+    // Sorted duplicates use the first value, just as in build_datrie.
+    for group in entries.chunk_by(|a, b| a.0 == b.0) {
+        let (key, value) = &group[0];
+        let expected = u32::from_le_bytes(value.as_slice().try_into().unwrap()) + offset_base;
+        assert_eq!(
+            reader.exact_match(key),
+            Some(expected.to_le_bytes().as_slice()),
+            "trie round trip failed for {:?}",
+            String::from_utf8_lossy(key),
+        );
+    }
+    blob
 }
 
 // -- Segmentation trie -------------------------------------------------------
@@ -76,8 +110,7 @@ fn build_seg_trie(data_path: &Path) -> SegResult {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let max_key_bytes = entries.iter().map(|e| e.0.len()).max().unwrap_or(0);
 
-    let trie = build_datrie(&entries);
-    let trie_bytes = serialize_trie(&trie);
+    let trie_bytes = bake_trie(&entries, None);
 
     SegResult {
         trie_bytes,
@@ -182,8 +215,7 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let trie = build_datrie(&entries);
-    let phrase_trie_bytes = serialize_trie(&trie);
+    let phrase_trie_bytes = bake_trie(&entries, None);
 
     ConvertResult {
         char_table: char_table_bytes,
@@ -296,31 +328,7 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
 
     trie_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Build the char trie with phrase data embedded in the trie's value region.
-    // DATrie::get_phrase_pinyin reads from self.vals, so the phrase data must
-    // be appended after the normal 4-byte value slots.
-    let mut trie_data = build_datrie(&trie_entries);
-
-    // The trie values region already has num_values * 4 bytes of offset values.
-    // We need to adjust each offset by adding num_values * 4 (the size of the
-    // offset table that precedes the actual data in vals).
-    let offset_base = trie_data.num_values * 4;
-    // Fix up the stored offsets.
-    for i in 0..trie_data.num_values as usize {
-        let start = i * 4;
-        let old_offset = u32::from_le_bytes([
-            trie_data.values[start],
-            trie_data.values[start + 1],
-            trie_data.values[start + 2],
-            trie_data.values[start + 3],
-        ]);
-        let new_offset = old_offset + offset_base;
-        trie_data.values[start..start + 4].copy_from_slice(&new_offset.to_le_bytes());
-    }
-    // Append phrase_data to the values region.
-    trie_data.values.extend_from_slice(&phrase_data);
-
-    let char_trie_bytes = serialize_trie(&trie_data);
+    let char_trie_bytes = bake_trie(&trie_entries, Some(&phrase_data));
 
     // Serialize flat table as LE bytes.
     let mut char_table_bytes = Vec::with_capacity(CJK_TABLE_LEN * 2);
@@ -433,23 +441,7 @@ fn build_pinyin_phrases(
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Same approach as pinyin chars: embed phrase_data in trie's vals region.
-    let mut trie_data = build_datrie(&entries);
-    let offset_base = trie_data.num_values * 4;
-    for i in 0..trie_data.num_values as usize {
-        let start = i * 4;
-        let old_offset = u32::from_le_bytes([
-            trie_data.values[start],
-            trie_data.values[start + 1],
-            trie_data.values[start + 2],
-            trie_data.values[start + 3],
-        ]);
-        let new_offset = old_offset + offset_base;
-        trie_data.values[start..start + 4].copy_from_slice(&new_offset.to_le_bytes());
-    }
-    trie_data.values.extend_from_slice(&phrase_data);
-
-    let phrase_trie_bytes = serialize_trie(&trie_data);
+    let phrase_trie_bytes = bake_trie(&entries, Some(&phrase_data));
 
     PinyinPhrasesResult {
         phrase_trie_bytes,
@@ -1770,6 +1762,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/trie/build.rs");
     println!("cargo:rerun-if-changed=src/trie/format.rs");
+    println!("cargo:rerun-if-changed=src/trie/lookup.rs");
+    println!("cargo:rerun-if-changed=src/trie/nodes.rs");
 
     // Load syllables first (needed by pinyin builders).
     let (syllables, syllable_map) = load_syllables(&data_path);

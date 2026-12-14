@@ -330,7 +330,11 @@ impl<'a> Pack<'a> {
         } else {
             (row.len() + row.len() / 2).next_power_of_two()
         };
-        let meta = (16 - width.next_power_of_two().trailing_zeros()) << SHIFT;
+        debug_assert!(width >= row.len() && width <= LABEL_COUNT);
+        debug_assert!(width == LABEL_COUNT || width.is_power_of_two());
+        let shift = 16 - width.next_power_of_two().trailing_zeros();
+        debug_assert!(shift <= 16);
+        let meta = shift << SHIFT;
         let start = self.cells.len();
         self.cells[slot][0] |= meta;
         self.cells[slot][1] = u32::try_from(start).unwrap();
@@ -338,7 +342,10 @@ impl<'a> Pack<'a> {
         // Claim all siblings before recursion. Reuse the label column to
         // remember each child's final slot after resolving collisions.
         for (label, _) in &mut row {
-            let mut idx = start + bucket(*label, meta);
+            debug_assert!(*label < FREE_LABEL && (*label as usize) < LABEL_COUNT);
+            let offset = bucket(*label, meta);
+            debug_assert!(offset < width);
+            let mut idx = start + offset;
             while self.cells[idx][0] != FREE_LABEL {
                 self.cells[idx][0] |= MORE;
                 idx += 1;

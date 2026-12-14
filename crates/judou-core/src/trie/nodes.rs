@@ -1,8 +1,8 @@
 //! Zero-copy version 2 lookups. The builder guarantees the row layout,
 //! but all offsets are bounds checked even for caller-provided blobs.
 
+use super::super::format::*;
 use super::CommonPrefixIter;
-use crate::trie::format::*;
 
 pub(super) type Cell = [u8; CELL_SIZE];
 
