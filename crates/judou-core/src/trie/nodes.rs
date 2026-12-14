@@ -27,18 +27,8 @@ impl<'a> Nodes<'a> {
     }
 
     #[inline(always)]
-    fn step(&self, node: &Cell, input: &[u8], pos: &mut usize) -> Option<usize> {
-        let m = meta(node);
-        let base = u32::from_le_bytes(node[4..].try_into().unwrap()) as usize;
-        if base == 0 || m & LEAF != 0 {
-            return None;
-        }
+    fn label(input: &[u8], pos: &mut usize, m: u32) -> Option<u32> {
         let first = input[*pos];
-        // Preserve the v1 virtual NUL edge for exact and prefix iteration.
-        if first == 0 && m & TERMINAL != 0 {
-            *pos += 1;
-            return (base - 1 < self.0.len()).then_some(base - 1);
-        }
         let label = if (0xe4..=0xe9).contains(&first) && m & BYTE == 0 {
             let [_, b, c, ..] = input[*pos..] else {
                 return None;
@@ -52,6 +42,23 @@ impl<'a> Nodes<'a> {
             *pos += 1;
             first as u32
         };
+        Some(label)
+    }
+
+    #[inline(always)]
+    fn step(&self, node: &Cell, input: &[u8], pos: &mut usize) -> Option<usize> {
+        let m = meta(node);
+        let base = u32::from_le_bytes(node[4..].try_into().unwrap()) as usize;
+        if base == 0 || m & LEAF != 0 {
+            return None;
+        }
+        let first = input[*pos];
+        // Preserve the v1 virtual NUL edge for exact and prefix iteration.
+        if first == 0 && m & TERMINAL != 0 {
+            *pos += 1;
+            return (base - 1 < self.0.len()).then_some(base - 1);
+        }
+        let label = Self::label(input, pos, m)?;
         let offset = bucket(label, m);
         // A row owns all its slots. A mismatched label only requires
         // another probe if insertion displaced a sibling past this slot.
@@ -102,7 +109,30 @@ impl<'a> Nodes<'a> {
 
     #[inline(always)]
     pub(super) fn next(&self, it: &mut CommonPrefixIter<'a, '_>) -> Option<(usize, &'a [u8])> {
-        while !it.done && it.pos < it.input.len() {
+        if it.done || it.pos == it.input.len() {
+            return None;
+        }
+        // The segmentation root has base 1, no flags, and a direct
+        // row. Its first probe needs neither masking nor a collision
+        // loop. Compare both words, leaving other roots to step().
+        const DIRECT_SHIFT: u32 = 16 - LABEL_COUNT.next_power_of_two().trailing_zeros();
+        const DIRECT_ROOT: u64 = (1 << 32) | ((DIRECT_SHIFT as u64) << SHIFT);
+        if it.pos == 0 && u64::from_le_bytes(self.0[0]) == DIRECT_ROOT {
+            // A missing or incomplete first label exhausts the iterator.
+            it.done = true;
+            let label = Self::label(it.input, &mut it.pos, 0)?;
+            let next = 1 + label as usize;
+            let cell = self.0.get(next)?;
+            if meta(cell) & 0xffff != label {
+                return None;
+            }
+            it.done = false;
+            it.state = next;
+            if let Some(v) = self.value(cell) {
+                return Some((it.pos, v));
+            }
+        }
+        while it.pos < it.input.len() {
             let Some(next) = self.step(&self.0[it.state], it.input, &mut it.pos) else {
                 it.done = true;
                 return None;

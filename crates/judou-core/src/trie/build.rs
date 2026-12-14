@@ -531,10 +531,20 @@ mod tests {
             })
             .collect();
         entries.push(("𠀀".as_bytes().to_vec(), val_u32(0x20000)));
+        entries.insert(0, (b"ab".to_vec(), val_u32(1)));
         let blob = round_trip(&entries);
         let trie = DATrie::from_bytes(&blob).unwrap();
         for (key, value) in entries {
             assert_eq!(trie.exact_match(&key), Some(value.as_slice()));
+            assert!(
+                trie.common_prefix_iter(&key)
+                    .eq([(key.len(), value.as_slice())])
+            );
+        }
+        for miss in [b"xab".as_slice(), b"\xe4", b"\xe4ab", "字".as_bytes()] {
+            let mut iter = trie.common_prefix_iter(miss);
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
         }
         assert!(trie.exact_match("字".as_bytes()).is_none());
     }

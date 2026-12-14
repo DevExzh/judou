@@ -108,6 +108,24 @@ impl Legacy<'_> {
         }
         last
     }
+
+    // Pass the cursor by value so the inlined packed path need not
+    // spill the entire iterator for the out-of-line legacy call.
+    #[inline(never)]
+    fn next_legacy(
+        &self,
+        mut state: usize,
+        pos: usize,
+        input: &[u8],
+    ) -> Option<(usize, usize, usize)> {
+        for (i, &byte) in input[pos..].iter().enumerate() {
+            state = self.step(state, byte)?;
+            if let Some(index) = self.value_index(state) {
+                return Some((state, pos + i + 1, index));
+            }
+        }
+        None
+    }
 }
 
 /// A zero-copy trie backed by a binary blob from
@@ -568,27 +586,21 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         match &self.trie.states {
             States::Packed(cells) => Nodes(cells).next(self),
-            States::Legacy(legacy) => self.next_legacy(legacy),
-        }
-    }
-}
-
-impl<'a> CommonPrefixIter<'a, '_> {
-    #[inline(never)]
-    fn next_legacy(&mut self, legacy: &Legacy<'_>) -> Option<(usize, &'a [u8])> {
-        while !self.done && self.pos < self.input.len() {
-            let Some(next) = legacy.step(self.state, self.input[self.pos]) else {
-                self.done = true;
-                return None;
-            };
-            self.pos += 1;
-            self.state = next;
-            if let Some(index) = legacy.value_index(next) {
+            States::Legacy(legacy) => {
+                if self.done {
+                    return None;
+                }
+                let Some((next, end, index)) = legacy.next_legacy(self.state, self.pos, self.input)
+                else {
+                    self.done = true;
+                    return None;
+                };
+                self.state = next;
+                self.pos = end;
                 self.done = legacy.base[next] < 0;
-                return Some((self.pos, self.trie.value_bytes(index)));
-            }
+                Some((end, self.trie.value_bytes(index)))
+            },
         }
-        None
     }
 }
 
