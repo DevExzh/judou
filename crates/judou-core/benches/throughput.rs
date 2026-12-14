@@ -4,12 +4,30 @@
 //! pinyin, pipeline) and the four low-level SIMD scanner primitives.
 //!
 //! All benchmarks use 1 MB+ inputs to amortize dictionary initialisation.
+//!
+//! Most inputs (`cjk`, `mixed`, `ascii`, `cjk_punct`, `sandhi_heavy`) repeat
+//! a short seed, so the dictionary nodes they touch stay in L1/L2 and the
+//! numbers overstate running-text throughput by 2.5-4x. The `real*` benches
+//! (see [`bench_real`]) run on the deterministic non-repetitive corpus from
+//! `benches/support/corpus.rs` instead; prefer them when judging cache or
+//! memory-layout changes. Filters:
+//!
+//! * single-threaded real-text benches (safe to pin with `taskset`):
+//!   `'/real(_trad|_mixed)?$'` minus the parallel ones below, e.g.
+//!   `'(_serial/real|convert/.*/real|pinyin/.*/real|pipeline/full/real)'`
+//! * parallel real-text benches (spawn worker threads, do not pin to one
+//!   core): `'^segment/(dag|forward|reverse|bidirectional)/real$'`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 
+use judou_core::dict::DictData;
+use judou_core::segment::Segmenter;
 use judou_core::simd::{self, scalar};
 use judou_core::{Judou, PinyinStyle, SegmentMode};
+
+#[path = "support/corpus.rs"]
+mod corpus;
 
 // ---------------------------------------------------------------------------
 //  Input generation
@@ -422,6 +440,117 @@ fn bench_pinyin_ref_zero_alloc(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
+//  Non-repetitive real-text benches
+// ---------------------------------------------------------------------------
+
+const MODES: [(&str, SegmentMode); 4] = [
+    ("dag", SegmentMode::Dag),
+    ("forward", SegmentMode::Forward),
+    ("reverse", SegmentMode::Reverse),
+    ("bidirectional", SegmentMode::Bidirectional),
+];
+
+/// Benches on the 1 MiB `real` corpus (`corpus::real_text`): CJK words
+/// sampled by dictionary frequency, CJK punctuation, a newline every 400
+/// words. `real_trad` is the same text converted to Traditional Chinese,
+/// `real_mixed` the ASCII-mixed variant (`corpus::real_mixed_text`).
+///
+/// `segment/<mode>_serial/real` drives one [`Segmenter`] directly
+/// (single-threaded). `segment/<mode>/real` goes through
+/// [`Judou::segment`], which splits the input at sentence punctuation and
+/// newlines and segments the chunks on scoped worker threads.
+fn bench_real(c: &mut Criterion) {
+    let ju = Judou::new();
+    let real = corpus::real_text(corpus::TARGET_BYTES);
+    let real_trad = ju.to_traditional(&real);
+    let real_mixed = corpus::real_mixed_text(corpus::TARGET_BYTES);
+    let cjk = make_pure_cjk();
+    let mut seg = Segmenter::new(DictData::global());
+
+    let mut group = c.benchmark_group("segment");
+    group.throughput(Throughput::Bytes(real.len() as u64));
+    for (name, mode) in MODES {
+        group.bench_with_input(
+            BenchmarkId::new(format!("{name}_serial"), "real"),
+            &real,
+            |b, input| {
+                b.iter(|| seg.segment(input, mode).len());
+            },
+        );
+    }
+    for (name, mode) in MODES {
+        group.bench_with_input(BenchmarkId::new(name, "real"), &real, |b, input| {
+            b.iter(|| ju.segment(input, mode));
+        });
+    }
+    group.throughput(Throughput::Bytes(real_mixed.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("dag_serial", "real_mixed"),
+        &real_mixed,
+        |b, input| {
+            b.iter(|| seg.segment(input, SegmentMode::Dag).len());
+        },
+    );
+    group.finish();
+
+    let mut group = c.benchmark_group("convert");
+    group.throughput(Throughput::Bytes(real_trad.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("simplified", "real_trad"),
+        &real_trad,
+        |b, input| {
+            b.iter(|| ju.to_simplified(input));
+        },
+    );
+    group.throughput(Throughput::Bytes(real.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("traditional", "real"),
+        &real,
+        |b, input| {
+            b.iter(|| ju.to_traditional(input));
+        },
+    );
+    group.throughput(Throughput::Bytes(cjk.len() as u64));
+    group.bench_with_input(BenchmarkId::new("traditional", "cjk"), &cjk, |b, input| {
+        b.iter(|| ju.to_traditional(input));
+    });
+    group.finish();
+
+    let mut group = c.benchmark_group("pinyin");
+    group.throughput(Throughput::Bytes(real.len() as u64));
+    for (name, style) in [
+        ("plain", PinyinStyle::Plain),
+        ("tonemark", PinyinStyle::ToneMark),
+        ("tone_number", PinyinStyle::ToneNumber),
+    ] {
+        group.bench_with_input(BenchmarkId::new(name, "real"), &real, |b, input| {
+            b.iter(|| ju.pinyin(input, style));
+        });
+    }
+    group.bench_with_input(
+        BenchmarkId::new("heteronym_tonemark", "real"),
+        &real,
+        |b, input| {
+            b.iter(|| ju.pinyin_heteronym(input, PinyinStyle::ToneMark));
+        },
+    );
+    group.finish();
+
+    let mut group = c.benchmark_group("pipeline");
+    group.throughput(Throughput::Bytes(real.len() as u64));
+    group.bench_with_input(BenchmarkId::new("full", "real"), &real, |b, input| {
+        b.iter(|| {
+            ju.pipeline(input)
+                .segment(SegmentMode::Dag)
+                .to_simplified()
+                .pinyin(PinyinStyle::ToneMark)
+                .run()
+        });
+    });
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
 //  Criterion harness
 // ---------------------------------------------------------------------------
 
@@ -436,5 +565,6 @@ criterion_group!(
     bench_segment_threaded,
     bench_pinyin_all_styles,
     bench_pinyin_ref_zero_alloc,
+    bench_real,
 );
 criterion_main!(benches);
