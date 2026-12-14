@@ -75,7 +75,7 @@ pub(super) fn convert_with_backend<T: Output>(
 }
 
 fn resolve(conv: &PinyinConverter<'_>, bytes: &[u8], codepoints: &[u32], indices: &mut [u16]) {
-    let starters = conv.phrase_starters();
+    let phrases = super::phrase::Phrases::new(conv.dict, bytes);
     let dict = conv.dict;
     let mut pos = 0;
     let mut i = 0;
@@ -95,12 +95,10 @@ fn resolve(conv: &PinyinConverter<'_>, bytes: &[u8], codepoints: &[u32], indices
             continue;
         }
 
-        let off = (cp - CJK_BASE) as usize;
         // All phrase keys are sequences of three-byte CJK characters.
         // A match overwrites the gathered defaults, one index per char.
         // Phrases may start with a monophonic character (银行).
-        if starters[off / 64] & (1 << (off % 64)) != 0
-            && let Some((len, value)) = dict.pinyin_phrase_trie.longest_prefix_match(&bytes[pos..])
+        if let Some((len, value)) = phrases.longest(pos, codepoints[i..].iter().copied())
             && len > 3
             && len.is_multiple_of(3)
             && let Some(raw) = dict
@@ -237,7 +235,7 @@ mod tests {
         input.extend((0u8..128).map(char::from));
         for n in 0..=33 {
             input.push_str(&"好".repeat(n));
-            input.push_str("银行行长重庆不 对，看一看一二㐤𠀀🙂\0");
+            input.push_str("银行行长重庆銀行音樂頭发重慶不 对，看一看一二㐤𠀀🙂\0");
         }
         // Include every flat-table slot, including non-starter polyphones.
         input.extend((super::CJK_BASE..CJK_LIMIT).map(|cp| char::from_u32(cp).unwrap()));

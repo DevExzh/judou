@@ -35,6 +35,10 @@ mod phrase_filter;
 #[allow(dead_code)]
 #[path = "src/convert/encode.rs"]
 mod encode;
+#[path = "build/phrase_keys.rs"]
+mod phrase_keys;
+#[path = "src/pinyin/prefix.rs"]
+mod prefix;
 use format::{HEADER_SIZE, MAGIC};
 
 // ============================================================================
@@ -432,10 +436,12 @@ struct PinyinPhrasesResult {
     /// `write_phrase_starter_bitset` to emit the starter-bitset invariant
     /// (bit set iff a multi-char phrase starts at the given codepoint).
     phrase_keys: Vec<Vec<u8>>,
+    fold: Vec<u8>,
 }
 
 fn build_pinyin_phrases(
     data_path: &Path,
+    ts: &ConvertResult,
     syllable_map: &HashMap<String, u16>,
 ) -> PinyinPhrasesResult {
     let phrases_path = data_path.join("pinyin/phrases.txt");
@@ -443,9 +449,7 @@ fn build_pinyin_phrases(
         .unwrap_or_else(|e| panic!("cannot read {}: {}", phrases_path.display(), e));
 
     let mut phrase_data: Vec<u8> = Vec::new();
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut phrase_keys: Vec<Vec<u8>> = Vec::new();
-
+    let mut readings_by_key = std::collections::BTreeMap::new();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -468,19 +472,18 @@ fn build_pinyin_phrases(
             phrase_data.extend_from_slice(&idx.to_le_bytes());
         }
 
-        let key_bytes = phrase.as_bytes().to_vec();
-        phrase_keys.push(key_bytes.clone());
-        entries.push((key_bytes, offset.to_le_bytes().to_vec()));
+        readings_by_key.entry(phrase).or_insert(offset);
     }
 
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
+    let (entries, fold) = phrase_keys::build(data_path, &readings_by_key, ts);
+    let phrase_keys = entries.iter().map(|(k, _)| k.clone()).collect();
     let phrase_trie_bytes = bake_trie(&entries, Some(&phrase_data));
 
     PinyinPhrasesResult {
         phrase_trie_bytes,
         phrase_data,
         phrase_keys,
+        fold,
     }
 }
 
@@ -488,8 +491,8 @@ fn build_pinyin_phrases(
 //
 // Emit a 328-word (2,624-byte) bitset over the CJK block U+4E00..U+A000. For
 // each multi-character phrase key in the pinyin phrase trie, set the bit at
-// `(first_codepoint - CJK_BASE)`. The pinyin resolver uses this to skip
-// trie lookups for characters that cannot start a phrase.
+// `(first_codepoint - CJK_BASE)`. Exposed by DictData. The built-in resolver
+// uses a more selective filter over the first two characters.
 //
 // The build-time emitter here is the single source of truth; `dict/mod.rs`
 // just decodes.
@@ -1233,6 +1236,22 @@ fn generate_dict_data_rs(
     // 328 × u64 = 2,624 bytes. Bit `(cp - CJK_BASE)` is set iff the pinyin
     // phrase trie contains a multi-char phrase starting at codepoint `cp`.
     write_phrase_starter_bitset(out_dir, &pinyin_phrases.phrase_keys);
+    let mut filter = vec![0u8; prefix::PHRASE_BYTES];
+    for key in &pinyin_phrases.phrase_keys {
+        let phrase = std::str::from_utf8(key).unwrap();
+        assert!(
+            phrase
+                .chars()
+                .all(|c| (0x4e00..0xa000).contains(&(c as u32)))
+        );
+        let mut chars = phrase.chars();
+        let a = chars.next().unwrap() as u32;
+        let b = chars.next().unwrap() as u32;
+        let bit = prefix::bit(a, b);
+        filter[bit / 8] |= 1 << (bit % 8);
+    }
+    write_bin("pinyin_phrase_filter.bin", &filter);
+    write_bin("pinyin_fold.bin", &pinyin_phrases.fold);
 
     // -- Heteronym codepoint → syllable-index lookup tables -----------------
     //
@@ -1658,6 +1677,8 @@ const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
     "heteronym_indices.bin",
     // -- PHRASE_STARTER_BITSET (328 × u64 = 2,624 bytes) --------------------
     "pinyin_phrase_starter_bitset.bin",
+    "pinyin_phrase_filter.bin",
+    "pinyin_fold.bin",
 ];
 
 /// Non-pinyin-style output files covered by `verify_output` (pre-existing dict
@@ -1834,7 +1855,7 @@ fn main() {
     let st = build_convert(&data_path, "st");
     let ts = build_convert(&data_path, "ts");
     let pinyin_chars = build_pinyin_chars(&data_path, &syllable_map);
-    let pinyin_phrases = build_pinyin_phrases(&data_path, &syllable_map);
+    let pinyin_phrases = build_pinyin_phrases(&data_path, &ts, &syllable_map);
     let hmm_blob = build_hmm(&data_path);
 
     // Generate the Rust source file.

@@ -59,6 +59,11 @@ impl<'a> Nodes<'a> {
             return (base - 1 < self.0.len()).then_some(base - 1);
         }
         let label = Self::label(input, pos, m)?;
+        self.probe(base, m, label)
+    }
+
+    #[inline(always)]
+    fn probe(&self, base: usize, m: u32, label: u32) -> Option<usize> {
         let offset = bucket(label, m);
         // A row owns all its slots. A mismatched label only requires
         // another probe if insertion displaced a sibling past this slot.
@@ -102,6 +107,31 @@ impl<'a> Nodes<'a> {
                 break;
             };
             state = next;
+        }
+        let (end, node) = last?;
+        Some((end, self.value(node)?))
+    }
+
+    #[inline(always)]
+    pub(super) fn longest_cjk(&self, cps: impl Iterator<Item = u32>) -> Option<(usize, &'a [u8])> {
+        let mut node = &self.0[0];
+        let mut last = None;
+        for (i, cp) in cps.enumerate() {
+            if !(0x4000..0xa000).contains(&cp) {
+                break;
+            }
+            let label = cp - 0x4000 + 256;
+            let base = u32::from_le_bytes(node[4..].try_into().unwrap()) as usize;
+            let Some(next) = self.probe(base, meta(node), label) else {
+                break;
+            };
+            node = &self.0[next];
+            if meta(node) & TERMINAL != 0 {
+                last = Some((i + 1, node));
+                if meta(node) & LEAF != 0 {
+                    break;
+                }
+            }
         }
         let (end, node) = last?;
         Some((end, self.value(node)?))

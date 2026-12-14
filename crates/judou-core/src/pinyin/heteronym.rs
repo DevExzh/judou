@@ -12,7 +12,7 @@ pub(super) fn convert<T: Output>(
 ) -> Vec<Vec<T>> {
     let dict = conv.dict;
     let format = Formatter::new(opts, dict);
-    let starters = conv.phrase_starters();
+    let phrases = super::phrase::Phrases::new(dict, input.as_bytes());
     let mut result = Vec::with_capacity(input.chars().count());
     let bytes = input.as_bytes();
     for (pos, ch) in input.char_indices() {
@@ -58,8 +58,8 @@ pub(super) fn convert<T: Output>(
         } else if cjk {
             // A phrase may supply a missing reading, but never consume
             // the following positions in heteronym mode.
-            let reading = if starters[off / 64] & (1 << (off % 64)) != 0
-                && let Some((_, value)) = dict.pinyin_phrase_trie.longest_prefix_match(tail)
+            let reading = if let Some((_, value)) =
+                phrases.longest(pos, input[pos..].chars().map(u32::from))
                 && let Some(idx) = dict.pinyin_phrase_trie.get_first_pinyin_index(value)
             {
                 format.reading(idx)
