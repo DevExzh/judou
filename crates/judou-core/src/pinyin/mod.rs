@@ -160,7 +160,7 @@ pub struct PinyinConverter<'a> {
     pub(super) char_trie: &'a DATrie<'static>,
     pub(super) syllables: &'static [&'static str],
     pub(super) scratch: RefCell<Scratch>,
-    pub(super) backend: backend::Backend,
+    backend: backend::Backend,
 }
 
 impl<'a> PinyinConverter<'a> {

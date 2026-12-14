@@ -71,9 +71,7 @@ pub(super) fn convert_with_backend<T: Output>(
         codepoints,
         indices,
     } = &mut *scratch;
-    codepoints.clear();
-    codepoints.reserve(input.len() / 3);
-    codepoints.extend(input.chars().map(u32::from));
+    backend.decode(input, codepoints);
     backend.gather(codepoints, defaults(conv, codepoints.len()), indices);
     resolve::<false>(conv, bytes, codepoints, indices);
     emit(conv, codepoints, indices, opts)
@@ -282,7 +280,8 @@ mod tests {
     fn scalar_and_dispatched_styles_agree_at_mixed_boundaries() {
         use PinyinStyle::*;
         let conv = PinyinConverter::new(DictData::global());
-        let mut input: String = (0u8..128).map(char::from).collect();
+        let mut input = String::from("我们喜欢北京烤鸭");
+        input.extend((0u8..128).map(char::from));
         for n in 0..=33 {
             input.push_str(&"好".repeat(n));
             input.push_str("银行行长重庆不 对，看一看一二㐤𠀀🙂\0");
