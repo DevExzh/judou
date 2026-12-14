@@ -263,18 +263,6 @@ impl<'a> PinyinConverter<'a> {
     ) -> Vec<Vec<PinyinSyllable<'static>>> {
         heteronym::convert(self, input, opts)
     }
-
-    /// Convert using pre-scanned chunks (pipeline fusion path).
-    pub(crate) fn convert_prescan(
-        &self,
-        input: &str,
-        chunks: &[crate::pipeline::InputChunk],
-        codepoints: &[u32],
-        style: PinyinStyle,
-        word_boundaries: Option<&[core::ops::Range<usize>]>,
-    ) -> Vec<Cow<'static, str>> {
-        gather::convert_prescan(self, input, chunks, codepoints, style, word_boundaries)
-    }
 }
 
 // ---------------------------------------------------------------------------

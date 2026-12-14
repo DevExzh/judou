@@ -162,9 +162,9 @@ sandhi	pinyin_ref	Bopomofo	bafc4184318a1a8a n=882
 sandhi	pinyin	BopomofoFirst	9480d855f5460f2f n=882
 sandhi	pinyin_ref	BopomofoFirst	9480d855f5460f2f n=882
 sandhi	heteronym	ToneMark	022047d07f3bf98d n=882
-sandhi	pipeline_s	ToneMark	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=c1589552609508bf n=882
-sandhi	pipeline_t	ToneMark	seg=781b494732b5dc2d n=485 conv=239488a2786a61fc n=1 py=c1589552609508bf n=882
-sandhi	pipeline_none	ToneMark	seg=781b494732b5dc2d n=485 conv=af64724c8602eb6e n=1 py=c1589552609508bf n=882
+sandhi	pipeline_s	ToneMark	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=a24b09b17c3375ff n=882
+sandhi	pipeline_t	ToneMark	seg=781b494732b5dc2d n=485 conv=239488a2786a61fc n=1 py=a24b09b17c3375ff n=882
+sandhi	pipeline_none	ToneMark	seg=781b494732b5dc2d n=485 conv=af64724c8602eb6e n=1 py=a24b09b17c3375ff n=882
 long_phrases	segment	Dag	133b583ae7e58cd2 n=202
 long_phrases	segmenter_serial	Dag	0fd4dc857d62769c n=202
 long_phrases	segment	Forward	505a9215d1de189a n=240
@@ -203,9 +203,9 @@ long_phrases	pinyin_ref	Bopomofo	4b5195f1298e8f0b n=371
 long_phrases	pinyin	BopomofoFirst	f2c15d425db0ec68 n=371
 long_phrases	pinyin_ref	BopomofoFirst	f2c15d425db0ec68 n=371
 long_phrases	heteronym	ToneMark	c00ab0252767b001 n=371
-long_phrases	pipeline_s	ToneMark	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=d0db8d7b8d1bc50d n=371
-long_phrases	pipeline_t	ToneMark	seg=0fd4dc857d62769c n=202 conv=109ebee1f5baa66d n=1 py=d0db8d7b8d1bc50d n=371
-long_phrases	pipeline_none	ToneMark	seg=0fd4dc857d62769c n=202 conv=af64724c8602eb6e n=1 py=d0db8d7b8d1bc50d n=371
+long_phrases	pipeline_s	ToneMark	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=5de1efc6cbe92992 n=371
+long_phrases	pipeline_t	ToneMark	seg=0fd4dc857d62769c n=202 conv=109ebee1f5baa66d n=1 py=5de1efc6cbe92992 n=371
+long_phrases	pipeline_none	ToneMark	seg=0fd4dc857d62769c n=202 conv=af64724c8602eb6e n=1 py=5de1efc6cbe92992 n=371
 polyphone	segment	Dag	739b4d27f1e5b05f n=4005
 polyphone	segmenter_serial	Dag	e50f63569e467ddf n=4005
 polyphone	segment	Forward	f0fe65f44549902f n=4733
@@ -326,9 +326,9 @@ golden_fixture	pinyin_ref	Bopomofo	74cc87eee8397534 n=13703
 golden_fixture	pinyin	BopomofoFirst	f672d2cb1e80e370 n=13703
 golden_fixture	pinyin_ref	BopomofoFirst	f672d2cb1e80e370 n=13703
 golden_fixture	heteronym	ToneMark	5ebbf6b2e6002f1d n=13703
-golden_fixture	pipeline_s	ToneMark	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=05a77399c83e2809 n=13703
-golden_fixture	pipeline_t	ToneMark	seg=213fa51f54b8665e n=9824 conv=e3d003212fe986da n=1 py=05a77399c83e2809 n=13703
-golden_fixture	pipeline_none	ToneMark	seg=213fa51f54b8665e n=9824 conv=af64724c8602eb6e n=1 py=05a77399c83e2809 n=13703
+golden_fixture	pipeline_s	ToneMark	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=808b21c7dba3a681 n=13703
+golden_fixture	pipeline_t	ToneMark	seg=213fa51f54b8665e n=9824 conv=e3d003212fe986da n=1 py=808b21c7dba3a681 n=13703
+golden_fixture	pipeline_none	ToneMark	seg=213fa51f54b8665e n=9824 conv=af64724c8602eb6e n=1 py=808b21c7dba3a681 n=13703
 empty	segment	Dag	cbf29ce484222325 n=0
 empty	segmenter_serial	Dag	cbf29ce484222325 n=0
 empty	segment	Forward	cbf29ce484222325 n=0
@@ -490,9 +490,9 @@ edge	pinyin_ref	Bopomofo	47b0d12b3583cdba n=68
 edge	pinyin	BopomofoFirst	651482e2c1a48d95 n=68
 edge	pinyin_ref	BopomofoFirst	651482e2c1a48d95 n=68
 edge	heteronym	ToneMark	9982219b98c862ab n=68
-edge	pipeline_s	ToneMark	seg=ebc1e0a4c49ccff0 n=53 conv=1fa557857d437696 n=1 py=ede8210c52f5386f n=68
-edge	pipeline_t	ToneMark	seg=ebc1e0a4c49ccff0 n=53 conv=276d29694c77f633 n=1 py=ede8210c52f5386f n=68
-edge	pipeline_none	ToneMark	seg=ebc1e0a4c49ccff0 n=53 conv=af64724c8602eb6e n=1 py=ede8210c52f5386f n=68
+edge	pipeline_s	ToneMark	seg=ebc1e0a4c49ccff0 n=53 conv=1fa557857d437696 n=1 py=16d5a40ae91b5166 n=68
+edge	pipeline_t	ToneMark	seg=ebc1e0a4c49ccff0 n=53 conv=276d29694c77f633 n=1 py=16d5a40ae91b5166 n=68
+edge	pipeline_none	ToneMark	seg=ebc1e0a4c49ccff0 n=53 conv=af64724c8602eb6e n=1 py=16d5a40ae91b5166 n=68
 trad	segment	Dag	4248d8991fbfa8ea n=6488
 trad	segmenter_serial	Dag	57d281b8a2ab1efe n=6488
 trad	segment	Forward	55608356398ade28 n=9174
@@ -531,9 +531,9 @@ trad	pinyin_ref	Bopomofo	9f0fd66ad27a2565 n=10932
 trad	pinyin	BopomofoFirst	879593922f86ab43 n=10932
 trad	pinyin_ref	BopomofoFirst	879593922f86ab43 n=10932
 trad	heteronym	ToneMark	8a15093d34671773 n=10932
-trad	pipeline_s	ToneMark	seg=57d281b8a2ab1efe n=6488 conv=c4d2d40c10358401 n=1 py=b9706f0c99bc94bc n=10932
-trad	pipeline_t	ToneMark	seg=57d281b8a2ab1efe n=6488 conv=40e7cf89f7718499 n=1 py=b9706f0c99bc94bc n=10932
-trad	pipeline_none	ToneMark	seg=57d281b8a2ab1efe n=6488 conv=af64724c8602eb6e n=1 py=b9706f0c99bc94bc n=10932
+trad	pipeline_s	ToneMark	seg=57d281b8a2ab1efe n=6488 conv=c4d2d40c10358401 n=1 py=58d363ad986a39fb n=10932
+trad	pipeline_t	ToneMark	seg=57d281b8a2ab1efe n=6488 conv=40e7cf89f7718499 n=1 py=58d363ad986a39fb n=10932
+trad	pipeline_none	ToneMark	seg=57d281b8a2ab1efe n=6488 conv=af64724c8602eb6e n=1 py=58d363ad986a39fb n=10932
 real_mixed	segment	Dag	38b796dfd12b5770 n=11946
 real_mixed	segmenter_serial	Dag	67a11242da6b4b39 n=11946
 real_mixed	segment	Forward	d4d254038433e70b n=12121
@@ -572,9 +572,9 @@ real_mixed	pinyin_ref	Bopomofo	0311926c67157f2c n=15520
 real_mixed	pinyin	BopomofoFirst	efdcd54a17b61660 n=15520
 real_mixed	pinyin_ref	BopomofoFirst	efdcd54a17b61660 n=15520
 real_mixed	heteronym	ToneMark	b592fb74112db20a n=15520
-real_mixed	pipeline_s	ToneMark	seg=67a11242da6b4b39 n=11946 conv=0d6dd2d5d5a32f60 n=1 py=f9361652f5ce24b0 n=15520
-real_mixed	pipeline_t	ToneMark	seg=67a11242da6b4b39 n=11946 conv=91cab88a8af2a13c n=1 py=f9361652f5ce24b0 n=15520
-real_mixed	pipeline_none	ToneMark	seg=67a11242da6b4b39 n=11946 conv=af64724c8602eb6e n=1 py=f9361652f5ce24b0 n=15520
+real_mixed	pipeline_s	ToneMark	seg=67a11242da6b4b39 n=11946 conv=0d6dd2d5d5a32f60 n=1 py=12669dec3339db80 n=15520
+real_mixed	pipeline_t	ToneMark	seg=67a11242da6b4b39 n=11946 conv=91cab88a8af2a13c n=1 py=12669dec3339db80 n=15520
+real_mixed	pipeline_none	ToneMark	seg=67a11242da6b4b39 n=11946 conv=af64724c8602eb6e n=1 py=12669dec3339db80 n=15520
 real	segment	Dag	75777d7fc670a14a n=19261
 real	segmenter_serial	Dag	b86fd3fceceb9378 n=19261
 real	segment	Forward	f4b6c72315227125 n=20120
@@ -613,9 +613,9 @@ real	pinyin_ref	Bopomofo	688900fdf518d7ff n=32800
 real	pinyin	BopomofoFirst	1dbdf263dc36f1bb n=32800
 real	pinyin_ref	BopomofoFirst	1dbdf263dc36f1bb n=32800
 real	heteronym	ToneMark	5b4a2ae7b9272adf n=32800
-real	pipeline_s	ToneMark	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=79e08866597e200b n=32800
-real	pipeline_t	ToneMark	seg=b86fd3fceceb9378 n=19261 conv=7b46562e7ecc8839 n=1 py=79e08866597e200b n=32800
-real	pipeline_none	ToneMark	seg=b86fd3fceceb9378 n=19261 conv=af64724c8602eb6e n=1 py=79e08866597e200b n=32800
+real	pipeline_s	ToneMark	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=47938cfa4712599f n=32800
+real	pipeline_t	ToneMark	seg=b86fd3fceceb9378 n=19261 conv=7b46562e7ecc8839 n=1 py=47938cfa4712599f n=32800
+real	pipeline_none	ToneMark	seg=b86fd3fceceb9378 n=19261 conv=af64724c8602eb6e n=1 py=47938cfa4712599f n=32800
 rep	input	-	778ced27b705f72e n=1
 rep	heteronym	Plain	f6e6424771d4c4a5 n=1344
 rep	heteronym	ToneNumber	7a9c9d2640c30225 n=1344
@@ -794,21 +794,21 @@ sandhi	pinyin_with	ToneNumber+all_flags	257c225bdb99858a n=882
 sandhi	heteronym_with	ToneNumber+all_flags	79aa439c3836d32f n=882
 sandhi	pinyin_ref_with	FinalToneNumber+all_flags	acbd1f07b68858ca n=882
 sandhi	pinyin_ref_with	Initial+all_flags	807a6a0af5c4f82e n=882
-sandhi	pipeline_s	Plain	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=730b814bed49adb4 n=882
-sandhi	pipeline_s	ToneNumber	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=63ab2f30ca0e92a0 n=882
-sandhi	pipeline_s	ToneNumberInline	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=ef7af052579b2cb0 n=882
-sandhi	pipeline_s	Initial	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=437a8e8b583ddfce n=882
-sandhi	pipeline_s	FirstLetter	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=90ff46c0a7f6f9e2 n=882
-sandhi	pipeline_s	Final	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=1d4e8ae5de76bccb n=882
-sandhi	pipeline_s	FinalPlain	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=2d1e43fdb6de7dae n=882
-sandhi	pipeline_s	FinalToneNumber	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=733410aa08646988 n=882
-sandhi	pipeline_s	Bopomofo	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=2ddd5e1b75173d6d n=882
-sandhi	pipeline_s	BopomofoFirst	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=8952608d376eaf8c n=882
-sandhi	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=c1589552609508bf n=882
+sandhi	pipeline_s	Plain	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=dab92016e715d6b8 n=882
+sandhi	pipeline_s	ToneNumber	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=fae85b3126e5790c n=882
+sandhi	pipeline_s	ToneNumberInline	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=b1f134fe24b7c8fe n=882
+sandhi	pipeline_s	Initial	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=e48232e5a9f1b6b6 n=882
+sandhi	pipeline_s	FirstLetter	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=8e755ad415691f8a n=882
+sandhi	pipeline_s	Final	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=eb41512e0b91f8e9 n=882
+sandhi	pipeline_s	FinalPlain	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=5798c2e32f12ec06 n=882
+sandhi	pipeline_s	FinalToneNumber	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=f7a40213010762fc n=882
+sandhi	pipeline_s	Bopomofo	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=bafc4184318a1a8a n=882
+sandhi	pipeline_s	BopomofoFirst	seg=781b494732b5dc2d n=485 conv=34758796e3ce8303 n=1 py=9480d855f5460f2f n=882
+sandhi	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=a24b09b17c3375ff n=882
 sandhi	pipeline_convert_only	s	seg=cbf29ce484222325 n=0 conv=34758796e3ce8303 n=1 py=cbf29ce484222325 n=0
 sandhi	pipeline_convert_only	t	seg=cbf29ce484222325 n=0 conv=239488a2786a61fc n=1 py=cbf29ce484222325 n=0
-sandhi	pipeline_reverse_t	Plain	seg=981c36695af3c791 n=458 conv=239488a2786a61fc n=1 py=730b814bed49adb4 n=882
-sandhi	pipeline_cut_for_search	ToneNumber	seg=a6fb29f329ed07d4 n=507 conv=af64724c8602eb6e n=1 py=63ab2f30ca0e92a0 n=882
+sandhi	pipeline_reverse_t	Plain	seg=981c36695af3c791 n=458 conv=239488a2786a61fc n=1 py=dab92016e715d6b8 n=882
+sandhi	pipeline_cut_for_search	ToneNumber	seg=a6fb29f329ed07d4 n=507 conv=af64724c8602eb6e n=1 py=fae85b3126e5790c n=882
 sandhi	chain	s_t_s	34758796e3ce8303 n=1
 sandhi	chain	t_s_t	239488a2786a61fc n=1
 sandhi	chain	s_t_s_t	239488a2786a61fc n=1
@@ -851,21 +851,21 @@ long_phrases	pinyin_with	ToneNumber+all_flags	2fafb46d56dc2db8 n=371
 long_phrases	heteronym_with	ToneNumber+all_flags	c8d357a6f778ec5a n=371
 long_phrases	pinyin_ref_with	FinalToneNumber+all_flags	c02c016d71095f2f n=371
 long_phrases	pinyin_ref_with	Initial+all_flags	c574324d07efea0c n=371
-long_phrases	pipeline_s	Plain	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=ed4222a5ca37ca79 n=371
-long_phrases	pipeline_s	ToneNumber	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=a4550ce60fa1cd7e n=371
-long_phrases	pipeline_s	ToneNumberInline	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=26b8c5739c053745 n=371
-long_phrases	pipeline_s	Initial	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=7f8f7c0f5972ccd2 n=371
-long_phrases	pipeline_s	FirstLetter	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=d8c374e814e2df37 n=371
-long_phrases	pipeline_s	Final	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=873a6d5c61467097 n=371
+long_phrases	pipeline_s	Plain	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=c323e2bddc900e08 n=371
+long_phrases	pipeline_s	ToneNumber	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=c6f893676d09b691 n=371
+long_phrases	pipeline_s	ToneNumberInline	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=10d4117d390ca7ee n=371
+long_phrases	pipeline_s	Initial	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=760d9055b472ce75 n=371
+long_phrases	pipeline_s	FirstLetter	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=cb3185b3c9d3bf86 n=371
+long_phrases	pipeline_s	Final	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=032e7757486be6d3 n=371
 long_phrases	pipeline_s	FinalPlain	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=4b0d032d56bb4119 n=371
-long_phrases	pipeline_s	FinalToneNumber	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=90ce4c66802ec008 n=371
-long_phrases	pipeline_s	Bopomofo	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=de3e6ba417add2b6 n=371
-long_phrases	pipeline_s	BopomofoFirst	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=3d812e06b6a3201f n=371
-long_phrases	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=d0db8d7b8d1bc50d n=371
+long_phrases	pipeline_s	FinalToneNumber	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=8886dd282751bc20 n=371
+long_phrases	pipeline_s	Bopomofo	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=4b5195f1298e8f0b n=371
+long_phrases	pipeline_s	BopomofoFirst	seg=0fd4dc857d62769c n=202 conv=1f0ad1bca7cc635f n=1 py=f2c15d425db0ec68 n=371
+long_phrases	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=5de1efc6cbe92992 n=371
 long_phrases	pipeline_convert_only	s	seg=cbf29ce484222325 n=0 conv=1f0ad1bca7cc635f n=1 py=cbf29ce484222325 n=0
 long_phrases	pipeline_convert_only	t	seg=cbf29ce484222325 n=0 conv=109ebee1f5baa66d n=1 py=cbf29ce484222325 n=0
-long_phrases	pipeline_reverse_t	Plain	seg=8af276b21a3c49f4 n=242 conv=109ebee1f5baa66d n=1 py=ed4222a5ca37ca79 n=371
-long_phrases	pipeline_cut_for_search	ToneNumber	seg=0ce57d6c99f7ba6d n=247 conv=af64724c8602eb6e n=1 py=a4550ce60fa1cd7e n=371
+long_phrases	pipeline_reverse_t	Plain	seg=8af276b21a3c49f4 n=242 conv=109ebee1f5baa66d n=1 py=c323e2bddc900e08 n=371
+long_phrases	pipeline_cut_for_search	ToneNumber	seg=0ce57d6c99f7ba6d n=247 conv=af64724c8602eb6e n=1 py=c6f893676d09b691 n=371
 long_phrases	chain	s_t_s	1f0ad1bca7cc635f n=1
 long_phrases	chain	t_s_t	109ebee1f5baa66d n=1
 long_phrases	chain	s_t_s_t	109ebee1f5baa66d n=1
@@ -1012,21 +1012,21 @@ golden_fixture	pinyin_with	ToneNumber+all_flags	0de2026667b7bf3d n=13703
 golden_fixture	heteronym_with	ToneNumber+all_flags	c113ab961ec59bda n=13703
 golden_fixture	pinyin_ref_with	FinalToneNumber+all_flags	b9333542a65b6cfe n=13703
 golden_fixture	pinyin_ref_with	Initial+all_flags	135e43110d9cb0ff n=13703
-golden_fixture	pipeline_s	Plain	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=bc810c9c7e953459 n=13703
-golden_fixture	pipeline_s	ToneNumber	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=60ab12b36c94f260 n=13703
-golden_fixture	pipeline_s	ToneNumberInline	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=f2f9fb0120dba92e n=13703
-golden_fixture	pipeline_s	Initial	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=0e6b2de034555411 n=13703
-golden_fixture	pipeline_s	FirstLetter	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=c765000d5b95232d n=13703
-golden_fixture	pipeline_s	Final	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=0a22657bcdc83760 n=13703
-golden_fixture	pipeline_s	FinalPlain	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=d2206ee7c05d6d7a n=13703
-golden_fixture	pipeline_s	FinalToneNumber	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=fd0168cd1eca5a73 n=13703
-golden_fixture	pipeline_s	Bopomofo	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=d3ab13225a52fd58 n=13703
-golden_fixture	pipeline_s	BopomofoFirst	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=0d390ab003096e1f n=13703
-golden_fixture	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=05a77399c83e2809 n=13703
+golden_fixture	pipeline_s	Plain	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=285f1be291ffea22 n=13703
+golden_fixture	pipeline_s	ToneNumber	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=1e4a3971365acf9b n=13703
+golden_fixture	pipeline_s	ToneNumberInline	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=ab85513fcb5687a9 n=13703
+golden_fixture	pipeline_s	Initial	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=3bf02c83eeb8148d n=13703
+golden_fixture	pipeline_s	FirstLetter	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=fa248099dd8fd421 n=13703
+golden_fixture	pipeline_s	Final	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=2f62098cc01bf5d0 n=13703
+golden_fixture	pipeline_s	FinalPlain	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=f3253615ccd29def n=13703
+golden_fixture	pipeline_s	FinalToneNumber	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=d7e84b882e8dae52 n=13703
+golden_fixture	pipeline_s	Bopomofo	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=74cc87eee8397534 n=13703
+golden_fixture	pipeline_s	BopomofoFirst	seg=213fa51f54b8665e n=9824 conv=e49e82b529a61767 n=1 py=f672d2cb1e80e370 n=13703
+golden_fixture	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=808b21c7dba3a681 n=13703
 golden_fixture	pipeline_convert_only	s	seg=cbf29ce484222325 n=0 conv=e49e82b529a61767 n=1 py=cbf29ce484222325 n=0
 golden_fixture	pipeline_convert_only	t	seg=cbf29ce484222325 n=0 conv=e3d003212fe986da n=1 py=cbf29ce484222325 n=0
-golden_fixture	pipeline_reverse_t	Plain	seg=fd3017b45769365e n=10344 conv=e3d003212fe986da n=1 py=bc810c9c7e953459 n=13703
-golden_fixture	pipeline_cut_for_search	ToneNumber	seg=b37fefeac8cc5650 n=10818 conv=af64724c8602eb6e n=1 py=60ab12b36c94f260 n=13703
+golden_fixture	pipeline_reverse_t	Plain	seg=fd3017b45769365e n=10344 conv=e3d003212fe986da n=1 py=285f1be291ffea22 n=13703
+golden_fixture	pipeline_cut_for_search	ToneNumber	seg=b37fefeac8cc5650 n=10818 conv=af64724c8602eb6e n=1 py=1e4a3971365acf9b n=13703
 golden_fixture	chain	s_t_s	e49e82b529a61767 n=1
 golden_fixture	chain	t_s_t	7753ef889c25a17e n=1
 golden_fixture	chain	s_t_s_t	7753ef889c25a17e n=1
@@ -1210,11 +1210,11 @@ edge	pinyin_with	ToneNumber+all_flags	ee6bcdc4fd36ac2a n=68
 edge	heteronym_with	ToneNumber+all_flags	3f982e4e8fe64b4f n=68
 edge	pinyin_ref_with	FinalToneNumber+all_flags	73e8dae6ec9a73f4 n=68
 edge	pinyin_ref_with	Initial+all_flags	a789f114089e7515 n=68
-edge	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=ede8210c52f5386f n=68
+edge	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=16d5a40ae91b5166 n=68
 edge	pipeline_convert_only	s	seg=cbf29ce484222325 n=0 conv=1fa557857d437696 n=1 py=cbf29ce484222325 n=0
 edge	pipeline_convert_only	t	seg=cbf29ce484222325 n=0 conv=276d29694c77f633 n=1 py=cbf29ce484222325 n=0
-edge	pipeline_reverse_t	Plain	seg=896e43f5124f4cd0 n=59 conv=276d29694c77f633 n=1 py=8f95ff69f5bfde96 n=68
-edge	pipeline_cut_for_search	ToneNumber	seg=139571f2286d6d2e n=54 conv=af64724c8602eb6e n=1 py=226839eff54e73e8 n=68
+edge	pipeline_reverse_t	Plain	seg=896e43f5124f4cd0 n=59 conv=276d29694c77f633 n=1 py=d9a7820ca72ca455 n=68
+edge	pipeline_cut_for_search	ToneNumber	seg=139571f2286d6d2e n=54 conv=af64724c8602eb6e n=1 py=ee6bcdc4fd36ac2a n=68
 edge	chain	s_t_s	1fa557857d437696 n=1
 edge	chain	t_s_t	276d29694c77f633 n=1
 edge	chain	s_t_s_t	276d29694c77f633 n=1
@@ -1257,11 +1257,11 @@ trad	pinyin_with	ToneNumber+all_flags	2c9c27e6b00fd9d9 n=10932
 trad	heteronym_with	ToneNumber+all_flags	aee913dd498463d4 n=10932
 trad	pinyin_ref_with	FinalToneNumber+all_flags	c0158d3f00870fec n=10932
 trad	pinyin_ref_with	Initial+all_flags	9f41ca5af4cb4d4d n=10932
-trad	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=b9706f0c99bc94bc n=10932
+trad	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=58d363ad986a39fb n=10932
 trad	pipeline_convert_only	s	seg=cbf29ce484222325 n=0 conv=c4d2d40c10358401 n=1 py=cbf29ce484222325 n=0
 trad	pipeline_convert_only	t	seg=cbf29ce484222325 n=0 conv=40e7cf89f7718499 n=1 py=cbf29ce484222325 n=0
-trad	pipeline_reverse_t	Plain	seg=4278d1a969d649fe n=9173 conv=40e7cf89f7718499 n=1 py=652fba294239043b n=10932
-trad	pipeline_cut_for_search	ToneNumber	seg=8204cf1c4c212bdb n=6695 conv=af64724c8602eb6e n=1 py=3b4885a4d8a8c6b5 n=10932
+trad	pipeline_reverse_t	Plain	seg=4278d1a969d649fe n=9173 conv=40e7cf89f7718499 n=1 py=d268ab22e1c85640 n=10932
+trad	pipeline_cut_for_search	ToneNumber	seg=8204cf1c4c212bdb n=6695 conv=af64724c8602eb6e n=1 py=ffd897b03f63df92 n=10932
 trad	chain	s_t_s	c4d2d40c10358401 n=1
 trad	chain	t_s_t	ff6c09cb32a74892 n=1
 trad	chain	s_t_s_t	ff6c09cb32a74892 n=1
@@ -1304,11 +1304,11 @@ real_mixed	pinyin_with	ToneNumber+all_flags	034b70eea7b2bc12 n=15520
 real_mixed	heteronym_with	ToneNumber+all_flags	0bf284395dbd5930 n=15520
 real_mixed	pinyin_ref_with	FinalToneNumber+all_flags	fc26c947f47743c7 n=15520
 real_mixed	pinyin_ref_with	Initial+all_flags	064601ba81344171 n=15520
-real_mixed	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=f9361652f5ce24b0 n=15520
+real_mixed	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=12669dec3339db80 n=15520
 real_mixed	pipeline_convert_only	s	seg=cbf29ce484222325 n=0 conv=0d6dd2d5d5a32f60 n=1 py=cbf29ce484222325 n=0
 real_mixed	pipeline_convert_only	t	seg=cbf29ce484222325 n=0 conv=91cab88a8af2a13c n=1 py=cbf29ce484222325 n=0
-real_mixed	pipeline_reverse_t	Plain	seg=7b1a578c12d061c1 n=12122 conv=91cab88a8af2a13c n=1 py=df2fd1169ab1c47b n=15520
-real_mixed	pipeline_cut_for_search	ToneNumber	seg=3d2af620d5d468aa n=12581 conv=af64724c8602eb6e n=1 py=a5e5965c259c305b n=15520
+real_mixed	pipeline_reverse_t	Plain	seg=7b1a578c12d061c1 n=12122 conv=91cab88a8af2a13c n=1 py=dcf0719e6f048981 n=15520
+real_mixed	pipeline_cut_for_search	ToneNumber	seg=3d2af620d5d468aa n=12581 conv=af64724c8602eb6e n=1 py=6be76bd535a7372a n=15520
 real_mixed	chain	s_t_s	af65b4b2ec337e2a n=1
 real_mixed	chain	t_s_t	5336bb26d8182612 n=1
 real_mixed	chain	s_t_s_t	5336bb26d8182612 n=1
@@ -1351,21 +1351,21 @@ real	pinyin_with	ToneNumber+all_flags	1083af183ebb2e6d n=32800
 real	heteronym_with	ToneNumber+all_flags	7f9a0dfbe6d49efd n=32800
 real	pinyin_ref_with	FinalToneNumber+all_flags	b98d0680156d3f76 n=32800
 real	pinyin_ref_with	Initial+all_flags	36c8591444b2c247 n=32800
-real	pipeline_s	Plain	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=e216ebfb29cb9078 n=32800
-real	pipeline_s	ToneNumber	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=a5343d2297f10b4d n=32800
-real	pipeline_s	ToneNumberInline	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=cd3dfa77a282e4ef n=32800
-real	pipeline_s	Initial	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=fc858e465eb9e5c2 n=32800
-real	pipeline_s	FirstLetter	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=fd8039dc57e910cc n=32800
-real	pipeline_s	Final	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=460a2b61568e8f5c n=32800
-real	pipeline_s	FinalPlain	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=740781e67a84199d n=32800
-real	pipeline_s	FinalToneNumber	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=af4f01b3aae6220a n=32800
-real	pipeline_s	Bopomofo	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=b6b9595b683e02e3 n=32800
-real	pipeline_s	BopomofoFirst	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=b9b1cc1bd587e042 n=32800
-real	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=79e08866597e200b n=32800
+real	pipeline_s	Plain	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=06fc3d2734a3c09a n=32800
+real	pipeline_s	ToneNumber	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=8f12e0e8ca9ef6a7 n=32800
+real	pipeline_s	ToneNumberInline	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=272e3505f77184b9 n=32800
+real	pipeline_s	Initial	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=0d87343b3c48b8a6 n=32800
+real	pipeline_s	FirstLetter	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=0959ab1d2dfd07f6 n=32800
+real	pipeline_s	Final	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=922c6bcac67279ae n=32800
+real	pipeline_s	FinalPlain	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=deac5108196d6dbf n=32800
+real	pipeline_s	FinalToneNumber	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=cd2e3f8d40154932 n=32800
+real	pipeline_s	Bopomofo	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=688900fdf518d7ff n=32800
+real	pipeline_s	BopomofoFirst	seg=b86fd3fceceb9378 n=19261 conv=5cd586fc90815c29 n=1 py=1dbdf263dc36f1bb n=32800
+real	pipeline_pinyin_only	ToneMark	seg=cbf29ce484222325 n=0 conv=af64724c8602eb6e n=1 py=47938cfa4712599f n=32800
 real	pipeline_convert_only	s	seg=cbf29ce484222325 n=0 conv=5cd586fc90815c29 n=1 py=cbf29ce484222325 n=0
 real	pipeline_convert_only	t	seg=cbf29ce484222325 n=0 conv=7b46562e7ecc8839 n=1 py=cbf29ce484222325 n=0
-real	pipeline_reverse_t	Plain	seg=b6158219e5aa00e8 n=20114 conv=7b46562e7ecc8839 n=1 py=e216ebfb29cb9078 n=32800
-real	pipeline_cut_for_search	ToneNumber	seg=5ce5c99e1964d172 n=21587 conv=af64724c8602eb6e n=1 py=a5343d2297f10b4d n=32800
+real	pipeline_reverse_t	Plain	seg=b6158219e5aa00e8 n=20114 conv=7b46562e7ecc8839 n=1 py=06fc3d2734a3c09a n=32800
+real	pipeline_cut_for_search	ToneNumber	seg=5ce5c99e1964d172 n=21587 conv=af64724c8602eb6e n=1 py=8f12e0e8ca9ef6a7 n=32800
 real	chain	s_t_s	9c13259d07b5de4f n=1
 real	chain	t_s_t	5498c5103e3b6b2e n=1
 real	chain	s_t_s_t	5498c5103e3b6b2e n=1

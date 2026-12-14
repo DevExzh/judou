@@ -239,18 +239,14 @@ impl<'a> PipelineBuilder<'a> {
             + usize::from(convert_dir.is_some())
             + usize::from(config.pinyin.is_some());
 
-        // Phase 0: pre-scan input (shared by the convert and pinyin phases).
-        let scan = (convert_dir.is_some() || config.pinyin.is_some()).then(|| pre_scan(input));
-        let scan = scan.as_ref();
-
         let (segments, converted, pinyin) =
             if threads >= 2 && n_phases >= 2 && input.len() >= CONCURRENT_PHASES_MIN_BYTES {
-                self.run_concurrent(scan, convert_dir, threads, n_phases)
+                self.run_concurrent(convert_dir, threads, n_phases)
             } else {
                 (
                     config.segment.map(|mode| self.run_segment(mode, threads)),
-                    convert_dir.map(|dir| self.run_convert(dir, scan)),
-                    config.pinyin.map(|style| self.run_pinyin(style, scan)),
+                    convert_dir.map(|dir| self.run_convert(dir)),
+                    config.pinyin.map(|style| self.run_pinyin(style)),
                 )
             };
 
@@ -267,7 +263,6 @@ impl<'a> PipelineBuilder<'a> {
     /// calling thread segments (on the worker pool) or converts.
     fn run_concurrent(
         &self,
-        scan: Option<&InputScan>,
         convert_dir: Option<ConvertDirection>,
         threads: usize,
         n_phases: usize,
@@ -278,15 +273,15 @@ impl<'a> PipelineBuilder<'a> {
         std::thread::scope(|s| {
             let pinyin = config
                 .pinyin
-                .map(|style| spawn_or_run(s, move || self.run_pinyin(style, scan)));
+                .map(|style| spawn_or_run(s, move || self.run_pinyin(style)));
             let (segments, converted) = match config.segment {
                 Some(mode) => {
                     let converted =
-                        convert_dir.map(|dir| spawn_or_run(s, move || self.run_convert(dir, scan)));
+                        convert_dir.map(|dir| spawn_or_run(s, move || self.run_convert(dir)));
                     let segments = self.run_segment(mode, seg_threads);
                     (Some(segments), converted.map(Deferred::join))
                 },
-                None => (None, convert_dir.map(|dir| self.run_convert(dir, scan))),
+                None => (None, convert_dir.map(|dir| self.run_convert(dir))),
             };
             (segments, converted, pinyin.map(Deferred::join))
         })
@@ -308,8 +303,8 @@ impl<'a> PipelineBuilder<'a> {
         seg.take_ranges()
     }
 
-    fn run_convert(&self, dir: ConvertDirection, scan: Option<&InputScan>) -> String {
-        let scan = scan.expect("pre-scan runs whenever conversion is requested");
+    fn run_convert(&self, dir: ConvertDirection) -> String {
+        let scan = pre_scan(self.input);
         let conv = Converter::new(self.dict, dir);
         let mut out = String::with_capacity(self.input.len());
         conv.convert_prescan(self.input, &scan.chunks, &scan.codepoints, &mut out);
@@ -317,23 +312,13 @@ impl<'a> PipelineBuilder<'a> {
     }
 
     /// Pinyin is computed on the original input, independently of the
-    /// segmentation (the converter ignores word boundaries), so it can
-    /// run concurrently with it. Boundaries are never passed, so serial
-    /// and concurrent runs see exactly the same arguments.
-    fn run_pinyin(&self, style: PinyinStyle, scan: Option<&InputScan>) -> Vec<Cow<'static, str>> {
-        let scan = scan.expect("pre-scan runs whenever pinyin is requested");
-        let input = self.input;
-        if let Some(pool) = self.cached_pinyin_pool {
-            let guard = pool.acquire();
-            guard.convert_prescan(input, &scan.chunks, &scan.codepoints, style, None)
-        } else {
-            PinyinConverter::new(self.dict).convert_prescan(
-                input,
-                &scan.chunks,
-                &scan.codepoints,
-                style,
-                None,
-            )
+    /// segmentation and conversion, so it can run concurrently with
+    /// them. It runs the standalone converter, so the pipeline's pinyin
+    /// always equals [`PinyinConverter::convert`] on the same text.
+    fn run_pinyin(&self, style: PinyinStyle) -> Vec<Cow<'static, str>> {
+        match self.cached_pinyin_pool {
+            Some(pool) => pool.acquire().convert(self.input, style),
+            None => PinyinConverter::new(self.dict).convert(self.input, style),
         }
     }
 }
