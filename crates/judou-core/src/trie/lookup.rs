@@ -4,15 +4,8 @@ use core::fmt;
 
 // -- Binary format constants --------------------------------------------------
 
-/// Magic number: ASCII "JDOU" in little-endian u32.
-pub const MAGIC: u32 = 0x4A44_4F55;
-
-/// Current binary format version.
-pub const VERSION: u16 = 1;
-
-/// Header size in bytes:
-///   magic(4) + version(2) + flags(2) + num_states(4) + num_values(4) = 16
-pub const HEADER_SIZE: usize = 16;
+use super::format::CELL_SIZE;
+pub use super::format::{HEADER_SIZE, MAGIC, VERSION};
 
 // -- Error type ---------------------------------------------------------------
 
@@ -47,25 +40,46 @@ impl std::error::Error for TrieError {}
 
 // -- DATrie -------------------------------------------------------------------
 
-/// Zero-copy double-array trie backed by borrowed byte slices.
-///
-/// Created from a binary blob produced by `serialize_trie()`
-/// and typically loaded via `include_bytes!`. All three arrays --
-/// `base`, `check`, `vals` -- are direct borrows into the input
-/// buffer with no heap allocation.
-///
-/// # State machine
-///
-/// ```text
-/// next_state = base[state] + byte as i32
-/// valid if:   check[next_state] == state as u32
-/// terminal:   base[state] < 0  (leaf), OR
-///             virtual null-byte child at base[state] + 0  (internal terminal)
-/// value idx:  (-base[state] - 1) as usize
-/// ```
+/// The split arrays in v1 and the interleaved cells in v2 are both
+/// borrowed directly from the caller's blob.
+#[derive(Debug)]
+enum States<'a> {
+    Legacy(&'a [i32]),
+    Packed(&'a [Cell]),
+}
+
+impl States<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Legacy(base) => base.len(),
+            Self::Packed(nodes) => nodes.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl core::ops::Index<usize> for States<'_> {
+    type Output = i32;
+
+    fn index(&self, index: usize) -> &i32 {
+        let Self::Legacy(base) = self else {
+            unreachable!("only v1 walks index the base array")
+        };
+        &base[index]
+    }
+}
+
+/// A zero-copy trie backed by a binary blob from
+/// [`serialize_trie`](super::build::serialize_trie). Version 2 packs
+/// each transition and its terminal flag in a single cell. Leaf values
+/// are inline and internal values precede their child tables. Version 1
+/// double-array dictionaries remain readable.
 #[derive(Debug)]
 pub struct DATrie<'a> {
-    base: &'a [i32],
+    base: States<'a>,
     check: &'a [u32],
     vals: &'a [u8],
     utf8_keys: bool,
@@ -80,7 +94,7 @@ impl<'a> DATrie<'a> {
     /// not available.
     pub fn empty() -> Self {
         Self {
-            base: &[],
+            base: States::Legacy(&[]),
             check: &[],
             vals: &[],
             utf8_keys: false,
@@ -89,21 +103,11 @@ impl<'a> DATrie<'a> {
 
     /// Deserialize a `DATrie` from a binary blob, zero-copy.
     ///
-    /// The caller must ensure `data` is 4-byte aligned (guaranteed
-    /// when the blob comes from `include_bytes!` on a `.bin` file
-    /// whose build script writes 4-byte-aligned content, or from a
-    /// `Vec<u8>` allocated by the standard allocator which is at
-    /// least 8-byte aligned).
-    ///
-    /// # Layout expected
-    ///
-    /// ```text
-    /// [magic: u32][version: u16][flags: u16]        (8 bytes)
-    /// [num_states: u32][num_values: u32]             (8 bytes)
-    /// [base: [i32; num_states]]                      (4 * num_states)
-    /// [check: [u32; num_states]]                     (4 * num_states)
-    /// [vals: [u8; ...]]                              (remaining bytes)
-    /// ```
+    /// A nonempty blob must be 4-byte aligned. Both versions use a
+    /// 16-byte little-endian header (magic, version, flags, state and
+    /// value counts), then the states, then the original value region.
+    /// Version 1 has two arrays of 32-bit words. Version 2 stores
+    /// 8-byte cells (label and flags, child offset or inline value).
     pub fn from_bytes(data: &'a [u8]) -> Result<Self, TrieError> {
         if data.len() < HEADER_SIZE {
             return Err(TrieError::TooShort);
@@ -116,7 +120,23 @@ impl<'a> DATrie<'a> {
         }
 
         let version = u16::from_le_bytes([data[4], data[5]]);
-        if version != VERSION {
+        if version == VERSION {
+            let len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+            let end = len
+                .checked_mul(CELL_SIZE)
+                .and_then(|n| HEADER_SIZE.checked_add(n))
+                .ok_or(TrieError::Truncated)?;
+            let cells = data.get(HEADER_SIZE..end).ok_or(TrieError::Truncated)?;
+            if !cells.is_empty() && !(cells.as_ptr() as usize).is_multiple_of(4) {
+                return Err(TrieError::UnalignedData);
+            }
+            return Ok(Self {
+                base: States::Packed(cells.as_chunks::<CELL_SIZE>().0),
+                vals: &data[end..],
+                ..Self::empty()
+            });
+        }
+        if version != 1 {
             return Err(TrieError::UnsupportedVersion);
         }
 
@@ -129,6 +149,9 @@ impl<'a> DATrie<'a> {
 
         // -- Compute slice boundaries -----------------------------------------
         let base_offset = HEADER_SIZE;
+        if num_states > (data.len() - HEADER_SIZE) / 8 {
+            return Err(TrieError::Truncated);
+        }
         let base_size = num_states * 4;
         let check_offset = base_offset + base_size;
         let check_size = num_states * 4;
@@ -142,7 +165,7 @@ impl<'a> DATrie<'a> {
         // alignment checks and pointer casts entirely.
         if num_states == 0 {
             return Ok(Self {
-                base: &[],
+                base: States::Legacy(&[]),
                 check: &[],
                 vals: &data[vals_offset..],
                 utf8_keys: false,
@@ -170,6 +193,7 @@ impl<'a> DATrie<'a> {
             unsafe { core::slice::from_raw_parts(base_ptr as *const i32, num_states) };
         let check: &[u32] =
             unsafe { core::slice::from_raw_parts(check_ptr as *const u32, num_states) };
+        let base = States::Legacy(base);
         let vals = &data[vals_offset..];
 
         Ok(Self {
@@ -194,11 +218,14 @@ impl<'a> DATrie<'a> {
     /// Exact-match lookup: is `key` present in the trie?
     ///
     /// Returns the associated value bytes if the key is found, or
-    /// `None` otherwise. The returned slice points into the trie's
-    /// value region; its interpretation is dictionary-specific
+    /// `None` otherwise. The returned slice borrows from the binary
+    /// blob and its interpretation is dictionary-specific
     /// (e.g., 4 bytes for a `u32` frequency, 2 bytes for a `u16`
     /// syllable index).
     pub fn exact_match(&self, key: &[u8]) -> Option<&'a [u8]> {
+        if let Some(nodes) = self.nodes() {
+            return nodes.exact(key);
+        }
         if self.base.is_empty() {
             return None;
         }
@@ -265,7 +292,11 @@ impl<'a> DATrie<'a> {
     /// longest match, or `None` if no prefix matches.
     ///
     /// Used by max-match segmentation and T/S conversion.
+    #[inline]
     pub fn longest_prefix_match(&self, input: &[u8]) -> Option<(usize, &'a [u8])> {
+        if let Some(nodes) = self.nodes() {
+            return nodes.longest(input);
+        }
         if self.base.is_empty() {
             return None;
         }
@@ -564,9 +595,17 @@ impl<'a> DATrie<'a> {
         }
     }
 
-    /// Number of states in the trie (length of base/check arrays).
+    /// Number of storage slots, including any unused transition slots.
     pub fn num_states(&self) -> usize {
         self.base.len()
+    }
+
+    #[inline]
+    fn nodes(&self) -> Option<Nodes<'a>> {
+        match self.base {
+            States::Packed(cells) if !cells.is_empty() => Some(Nodes(cells)),
+            _ => None,
+        }
     }
 
     /// Raw access to the value byte region (for dict-specific
@@ -575,6 +614,10 @@ impl<'a> DATrie<'a> {
         self.vals
     }
 }
+
+#[path = "nodes.rs"]
+mod nodes;
+use nodes::{Cell, Nodes};
 
 // -- CommonPrefixIter ---------------------------------------------------------
 
@@ -595,7 +638,11 @@ where
 {
     type Item = (usize, &'a [u8]);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(nodes) = self.trie.nodes() {
+            return nodes.next(self);
+        }
         loop {
             if self.done || self.pos >= self.input.len() {
                 return None;
@@ -796,7 +843,7 @@ mod tests {
 
         // Header (16 bytes)
         blob.extend_from_slice(&MAGIC.to_le_bytes());
-        blob.extend_from_slice(&VERSION.to_le_bytes());
+        blob.extend_from_slice(&1u16.to_le_bytes());
         blob.extend_from_slice(&0u16.to_le_bytes()); // flags
         blob.extend_from_slice(&num_states.to_le_bytes());
         blob.extend_from_slice(&num_values.to_le_bytes());
