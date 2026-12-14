@@ -70,7 +70,7 @@ pub enum ConvertDirection {
 ///   4-byte outputs, so the length is `3 + (packed >> 31)`.
 /// * slow entry (bit 7 clear): `kind | k << 8`, where `kind` is
 ///   [`SLOW_PHRASE`] (phrase-dependent: try the phrase trie first) or
-///   [`SLOW_PLAIN`] (a 1- or 2-byte mapping target, never in the shipped
+///   [`SLOW_PLAIN`](encode::SLOW_PLAIN) (a 1- or 2-byte mapping target, never in the shipped
 ///   data), and `slow_out[k]` is the packed output to emit when no phrase
 ///   applies (0 meaning "the input character itself").
 ///
@@ -210,6 +210,10 @@ impl GlobalDirection {
 ///
 /// `None` (the caller then builds the table at runtime) on big-endian
 /// targets, or if a blob is misaligned or has the wrong size.
+///
+/// The table stays in the binary's read-only data: this costs about 3% of
+/// steady-state T->S throughput (more TLB misses than a heap copy), accepted
+/// for a first conversion with no construction work.
 fn baked_encoded(
     entries: &'static [u8],
     slow_out: &'static [u8],
@@ -1306,6 +1310,35 @@ mod reference_parity {
                 );
             }
         }
+    }
+
+    #[test]
+    fn baked_encoded_rejects_bad_blobs() {
+        // 8-byte aligned backing store with room to offset into.
+        let n = 4 * TABLE_LEN;
+        let words: &'static [u64] = Box::leak(vec![0u64; n / 8 + 4].into_boxed_slice());
+        // SAFETY: viewing initialised u64s as bytes; leaked, so 'static.
+        let bytes: &'static [u8] =
+            unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) };
+        let slow = &bytes[8..24];
+        let good = &bytes[..n];
+        if cfg!(target_endian = "little") {
+            assert!(baked_encoded(good, slow).is_some());
+        }
+        for off in [1, 2] {
+            assert!(
+                baked_encoded(&bytes[off..off + n], slow).is_none(),
+                "offset {off}"
+            );
+        }
+        assert!(
+            baked_encoded(good, &bytes[9..25]).is_none(),
+            "misaligned side table"
+        );
+        assert!(baked_encoded(&bytes[..n - 4], slow).is_none(), "size -4");
+        assert!(baked_encoded(&bytes[..n + 4], slow).is_none(), "size +4");
+        assert!(baked_encoded(&[], slow).is_none(), "empty");
+        assert!(baked_encoded(&[], &[]).is_none(), "empty");
     }
 
     #[test]
