@@ -3,11 +3,17 @@
 //! DAG (Directed Acyclic Graph) construction and dynamic-programming route
 //! selection for jieba-style Chinese text segmentation.
 //!
-//! At every byte position that starts a UTF-8 character, we query the
-//! dictionary trie for all words beginning there via `common_prefix_iter`.
-//! The resulting edges are packed into a flat `Vec<u64>` indexed by character
-//! position. A right-to-left DP pass then finds the highest log-probability
-//! route through the DAG.
+//! At every byte position that starts a UTF-8 character, the dictionary trie
+//! yields all words beginning there via `common_prefix_iter`; each is an edge
+//! weighted `ln(freq / total)`. A right-to-left DP pass finds the highest
+//! log-probability route.
+//!
+//! Two implementations with identical results exist:
+//! * [`best_route`] (used by `Segmenter`) walks positions right to left and
+//!   consumes each position's edges immediately, so no edge list or
+//!   byte-to-char map is built; edge weights come from [`EdgeWeights`].
+//! * The public [`build_dag`] + [`dp_route`] pair materialises the edges as
+//!   packed `u64`s in a flat [`Dag`], then runs the DP over it.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -329,10 +335,11 @@ impl Route {
 ///
 /// Replaces both the frequency load from the trie's value region and the
 /// `ln()` call per DAG edge. Cached values are produced by exactly the same
-/// expression as the uncached path, so they are bit-identical. The cache is
-/// shared by every `Segmenter` of a dictionary, hence the relaxed atomics: a
-/// racing reader either sees `0` (not yet cached) and recomputes the same
-/// value, or sees the complete value.
+/// expression as the uncached path, so they are bit-identical. The cache of
+/// the global dictionary is shared by all its `Segmenter`s (other
+/// dictionaries get one per `Segmenter`), hence the relaxed atomics: a racing
+/// reader either sees `0` (not yet cached) and recomputes the same value, or
+/// sees the complete value.
 pub(crate) struct EdgeWeights {
     ln_total: f64,
     /// Address of the trie's value region; value index = offset / 4.
@@ -395,6 +402,9 @@ impl EdgeWeights {
                     return f64::from_bits(bits);
                 }
                 let w = self.compute(value_bytes);
+                // A weight of +0.0 has bit pattern 0, the "not cached"
+                // sentinel, so it is recomputed on every use: still correct,
+                // and unreachable in practice (it needs freq == total).
                 slot.store(w.to_bits(), Ordering::Relaxed);
                 w
             },
@@ -426,11 +436,14 @@ fn zeroed_atomic_slice(n: usize) -> Box<[AtomicU64]> {
 
 /// Is `b` the first byte of a UTF-8 sequence (not a continuation byte)?
 #[inline(always)]
-fn is_char_boundary_byte(b: u8) -> bool {
+pub(crate) fn is_char_boundary_byte(b: u8) -> bool {
     (b as i8) >= -0x40
 }
 
 /// Build the DAG and run the right-to-left DP in a single pass.
+///
+/// Byte offsets are stored as `u32`, the same limit as [`Dag`] (whose packed
+/// edges hold `u32` end offsets): inputs must be shorter than 4 GiB.
 ///
 /// Equivalent to [`build_dag`] followed by [`dp_route`] on valid UTF-8 input
 /// (bit-identical log-probabilities, so identical tie-breaking): edges are
@@ -453,6 +466,7 @@ pub(crate) fn best_route<W>(
     W: Fn(&[u8]) -> f64,
 {
     let bytes = input.as_bytes();
+    debug_assert!(u32::try_from(bytes.len()).is_ok(), "input must be < 4 GiB");
     let num_chars = input.chars().count();
 
     route.starts.clear();
@@ -480,8 +494,10 @@ pub(crate) fn best_route<W>(
         let mut best_next = ci + 1;
         let mut found_any = false;
 
-        // Characters between `pos` and `scan`: dictionary keys are valid
-        // UTF-8, so every match ends on a character boundary.
+        // Count characters from `pos` up to each match end. This relies on
+        // dictionary keys being valid UTF-8: a match equals a key, so on
+        // (valid UTF-8) `&str` input it spans whole characters and ends on a
+        // character boundary, making `end_char` exact.
         let mut scan = pos;
         let mut end_char = ci;
         for (end_rel, value_bytes) in trie.common_prefix_iter(&bytes[pos..]) {
