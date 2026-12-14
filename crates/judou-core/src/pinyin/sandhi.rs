@@ -42,16 +42,16 @@ fn readings() -> &'static Readings {
 /// Rewrite left to right so each lookahead sees the original reading.
 /// A不A / A一A use immediate neighbours, including passthrough characters.
 /// Only the tone rules look across gaps such as the space in 不 对.
-pub(super) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones: &[u8]) {
+pub(super) fn apply_tone_sandhi(input_chars: &[u32], indices: &mut [u16], tones: &[u8]) {
     debug_assert_eq!(input_chars.len(), indices.len());
     let r = readings();
     for i in 0..indices.len().saturating_sub(1) {
         let ch = input_chars[i];
-        if !matches!(ch, '不' | '一') {
+        if ch != '不' as u32 && ch != '一' as u32 {
             continue;
         }
         if i > 0 && input_chars[i - 1] == input_chars[i + 1] {
-            indices[i] = if ch == '不' { r.bu } else { r.yi };
+            indices[i] = if ch == '不' as u32 { r.bu } else { r.yi };
             continue;
         }
         let this = indices[i];
@@ -65,12 +65,12 @@ pub(super) fn apply_tone_sandhi(input_chars: &[char], indices: &mut [u16], tones
         if j == indices.len() {
             break;
         }
-        if ch == '一' && is_counting_digit(input_chars[j]) {
+        if ch == '一' as u32 && is_counting_digit(char::from_u32(input_chars[j]).unwrap()) {
             continue;
         }
         match tones[indices[j] as usize] {
             4 => indices[i] = if this == r.bu4 { r.bu2 } else { r.yi2 },
-            1..=3 if ch == '一' => indices[i] = r.yi4,
+            1..=3 if ch == '一' as u32 => indices[i] = r.yi4,
             _ => {},
         }
     }
@@ -113,7 +113,7 @@ mod tests {
             idx("yí"),
             idx("kàn"),
         ];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices[1], idx("bu"));
         assert_eq!(indices[4], idx("yi"));
     }
@@ -123,7 +123,7 @@ mod tests {
         let input = ['衣', '对', '一', '天'];
         let mut indices = [idx("yī"), idx("duì"), idx("yí"), idx("tiān")];
         let before = indices;
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, before);
     }
 
@@ -131,7 +131,7 @@ mod tests {
     fn next_tone_uses_original_reading_across_gaps() {
         let input = ['一', ' ', '不', '对'];
         let mut indices = [idx("yī"), ASCII_SENTINEL, idx("bù"), idx("duì")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("yí"), ASCII_SENTINEL, idx("bú"), idx("duì")]);
     }
 
@@ -142,7 +142,7 @@ mod tests {
         // 一样 (yī yàng) → (yí yàng)
         let input = ['一', '样'];
         let mut indices = [idx("yī"), idx("yàng")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("yí"), idx("yàng")]);
     }
 
@@ -151,7 +151,7 @@ mod tests {
         // 一天 (yī tiān) → (yì tiān)
         let input = ['一', '天'];
         let mut indices = [idx("yī"), idx("tiān")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("yì"), idx("tiān")]);
     }
 
@@ -160,7 +160,7 @@ mod tests {
         // 一年 (yī nián) → (yì nián)
         let input = ['一', '年'];
         let mut indices = [idx("yī"), idx("nián")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("yì"), idx("nián")]);
     }
 
@@ -169,7 +169,7 @@ mod tests {
         // 一点 (yī diǎn) → (yì diǎn)
         let input = ['一', '点'];
         let mut indices = [idx("yī"), idx("diǎn")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("yì"), idx("diǎn")]);
     }
 
@@ -179,7 +179,7 @@ mod tests {
         let input = ['一', '个'];
         let mut indices = [idx("yī"), idx("ge")];
         let before = indices;
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, before);
     }
 
@@ -188,7 +188,7 @@ mod tests {
         // 一二 in enumeration context: 一 must stay yī.
         let input = ['一', '二'];
         let mut indices = [idx("yī"), idx("èr")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("yī"), idx("èr")]);
     }
 
@@ -199,7 +199,7 @@ mod tests {
         // 不对 (bù duì) → (bú duì)
         let input = ['不', '对'];
         let mut indices = [idx("bù"), idx("duì")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("bú"), idx("duì")]);
     }
 
@@ -209,7 +209,7 @@ mod tests {
         let input = ['不', '好'];
         let mut indices = [idx("bù"), idx("hǎo")];
         let before = indices;
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, before);
     }
 
@@ -220,13 +220,13 @@ mod tests {
         // Empty slice.
         let empty_chars: [char; 0] = [];
         let mut empty_indices: [u16; 0] = [];
-        apply_tone_sandhi(&empty_chars, &mut empty_indices, tones());
+        apply_tone_sandhi(&empty_chars.map(u32::from), &mut empty_indices, tones());
 
         // Single element: must not attempt to read i+1.
         let single_chars = ['一'];
         let mut single_indices = [idx("yī")];
         let before = single_indices;
-        apply_tone_sandhi(&single_chars, &mut single_indices, tones());
+        apply_tone_sandhi(&single_chars.map(u32::from), &mut single_indices, tones());
         assert_eq!(single_indices, before);
     }
 
@@ -237,7 +237,7 @@ mod tests {
         let input = ['你', '好'];
         let mut indices = [idx("nǐ"), idx("hǎo")];
         let before = indices;
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, before);
     }
 
@@ -247,7 +247,7 @@ mod tests {
         // anywhere — here at position 2.
         let input = ['我', '说', '不', '对'];
         let mut indices = [idx("wǒ"), idx("shuō"), idx("bù"), idx("duì")];
-        apply_tone_sandhi(&input, &mut indices, tones());
+        apply_tone_sandhi(&input.map(u32::from), &mut indices, tones());
         assert_eq!(indices, [idx("wǒ"), idx("shuō"), idx("bú"), idx("duì")]);
     }
 }

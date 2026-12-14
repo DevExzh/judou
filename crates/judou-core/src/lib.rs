@@ -241,22 +241,16 @@ impl Judou {
     ///
     /// Returns `Vec<Cow<'static, str>>`: CJK syllables borrow from the
     /// embedded dictionary blob (zero per-syllable allocation on the
-    /// hot path); non-CJK passthrough characters are `Cow::Owned`.
+    /// hot path). ASCII and common punctuation are also borrowed.
     pub fn pinyin(&self, input: &str, style: PinyinStyle) -> Vec<Cow<'static, str>> {
-        self.pinyin_ref(input, style)
-            .into_iter()
-            .map(PinyinSyllable::into_cow)
-            .collect()
+        self.pinyin_pool.acquire().convert(input, style)
     }
 
     /// Convert Chinese text to pinyin using the given [`PinyinOptions`].
     ///
     /// Same return-type note as [`Self::pinyin`].
     pub fn pinyin_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
-        self.pinyin_ref_with(input, opts)
-            .into_iter()
-            .map(PinyinSyllable::into_cow)
-            .collect()
+        self.pinyin_pool.acquire().convert_with(input, opts)
     }
 
     /// Convert Chinese text to pinyin, returning all possible readings

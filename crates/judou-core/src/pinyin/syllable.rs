@@ -78,12 +78,12 @@ impl<'a> PartialEq<&str> for PinyinSyllable<'a> {
 }
 impl From<String> for PinyinSyllable<'static> {
     fn from(s: String) -> Self {
-        Self(Cow::Owned(s))
+        Self::owned(s)
     }
 }
 impl From<&'static str> for PinyinSyllable<'static> {
     fn from(s: &'static str) -> Self {
-        Self(Cow::Borrowed(s))
+        Self::borrowed(s)
     }
 }
 
