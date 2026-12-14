@@ -273,14 +273,22 @@ impl<'a> Tables<'a> {
         let mut all_resolved = true;
 
         // SAFETY: `output` stays valid UTF-8 at every point where it is
-        // observable (including on unwind): we only ever append whole
-        // characters, namely (a) complete characters copied from `input`
-        // (we never split a sequence: lengths come from the lead byte of
-        // valid UTF-8), (b) packed characters (table entries built with
-        // `char::encode_utf8`, or the input's own 3 bytes) advanced by
-        // exactly their UTF-8 length, and (c) `&str` replacements from the
-        // string table. Bytes written past `len()` into spare capacity (the
-        // padding of a 4-byte store, SIMD scratch) are not part of the string.
+        // observable (including on unwind). Invariant: `pos` is always a
+        // char boundary of `input`. It starts at 0 and only advances by
+        // (a) the length of an ASCII run, (b) the UTF-8 length of the
+        // character at `pos`, derived from its lead byte (valid because `pos`
+        // is a boundary), (c) whole 3-byte characters (scalar loop and SIMD
+        // kernels, which check every lead byte), or (d) a phrase match
+        // length, which `match_phrase` only accepts when it ends on a char
+        // boundary (a caller-supplied trie may hold keys that end mid-char).
+        // Given the invariant, we only ever append whole characters: bytes
+        // copied from `input` between boundaries, packed characters (table
+        // entries built with `char::encode_utf8`, or the input's own 3
+        // bytes) advanced by exactly their UTF-8 length, and replacements
+        // from the string table, which `read_string_table` validates with
+        // `str::from_utf8`. Bytes written past `len()` into spare capacity
+        // (the padding of a 4-byte store, SIMD scratch) are not part of the
+        // string.
         let out = unsafe { output.as_mut_vec() };
         // Tight upper bound for typical text; growth beyond this (4-byte
         // outputs, longer phrase replacements) is handled below.
@@ -288,6 +296,7 @@ impl<'a> Tables<'a> {
 
         let mut pos = 0usize;
         while pos < len {
+            debug_assert!(input.is_char_boundary(pos));
             let b0 = bytes[pos];
             if b0 < 0x80 {
                 let n = ascii_run(&bytes[pos..]);
@@ -309,6 +318,7 @@ impl<'a> Tables<'a> {
             // other 3-byte character is copied unchanged.
             let mut olen = out.len();
             'run: loop {
+                debug_assert!(input.is_char_boundary(pos));
                 // Room for `limit` more 3-byte characters, in input and output
                 // (each writes at most 4 bytes): no per-character checks.
                 let mut spare = out.capacity() - olen;
@@ -414,13 +424,24 @@ impl<'a> Tables<'a> {
         all_resolved
     }
 
-    /// Longest phrase match at the start of `tail`: the matched byte length
-    /// and its replacement, or `None` when no phrase applies.
+    /// Longest phrase match at the start of `tail` (which starts on a char
+    /// boundary): the matched byte length and its replacement, or `None`
+    /// when no phrase applies.
+    ///
+    /// A match must end on a char boundary: a caller-supplied trie may hold
+    /// a key that ends inside a character, and accepting it would leave the
+    /// input cursor mid-character. Such matches are ignored, so the
+    /// character-level fallback applies (main panicked here instead).
     #[inline]
     fn match_phrase(&self, tail: &[u8]) -> Option<(usize, &'a str)> {
         let (matched_len, value_bytes) = self.phrase_trie.longest_prefix_match(tail)?;
+        // `matched_len <= tail.len()` holds for a correct trie; checked anyway
+        // because the cursor arithmetic relies on it.
+        let on_boundary =
+            matched_len <= tail.len() && tail.get(matched_len).is_none_or(|&b| (b as i8) >= -0x40);
         let replacement = read_string_table(self.string_table, value_bytes);
-        (matched_len > 0 && !replacement.is_empty()).then_some((matched_len, replacement))
+        (matched_len > 0 && on_boundary && !replacement.is_empty())
+            .then_some((matched_len, replacement))
     }
 }
 

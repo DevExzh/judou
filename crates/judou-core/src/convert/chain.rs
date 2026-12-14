@@ -268,4 +268,29 @@ mod tests {
 
         assert_eq!(chain.convert("中國的記憶體"), "中国的内存");
     }
+
+    /// Regression: a caller-supplied trie key that ends inside a character
+    /// must not move the input cursor off a char boundary (that produced an
+    /// invalid UTF-8 `String`). The match is ignored and the character-level
+    /// fallback applies.
+    #[test]
+    fn phrase_key_ending_mid_char_is_ignored() {
+        use crate::trie::build::{build_datrie, serialize_trie};
+
+        let mut table = Box::new([0u32; TABLE_LEN]);
+        table[('記' as u32 - CJK_BASE) as usize] = PHRASE_DEP;
+        let st: &'static [u8] = Box::leak(vec![1, 0, b'X'].into_boxed_slice());
+        let key = "記".as_bytes()[..2].to_vec(); // truncated E8 A8
+        let blob = serialize_trie(&build_datrie(&[(key, 0u32.to_le_bytes().to_vec())]));
+        let trie: &'static DATrie<'static> = Box::leak(Box::new(
+            DATrie::from_bytes(Box::leak(blob.into_boxed_slice())).unwrap(),
+        ));
+        let mut chain = ConvertChain::new();
+        chain.push(ConvertStep::new(Box::leak(table), trie, st));
+        for input in ["記ab", "記", "a記記b", &"記".repeat(40)] {
+            let out = chain.convert(input);
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            assert_eq!(out, input);
+        }
+    }
 }
