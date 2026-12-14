@@ -50,7 +50,7 @@ pub(super) fn convert<T: Output>(
                     if styled {
                         format.reading(idx)
                     } else {
-                        T::from(dict.syllables[idx as usize])
+                        T::from(dict.syllables.get(idx as usize).copied().unwrap_or("?"))
                     }
                 })
                 .collect();

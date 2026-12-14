@@ -20,7 +20,9 @@ impl<'a> Formatter<'a> {
         let table = if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
             Some(syllables)
         } else {
+            // A custom dictionary can have a shorter syllable list.
             tables::pick_table_if_baked(dict, opts)
+                .map(|table| &table[..table.len().min(syllables.len())])
         };
         Self {
             opts,
@@ -31,12 +33,19 @@ impl<'a> Formatter<'a> {
 
     #[inline]
     pub(super) fn reading<T: Output>(&self, idx: u16) -> T {
-        match self.table {
-            Some(table) => T::from(table[idx as usize]),
-            None => T::from(format_syllable_with(
-                self.syllables[idx as usize],
-                self.opts,
-            )),
+        #[cold]
+        fn invalid_index<T: Output>() -> T {
+            T::from("?")
+        }
+
+        let table = self.table.unwrap_or(self.syllables);
+        let Some(&syllable) = table.get(idx as usize) else {
+            return invalid_index();
+        };
+        if self.table.is_some() {
+            T::from(syllable)
+        } else {
+            T::from(format_syllable_with(syllable, self.opts))
         }
     }
 

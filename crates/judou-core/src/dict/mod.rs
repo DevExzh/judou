@@ -1290,6 +1290,37 @@ mod tests {
     }
 
     #[test]
+    fn custom_pinyin_indices_outside_the_syllable_list_return_question_marks() {
+        use crate::pinyin::{PinyinConverter, PinyinOptions, PinyinStyle::*};
+
+        static TABLE: [u16; CJK_TABLE_LEN] = {
+            let mut table = [u16::MAX - 1; CJK_TABLE_LEN];
+            table[('不' as u32 - CJK_BASE) as usize] = u16::MAX;
+            table[('妈' as u32 - CJK_BASE) as usize] = 0;
+            table[('人' as u32 - CJK_BASE) as usize] = 1;
+            table
+        };
+        let mut dict = _build_dict_data();
+        dict.pinyin_char_table = &TABLE;
+        dict.pinyin_phrase_trie = DATrie::empty();
+        // Even sandhi lookahead must tolerate an invalid next index.
+        let conv = PinyinConverter::new(&dict);
+        assert_eq!(conv.convert("不对", ToneMark), ["bù", "?"]);
+
+        dict.syllables = &["mā"];
+        let conv = PinyinConverter::new(&dict);
+        assert_eq!(conv.convert("妈人", ToneMark), ["mā", "?"]);
+        assert_eq!(conv.convert("人", Plain), ["?"]);
+        assert_eq!(conv.convert_heteronym("人"), [["?"]]);
+        let opts = PinyinOptions {
+            style: ToneNumber,
+            v_to_u: true,
+            ..Default::default()
+        };
+        assert_eq!(conv.convert_with("人", &opts), ["?"]);
+    }
+
+    #[test]
     fn phrase_starter_bitset_matches_trie() {
         let d = DictData::global();
         let bitset = d.pinyin_phrase_starter_bitset();

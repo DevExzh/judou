@@ -66,9 +66,9 @@ pub(super) fn apply_tone_sandhi(input_chars: &[u32], indices: &mut [u16], tones:
         if ch == '一' as u32 && is_counting_digit(char::from_u32(input_chars[j]).unwrap()) {
             continue;
         }
-        match tones[indices[j] as usize] {
-            4 => indices[i] = if this == r.bu4 { r.bu2 } else { r.yi2 },
-            1..=3 if ch == '一' as u32 => indices[i] = r.yi4,
+        match tones.get(indices[j] as usize) {
+            Some(4) => indices[i] = if this == r.bu4 { r.bu2 } else { r.yi2 },
+            Some(1..=3) if ch == '一' as u32 => indices[i] = r.yi4,
             _ => {},
         }
     }
