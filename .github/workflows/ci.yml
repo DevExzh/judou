@@ -48,6 +48,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
 
+  wasm:
+    name: WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wasm
+      - name: Format
+        working-directory: wasm
+        run: cargo fmt -- --check
+      - name: Clippy (wasm32, scalar)
+        working-directory: wasm
+        run: cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Clippy (wasm32, simd128)
+        working-directory: wasm
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+simd128
+        run: cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - name: Test (node, scalar)
+        working-directory: wasm
+        run: wasm-pack test --node
+      - name: Test (node, simd128)
+        working-directory: wasm
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+simd128
+        run: wasm-pack test --node
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest

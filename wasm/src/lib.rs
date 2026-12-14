@@ -1,25 +1,35 @@
-use wasm_bindgen::prelude::*;
 use judou_core::{
-    Judou as JudouInner,
-    PinyinStyle as PinyinStyleInner,
-    SegmentMode as SegmentModeInner,
+    Judou as JudouInner, PinyinStyle as PinyinStyleInner, SegmentMode as SegmentModeInner,
 };
+use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 pub struct Judou {
     inner: JudouInner,
 }
 
+impl Default for Judou {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[wasm_bindgen]
 impl Judou {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        Self { inner: JudouInner::new() }
+        Self {
+            inner: JudouInner::new(),
+        }
     }
 
     pub fn segment(&self, input: &str, mode: &str) -> Vec<String> {
         let mode = parse_segment_mode(mode);
-        self.inner.segment(input, mode).into_iter().map(String::from).collect()
+        self.inner
+            .segment(input, mode)
+            .into_iter()
+            .map(String::from)
+            .collect()
     }
 
     #[wasm_bindgen(js_name = "toSimplified")]
@@ -34,7 +44,11 @@ impl Judou {
 
     pub fn pinyin(&self, input: &str, style: &str) -> Vec<String> {
         let style = parse_pinyin_style(style);
-        self.inner.pinyin(input, style)
+        self.inner
+            .pinyin(input, style)
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 }
 
