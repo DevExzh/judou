@@ -26,6 +26,10 @@ mod format;
 #[path = "src/trie/lookup.rs"]
 mod lookup;
 use build::{build_datrie, serialize_trie};
+// Exact phrase-walk pre-filter; the same code reads the blob at runtime.
+#[allow(dead_code)]
+#[path = "src/convert/phrase_filter.rs"]
+mod phrase_filter;
 use format::{HEADER_SIZE, MAGIC};
 
 // ============================================================================
@@ -125,6 +129,8 @@ struct ConvertResult {
     char_table: Vec<u8>, // CJK_TABLE_LEN * 4 bytes (u32 LE per entry)
     phrase_trie_bytes: Vec<u8>,
     string_table: Vec<u8>,
+    /// Phrase-walk pre-filter over the trie's keys (`phrase_filter.rs`).
+    phrase_filter: Vec<u8>,
 }
 
 fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
@@ -216,11 +222,13 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let phrase_trie_bytes = bake_trie(&entries, None);
+    let phrase_filter = phrase_filter::build_blob(entries.iter().map(|(k, _)| k.as_slice()));
 
     ConvertResult {
         char_table: char_table_bytes,
         phrase_trie_bytes,
         string_table,
+        phrase_filter,
     }
 }
 
@@ -1182,6 +1190,8 @@ fn generate_dict_data_rs(
     write_bin("ts_char_table.bin", &ts.char_table);
     write_bin("ts_phrase_trie.bin", &ts.phrase_trie_bytes);
     write_bin("ts_string_table.bin", &ts.string_table);
+    write_bin("st_phrase_filter.bin", &st.phrase_filter);
+    write_bin("ts_phrase_filter.bin", &ts.phrase_filter);
     write_bin("pinyin_char_table.bin", &pinyin_chars.char_table);
     write_bin("pinyin_char_trie.bin", &pinyin_chars.char_trie_bytes);
     write_bin("pinyin_phrase_trie.bin", &pinyin_phrases.phrase_trie_bytes);
@@ -1378,6 +1388,8 @@ fn generate_dict_data_rs(
         ("TS_CHAR_TABLE_DATA", "ts_char_table.bin"),
         ("TS_PHRASE_TRIE_DATA", "ts_phrase_trie.bin"),
         ("TS_STRING_TABLE_DATA", "ts_string_table.bin"),
+        ("ST_PHRASE_FILTER_DATA", "st_phrase_filter.bin"),
+        ("TS_PHRASE_FILTER_DATA", "ts_phrase_filter.bin"),
         ("PINYIN_CHAR_TABLE_DATA", "pinyin_char_table.bin"),
         ("PINYIN_CHAR_TRIE_DATA", "pinyin_char_trie.bin"),
         ("PINYIN_PHRASE_TRIE_DATA", "pinyin_phrase_trie.bin"),
@@ -1618,6 +1630,8 @@ const OTHER_OUTPUT_FILES: &[&str] = &[
     "ts_char_table.bin",
     "ts_phrase_trie.bin",
     "ts_string_table.bin",
+    "st_phrase_filter.bin",
+    "ts_phrase_filter.bin",
     "pinyin_char_table.bin",
     "pinyin_char_trie.bin",
     "pinyin_phrase_trie.bin",
@@ -1764,6 +1778,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/trie/format.rs");
     println!("cargo:rerun-if-changed=src/trie/lookup.rs");
     println!("cargo:rerun-if-changed=src/trie/nodes.rs");
+    println!("cargo:rerun-if-changed=src/convert/phrase_filter.rs");
 
     // Load syllables first (needed by pinyin builders).
     let (syllables, syllable_map) = load_syllables(&data_path);
