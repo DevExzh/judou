@@ -71,6 +71,12 @@ jobs:
         env:
           RUSTFLAGS: -D warnings -C target-feature=+simd128
         run: cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - name: Test (node)
+        working-directory: wasm
+        run: wasm-pack test --node
 
   msrv:
     name: MSRV (1.89)

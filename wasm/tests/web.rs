@@ -1,5 +1,4 @@
 use wasm_bindgen_test::*;
-wasm_bindgen_test_configure!(run_in_browser);
 
 use judou_wasm::Judou;
 
