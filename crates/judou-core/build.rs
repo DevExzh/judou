@@ -289,6 +289,8 @@ fn data_dir() -> PathBuf {
 struct SegResult {
     trie_bytes: Vec<u8>,
     total_freq: u64,
+    /// Byte length of the longest key (bounds how far a word can reach).
+    max_key_bytes: usize,
 }
 
 fn build_seg_trie(data_path: &Path) -> SegResult {
@@ -313,6 +315,7 @@ fn build_seg_trie(data_path: &Path) -> SegResult {
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let max_key_bytes = entries.iter().map(|e| e.0.len()).max().unwrap_or(0);
 
     let trie = build_datrie(&entries);
     let trie_bytes = serialize_trie(&trie);
@@ -320,6 +323,7 @@ fn build_seg_trie(data_path: &Path) -> SegResult {
     SegResult {
         trie_bytes,
         total_freq,
+        max_key_bytes,
     }
 }
 
@@ -1857,6 +1861,15 @@ fn generate_dict_data_rs(
 
     // Write total_freq constant.
     writeln!(f, "const TOTAL_FREQ: u64 = {};", seg.total_freq).unwrap();
+    writeln!(f).unwrap();
+
+    // Longest segmentation key in bytes (used by parallel split search).
+    writeln!(
+        f,
+        "pub(crate) const SEG_MAX_KEY_BYTES: usize = {};",
+        seg.max_key_bytes
+    )
+    .unwrap();
     writeln!(f).unwrap();
 
     // Write the _build_dict_data function.
