@@ -330,7 +330,7 @@ impl Route {
     }
 }
 
-/// Edge weights `ln(freq) - ln(total)` per trie value index, computed on
+/// Edge weights `ln(freq) - ln(total)` per trie value address, computed on
 /// first use and cached.
 ///
 /// Replaces both the frequency load from the trie's value region and the
@@ -342,7 +342,7 @@ impl Route {
 /// sees the complete value.
 pub(crate) struct EdgeWeights {
     ln_total: f64,
-    /// Address of the trie's value region; value index = offset / 4.
+    /// Start of the trie's value storage. Cache slot = byte offset / 4.
     vals_base: usize,
     /// `f64::to_bits` of the weight, or `0` when not yet computed.
     cache: Box<[AtomicU64]>,
@@ -352,7 +352,7 @@ impl EdgeWeights {
     /// Create an empty cache for `trie` (whose values are `u32` frequencies)
     /// and the dictionary's total frequency.
     pub fn new(trie: &DATrie<'_>, total_freq: f64) -> Self {
-        let vals = trie.vals();
+        let vals = trie.value_storage();
         let n = vals.len() / 4;
         Self {
             ln_total: total_freq.ln(),
@@ -392,7 +392,7 @@ impl EdgeWeights {
     #[inline]
     pub fn get(&self, value_bytes: &[u8]) -> f64 {
         // The cache key is the position of the 4 value bytes inside the
-        // trie's value region; the weight is a pure function of those bytes.
+        // trie's value storage. The weight is a pure function of those bytes.
         // Slices from anywhere else (or misaligned) bypass the cache.
         let offset = (value_bytes.as_ptr() as usize).wrapping_sub(self.vals_base);
         match self.cache.get(offset / 4) {
@@ -951,6 +951,21 @@ mod tests {
     // -- EdgeWeights -----------------------------------------------------------
 
     #[test]
+    fn global_dictionary_matches_populate_weight_cache() {
+        let dict = crate::dict::DictData::global();
+        let trie = dict.seg_trie();
+        let weights = EdgeWeights::new(trie, dict.total_freq() as f64);
+        let value = trie.exact_match("我们".as_bytes()).unwrap();
+        let weight = weights.get(value);
+        let offset = (value.as_ptr() as usize)
+            .checked_sub(weights.vals_base)
+            .unwrap();
+        let bits = weights.cache[offset / 4].load(Ordering::Relaxed);
+        assert_ne!(bits, 0);
+        assert_eq!(bits, weight.to_bits());
+    }
+
+    #[test]
     fn edge_weights_cached_equal_computed() {
         use crate::dict::DictData;
         let dd = DictData::global();
@@ -965,7 +980,7 @@ mod tests {
             }
         }
         // Slices that are not 4-byte values of the trie bypass the cache.
-        let vals = trie.vals();
+        let vals = trie.value_storage();
         let foreign = 7u32.to_le_bytes();
         assert_eq!(w.get(&foreign).to_bits(), w.compute(&foreign).to_bits());
         assert_eq!(

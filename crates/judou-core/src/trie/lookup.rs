@@ -608,6 +608,16 @@ impl<'a> DATrie<'a> {
         }
     }
 
+    /// Storage containing the four-byte slices returned by trie walks.
+    /// Packed tries return values directly from cells, including the
+    /// value cells immediately preceding internal terminals' child rows.
+    pub(crate) fn value_storage(&self) -> &'a [u8] {
+        match self.base {
+            States::Packed(cells) => cells.as_flattened(),
+            States::Legacy(_) => self.vals,
+        }
+    }
+
     /// Raw access to the value byte region (for dict-specific
     /// deserialization).
     pub fn vals(&self) -> &'a [u8] {
