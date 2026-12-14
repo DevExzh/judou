@@ -15,99 +15,6 @@ use crate::pinyin::{PinyinConverter, PinyinStyle};
 use crate::segment::pool::SegmenterPool;
 use crate::segment::{SegmentMode, Segmenter};
 
-// ---------------------------------------------------------------------------
-// Pre-scan types and function (pipeline fusion)
-// ---------------------------------------------------------------------------
-
-/// A chunk of the input, classified by content type.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum InputChunk {
-    /// Contiguous ASCII bytes.
-    Ascii { start: usize, end: usize },
-    /// Contiguous CJK characters (3-byte UTF-8 with lead 0xE4..0xE9).
-    /// `cp_offset` indexes into the shared codepoints buffer.
-    Cjk {
-        start: usize,
-        end: usize,
-        cp_offset: usize,
-        count: usize,
-    },
-    /// Other UTF-8 (non-ASCII, non-CJK: Japanese, emoji, 2-byte, 4-byte, etc.)
-    Other { start: usize, end: usize },
-}
-
-/// Pre-scanned input for pipeline fusion.
-pub(crate) struct InputScan {
-    pub chunks: Vec<InputChunk>,
-    /// Pre-decoded CJK codepoints, shared across phases.
-    pub codepoints: Vec<u32>,
-}
-
-/// Pre-scan the input into classified chunks with pre-decoded CJK codepoints.
-///
-/// Single pass: uses `ascii_skip` for ASCII runs, detects CJK lead bytes
-/// (0xE4..=0xE9), and groups everything else as `Other`.
-pub(crate) fn pre_scan(input: &str) -> InputScan {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut pos: usize = 0;
-    let mut chunks = Vec::with_capacity(input.len() / 16 + 1);
-    let mut codepoints = Vec::with_capacity(input.len() / 3);
-
-    while pos < len {
-        // --- ASCII fast lane ---
-        let skip = crate::simd::ascii_skip(&bytes[pos..]);
-        if skip > 0 {
-            chunks.push(InputChunk::Ascii {
-                start: pos,
-                end: pos + skip,
-            });
-            pos += skip;
-            continue;
-        }
-
-        // --- CJK run detection ---
-        if pos + 2 < len && (0xE4..=0xE9).contains(&bytes[pos]) {
-            let cp_offset = codepoints.len();
-            let start = pos;
-            while pos + 2 < len && (0xE4..=0xE9).contains(&bytes[pos]) {
-                let b0 = bytes[pos] as u32;
-                let b1 = bytes[pos + 1] as u32;
-                let b2 = bytes[pos + 2] as u32;
-                let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
-                codepoints.push(cp);
-                pos += 3;
-            }
-            let count = codepoints.len() - cp_offset;
-            chunks.push(InputChunk::Cjk {
-                start,
-                end: pos,
-                cp_offset,
-                count,
-            });
-            continue;
-        }
-
-        // --- Other UTF-8 characters ---
-        let start = pos;
-        // Consume one or more non-ASCII, non-CJK characters.
-        while let Some(ch) = input[pos..].chars().next() {
-            pos += ch.len_utf8();
-            // Check if next character is ASCII or CJK; if so, stop merging.
-            if pos >= len {
-                break;
-            }
-            let next = bytes[pos];
-            if next < 0x80 || (0xE4..=0xE9).contains(&next) {
-                break;
-            }
-        }
-        chunks.push(InputChunk::Other { start, end: pos });
-    }
-
-    InputScan { chunks, codepoints }
-}
-
 /// Configuration for the pipeline builder.
 #[derive(Clone, Debug)]
 struct PipelineConfig {
@@ -304,10 +211,8 @@ impl<'a> PipelineBuilder<'a> {
     }
 
     fn run_convert(&self, dir: ConvertDirection) -> String {
-        let scan = pre_scan(self.input);
-        let conv = Converter::new(self.dict, dir);
         let mut out = String::with_capacity(self.input.len());
-        conv.convert_prescan(self.input, &scan.chunks, &scan.codepoints, &mut out);
+        Converter::new(self.dict, dir).convert_into(self.input, &mut out);
         out
     }
 
@@ -528,73 +433,6 @@ mod tests {
         assert!(!debug.is_empty());
     }
 
-    // -- Pre-scan tests -------------------------------------------------------
-
-    #[test]
-    fn pre_scan_empty_input() {
-        let scan = pre_scan("");
-        assert!(scan.chunks.is_empty());
-        assert!(scan.codepoints.is_empty());
-    }
-
-    #[test]
-    fn pre_scan_pure_ascii() {
-        let scan = pre_scan("Hello, World!");
-        assert_eq!(scan.chunks.len(), 1);
-        assert!(matches!(
-            scan.chunks[0],
-            InputChunk::Ascii { start: 0, end: 13 }
-        ));
-        assert!(scan.codepoints.is_empty());
-    }
-
-    #[test]
-    fn pre_scan_pure_cjk() {
-        let input = "中国人";
-        let scan = pre_scan(input);
-        assert_eq!(scan.chunks.len(), 1);
-        match &scan.chunks[0] {
-            InputChunk::Cjk {
-                start,
-                end,
-                cp_offset,
-                count,
-            } => {
-                assert_eq!(*start, 0);
-                assert_eq!(*end, 9);
-                assert_eq!(*cp_offset, 0);
-                assert_eq!(*count, 3);
-            },
-            _ => panic!("expected Cjk chunk"),
-        }
-        assert_eq!(scan.codepoints.len(), 3);
-        assert_eq!(scan.codepoints[0], '中' as u32);
-        assert_eq!(scan.codepoints[1], '国' as u32);
-        assert_eq!(scan.codepoints[2], '人' as u32);
-    }
-
-    #[test]
-    fn pre_scan_mixed_ascii_cjk() {
-        let input = "Hello中国World";
-        let scan = pre_scan(input);
-        assert_eq!(scan.chunks.len(), 3);
-        assert!(matches!(scan.chunks[0], InputChunk::Ascii { .. }));
-        assert!(matches!(scan.chunks[1], InputChunk::Cjk { .. }));
-        assert!(matches!(scan.chunks[2], InputChunk::Ascii { .. }));
-    }
-
-    #[test]
-    fn pre_scan_other_unicode() {
-        // Japanese hiragana: lead bytes outside 0xE4..0xE9 range
-        let input = "こんにちは";
-        let scan = pre_scan(input);
-        // All characters should be classified as Other
-        for chunk in &scan.chunks {
-            assert!(matches!(chunk, InputChunk::Other { .. }));
-        }
-        assert!(scan.codepoints.is_empty());
-    }
-
     // -- Fusion correctness tests ---------------------------------------------
 
     #[test]
@@ -651,7 +489,7 @@ mod tests {
 
     #[test]
     fn fused_pinyin_applies_tone_sandhi() {
-        // Regression: convert_prescan must apply tone sandhi for 一/不,
+        // Regression: the pipeline must apply tone sandhi for 一/不,
         // matching the standalone convert() path.
         let dict = DictData::global();
         let input = "不对";

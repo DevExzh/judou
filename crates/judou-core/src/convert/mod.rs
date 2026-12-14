@@ -555,23 +555,6 @@ impl<'a> Converter<'a> {
         output
     }
 
-    /// Convert using pre-scanned chunks (pipeline fusion path).
-    ///
-    /// The conversion loop decodes 3-byte characters inline, which is
-    /// cheaper than reading the pre-decoded codepoints back, so this simply
-    /// runs the standalone conversion. The output is identical: phrase
-    /// matches crossing chunk boundaries behave exactly as in
-    /// [`Self::convert_into`].
-    pub(crate) fn convert_prescan(
-        &self,
-        input: &str,
-        _chunks: &[crate::pipeline::InputChunk],
-        _codepoints: &[u32],
-        output: &mut String,
-    ) {
-        self.convert_into(input, output);
-    }
-
     /// Like `convert`, but appends into a caller-provided buffer.
     pub fn convert_into(&self, input: &str, output: &mut String) {
         self.tables.convert_into::<true>(input, output);
