@@ -1,6 +1,5 @@
-//! Scalar direct-gather Plain pinyin output must match the canonical
-//! `convert` fast path with `PinyinStyle::Plain` byte-for-byte on every
-//! corpus we ship tests for.
+//! Plain pinyin and the equivalent options-based call must agree on
+//! every test corpus.
 
 use judou_core::{Judou, PinyinOptions, PinyinStyle};
 

@@ -414,7 +414,7 @@ impl<'a> PipelineResult<'a> {
 
     /// Returns pinyin syllables if pinyin was requested. CJK syllables
     /// are `Cow::Borrowed` from the static dictionary blob; non-CJK
-    /// passthrough characters are `Cow::Owned`.
+    /// output also borrows ASCII and common punctuation.
     pub fn pinyin(&self) -> Option<&[Cow<'static, str>]> {
         self.pinyin.as_deref()
     }

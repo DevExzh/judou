@@ -2,23 +2,8 @@
 
 //! Pinyin conversion module.
 //!
-//! Converts CJK characters to their pinyin (romanized) readings. Two
-//! code paths are used:
-//!
-//! 1. **Flat table fast path** (~85% of chars): a `[u16; 0x5200]` table
-//!    maps `(codepoint - CJK_BASE)` to a syllable index. Non-polyphonic
-//!    characters are resolved in O(1).
-//!
-//! 2. **Phrase trie slow path** (~15%): polyphonic characters (flat table
-//!    value `0xFFFF`) are disambiguated by context using a longest-prefix
-//!    match on the pinyin phrase trie.
-//!
-//! This module file is the top-level dispatcher. The conversion hot
-//! loops live in [`gather`]; the runtime formatter lives in [`format`];
-//! the (`不` / `一`) tone-sandhi pass lives in [`sandhi`]; the heteronym
-//! hot loop lives in [`heteronym`]; the [`PinyinSyllable`] view lives in
-//! [`syllable`]; the static-dispatch `(style, flags) -> &'static [...]`
-//! lookup lives in [`tables`].
+//! All styles resolve phrase readings before applying sandhi and formatting.
+//! Heteronym conversion instead expands each character independently.
 
 pub mod syllable;
 pub use syllable::PinyinSyllable;
@@ -27,50 +12,27 @@ pub(crate) mod tables;
 
 pub mod gather;
 
-pub(crate) mod tonemark_borrowed;
+mod backend;
 
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) mod plain_borrowed_scalar;
-#[cfg(feature = "test-hooks")]
-pub mod plain_borrowed_scalar;
-
-// Architecture-specific Plain backends; runtime dispatch lives in
-// `plain_borrowed.rs`.
-#[cfg(all(target_arch = "x86_64", not(feature = "test-hooks")))]
-pub(crate) mod plain_borrowed_avx2;
+// Keep explicit backends available for cross-architecture parity tests.
 #[cfg(all(target_arch = "x86_64", feature = "test-hooks"))]
 pub mod plain_borrowed_avx2;
-
-// AVX-512 widened (32 char/iter) variant, feature-gated via
-// `plain-avx512` (default OFF — adoption is uneven on consumer Zen).
-#[cfg(all(
-    target_arch = "x86_64",
-    feature = "plain-avx512",
-    not(feature = "test-hooks")
-))]
-pub(crate) mod plain_borrowed_avx512;
 #[cfg(all(
     target_arch = "x86_64",
     feature = "plain-avx512",
     feature = "test-hooks"
 ))]
 pub mod plain_borrowed_avx512;
-
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) mod plain_tables;
 #[cfg(feature = "test-hooks")]
-pub mod plain_tables;
+pub mod plain_borrowed_scalar;
 
 pub(crate) mod format;
 pub use format::{format_syllable, format_syllable_with};
 
 pub(crate) mod heteronym;
+mod output;
 
 mod sandhi;
-
-pub(crate) mod plain_cow_writer;
-
-pub(crate) mod plain_borrowed;
 
 pub(crate) mod pool;
 
@@ -78,7 +40,6 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::dict::DictData;
-use crate::trie::DATrie;
 
 use gather::Scratch;
 
@@ -189,33 +150,34 @@ impl PinyinOptions {
 ///
 /// Holds references to the flat lookup table (fast path) and the phrase
 /// trie (slow path). The struct is cheap to construct — it borrows
-/// static data and allocates only a small `Vec<&str>` for syllable
-/// references.
+/// static data and reuses scratch space across conversions.
 pub struct PinyinConverter<'a> {
-    pub(super) flat_table: &'a [u16; 0x5200],
-    pub(super) phrase_trie: &'a DATrie<'static>,
-    pub(super) char_trie: &'a DATrie<'static>,
-    pub(super) syllables: &'static [&'static str],
-    pub(super) syllable_refs: &'static [&'static str],
+    dict: &'a DictData,
     pub(super) scratch: RefCell<Scratch>,
-    pub(super) plain_fn: plain_borrowed::PlainFn,
+    backend: backend::Backend,
 }
 
 impl<'a> PinyinConverter<'a> {
     /// Create a pinyin converter from dictionary data.
+    ///
+    /// ToneMark reads from the supplied dictionary's syllable list.
+    /// The precomputed style and sandhi tables use the built-in syllable
+    /// indices, so custom tries should preserve that numbering.
     pub fn new(dict: &'a DictData) -> Self {
-        let syllables = dict.syllables();
-        // Force sandhi lookup tables off the hot path into construction.
-        let _ = sandhi::sandhi_map();
-        let _ = sandhi::sandhi_yi_tone23();
         Self {
-            flat_table: dict.pinyin_char_table(),
-            phrase_trie: dict.pinyin_phrase_trie(),
-            char_trie: dict.pinyin_char_trie(),
-            syllables,
-            syllable_refs: syllables,
+            dict,
             scratch: RefCell::new(Scratch::default()),
-            plain_fn: plain_borrowed::select_plain_fn(),
+            backend: backend::Backend::detect(),
+        }
+    }
+
+    /// Only the built-in trie is covered by the generated bitset. Allow
+    /// every CJK position when a caller supplies a different dictionary.
+    fn phrase_starters(&self) -> &'static [u64; crate::dict::CJK_TABLE_LEN / 64] {
+        if self.dict.is_global() {
+            self.dict.pinyin_phrase_starter_bitset()
+        } else {
+            &[u64::MAX; crate::dict::CJK_TABLE_LEN / 64]
         }
     }
 
@@ -238,10 +200,9 @@ impl<'a> PinyinConverter<'a> {
     /// CJK character and passing through non-CJK characters unchanged.
     ///
     /// Returns `Vec<Cow<'static, str>>`: CJK syllables borrow from the
-    /// static dictionary blob (zero per-syllable allocation); non-CJK
-    /// passthrough characters are `Cow::Owned`.
+    /// static dictionary blob. ASCII and common punctuation are also borrowed.
     pub fn convert(&self, input: &str, style: PinyinStyle) -> Vec<Cow<'static, str>> {
-        gather::convert(self, input, style)
+        gather::convert(self, input, &PinyinOptions::with_style(style))
     }
 
     /// Convert input text to pinyin using the given [`PinyinOptions`].
@@ -249,54 +210,13 @@ impl<'a> PinyinConverter<'a> {
     /// Same return-type note as [`Self::convert`]: CJK syllables are
     /// `Cow::Borrowed` from the static blob.
     pub fn convert_with(&self, input: &str, opts: &PinyinOptions) -> Vec<Cow<'static, str>> {
-        // Plain + !v_to_u takes the dispatched fast path; everything else falls through.
-        if opts.style == PinyinStyle::Plain && !opts.v_to_u {
-            return (self.plain_fn)(self, input);
-        }
-        let (tone_mark_result, has_pinyin, sandhi_indices) = gather::convert_raw(self, input);
-        if opts.style == PinyinStyle::ToneMark && !opts.v_to_u {
-            return tone_mark_result;
-        }
-        // Wire `pick_table_if_baked` into the options-aware owned path so
-        // every style (including Bopomofo/BopomofoFirst) with a pre-baked
-        // blob hits a single `&'static [&'static str]` lookup instead of
-        // the runtime `format_syllable_with`. For option combinations
-        // that are not baked (e.g. `ToneNumberInline + v_to_u=true`) we
-        // keep the runtime formatter for correctness.
-        if let Some(table) = tables::pick_table_if_baked(opts) {
-            tone_mark_result
-                .iter()
-                .zip(has_pinyin.iter())
-                .zip(sandhi_indices.iter())
-                .map(|((s, &is_pinyin), &idx)| -> Cow<'static, str> {
-                    if is_pinyin && idx != SANDHI_SENTINEL {
-                        Cow::Borrowed(table[idx as usize])
-                    } else if is_pinyin {
-                        Cow::Owned(format_syllable_with(s, opts))
-                    } else {
-                        s.clone()
-                    }
-                })
-                .collect()
-        } else {
-            tone_mark_result
-                .iter()
-                .zip(has_pinyin.iter())
-                .map(|(s, &is_pinyin)| -> Cow<'static, str> {
-                    if is_pinyin {
-                        Cow::Owned(format_syllable_with(s, opts))
-                    } else {
-                        s.clone()
-                    }
-                })
-                .collect()
-        }
+        gather::convert(self, input, opts)
     }
 
     /// Convert input text to pinyin, returning all possible readings for
     /// each polyphonic character (heteronym mode).
     pub fn convert_heteronym(&self, input: &str) -> Vec<Vec<Cow<'static, str>>> {
-        heteronym::convert_heteronym(self, input)
+        heteronym::convert(self, input, &PinyinOptions::default())
     }
 
     /// Heteronym mode honouring [`PinyinOptions`].
@@ -305,7 +225,7 @@ impl<'a> PinyinConverter<'a> {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<Vec<Cow<'static, str>>> {
-        heteronym::convert_heteronym_with(self, input, opts)
+        heteronym::convert(self, input, opts)
     }
 
     // -----------------------------------------------------------------------
@@ -327,30 +247,12 @@ impl<'a> PinyinConverter<'a> {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<PinyinSyllable<'static>> {
-        if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
-            tonemark_borrowed::convert_tonemark_borrowed(self, input)
-        } else if matches!(opts.style, PinyinStyle::Plain) && !opts.v_to_u {
-            (self.plain_fn)(self, input)
-                .into_iter()
-                .map(|c| match c {
-                    Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
-                    Cow::Owned(s) => PinyinSyllable::owned(s),
-                })
-                .collect()
-        } else {
-            self.convert_with(input, opts)
-                .into_iter()
-                .map(|c| match c {
-                    Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
-                    Cow::Owned(s) => PinyinSyllable::owned(s),
-                })
-                .collect()
-        }
+        gather::convert(self, input, opts)
     }
 
     /// Heteronym mode returning borrowed syllables.
     pub fn convert_heteronym_ref(&self, input: &str) -> Vec<Vec<PinyinSyllable<'static>>> {
-        heteronym::convert_heteronym_tonemark_borrowed(self, input)
+        heteronym::convert(self, input, &PinyinOptions::default())
     }
 
     /// Heteronym mode with options.
@@ -359,21 +261,7 @@ impl<'a> PinyinConverter<'a> {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<Vec<PinyinSyllable<'static>>> {
-        if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
-            heteronym::convert_heteronym_tonemark_borrowed(self, input)
-        } else {
-            self.convert_heteronym_with(input, opts)
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|c| match c {
-                            Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
-                            Cow::Owned(s) => PinyinSyllable::owned(s),
-                        })
-                        .collect()
-                })
-                .collect()
-        }
+        heteronym::convert(self, input, opts)
     }
 
     /// Convert using pre-scanned chunks (pipeline fusion path).

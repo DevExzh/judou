@@ -486,10 +486,9 @@ impl DictData {
             .as_slice()
     }
 
-    /// Bit `(cp - CJK_BASE)` is set iff the pinyin phrase trie contains a
-    /// multi-character phrase starting at codepoint `cp`. Used by the Plain
-    /// fast path to skip the
-    /// `longest_prefix_match` call on ~95% of characters.
+    /// Bit `(cp - CJK_BASE)` is set iff the built-in phrase trie contains a
+    /// multi-character phrase starting at codepoint `cp`. This bitset does
+    /// not reflect changes to a custom dictionary's phrase trie.
     pub fn pinyin_phrase_starter_bitset(&self) -> &'static [u64; 328] {
         PINYIN_PHRASE_STARTER_BITSET_DECODED
             .get_or_init(|| decode_phrase_starter_bitset(PINYIN_PHRASE_STARTER_BITSET_BYTES))
@@ -1240,6 +1239,86 @@ mod tests {
     }
 
     // -- PHRASE_STARTER_BITSET spot check ------------------------------------
+
+    #[test]
+    fn custom_pinyin_phrase_can_add_a_new_starter() {
+        use crate::pinyin::{PinyinConverter, PinyinOptions, PinyinStyle::*, format_syllable};
+        use crate::trie::build::{build_datrie, serialize_trie};
+
+        let mut dict = _build_dict_data();
+        // 兙 has no reading or phrase in the built-in dictionary. This
+        // exercises the phrase fallback even in heteronym mode.
+        let off = ('兙' as u32 - CJK_BASE) as usize;
+        assert_eq!(
+            dict.pinyin_phrase_starter_bitset()[off / 64] & (1 << (off % 64)),
+            0
+        );
+        assert_eq!(dict.pinyin_char_trie.default_reading('兙'), None);
+
+        // One four-byte offset followed by the count and two LE indices.
+        let input = "兙妈";
+        let mut trie = build_datrie(&[(input.as_bytes().to_vec(), 4u32.to_le_bytes().to_vec())]);
+        trie.values.push(2);
+        for reading in ["zhōng", "guó"] {
+            let idx = dict.syllables.iter().position(|&s| s == reading).unwrap();
+            trie.values.extend_from_slice(&(idx as u16).to_le_bytes());
+        }
+        static BLOB: OnceLock<Vec<u8>> = OnceLock::new();
+        dict.pinyin_phrase_trie =
+            DATrie::from_bytes(BLOB.get_or_init(|| serialize_trie(&trie))).unwrap();
+        let conv = PinyinConverter::new(&dict);
+        for style in [
+            Plain,
+            ToneMark,
+            ToneNumber,
+            ToneNumberInline,
+            Initial,
+            FirstLetter,
+            Final,
+            FinalPlain,
+            FinalToneNumber,
+            Bopomofo,
+            BopomofoFirst,
+        ] {
+            let expected = ["zhōng", "guó"].map(|s| format_syllable(s, style));
+            assert_eq!(conv.convert(input, style), expected, "{style:?}");
+            // Heteronym takes only the missing reading from the phrase.
+            let rows = conv.convert_heteronym_with(input, &PinyinOptions::with_style(style));
+            let expected = ["zhōng", "mā"].map(|s| vec![format_syllable(s, style)]);
+            assert_eq!(rows, expected, "{style:?}");
+        }
+    }
+
+    #[test]
+    fn custom_pinyin_indices_outside_the_syllable_list_return_question_marks() {
+        use crate::pinyin::{PinyinConverter, PinyinOptions, PinyinStyle::*};
+
+        static TABLE: [u16; CJK_TABLE_LEN] = {
+            let mut table = [u16::MAX - 1; CJK_TABLE_LEN];
+            table[('不' as u32 - CJK_BASE) as usize] = u16::MAX;
+            table[('妈' as u32 - CJK_BASE) as usize] = 0;
+            table[('人' as u32 - CJK_BASE) as usize] = 1;
+            table
+        };
+        let mut dict = _build_dict_data();
+        dict.pinyin_char_table = &TABLE;
+        dict.pinyin_phrase_trie = DATrie::empty();
+        // Even sandhi lookahead must tolerate an invalid next index.
+        let conv = PinyinConverter::new(&dict);
+        assert_eq!(conv.convert("不对", ToneMark), ["bù", "?"]);
+
+        dict.syllables = &["mā"];
+        let conv = PinyinConverter::new(&dict);
+        assert_eq!(conv.convert("妈人", ToneMark), ["mā", "?"]);
+        assert_eq!(conv.convert("人", Plain), ["?"]);
+        assert_eq!(conv.convert_heteronym("人"), [["?"]]);
+        let opts = PinyinOptions {
+            style: ToneNumber,
+            v_to_u: true,
+            ..Default::default()
+        };
+        assert_eq!(conv.convert_with("人", &opts), ["?"]);
+    }
 
     #[test]
     fn phrase_starter_bitset_matches_trie() {

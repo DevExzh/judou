@@ -7,9 +7,9 @@
 
 use crate::PinyinOptions;
 use crate::PinyinStyle;
+use crate::dict::DictData;
 
-pub(crate) fn pick_table(opts: &PinyinOptions) -> &'static [&'static str] {
-    let d = crate::dict::DictData::global();
+pub(crate) fn pick_table(d: &DictData, opts: &PinyinOptions) -> &'static [&'static str] {
     use PinyinStyle::*;
     // Tuple order: (style, v_to_u, strict_initial, neutral_tone_with_five).
     // `v_to_u` and `strict_initial` default to `false`; the variant blob is
@@ -58,7 +58,10 @@ pub(crate) fn pick_table(opts: &PinyinOptions) -> &'static [&'static str] {
 ///
 /// Anything else (e.g. `ToneNumberInline + v_to_u`, `Bopomofo + v_to_u`)
 /// has no baked blob and must route through the runtime formatter.
-pub(crate) fn pick_table_if_baked(opts: &PinyinOptions) -> Option<&'static [&'static str]> {
+pub(crate) fn pick_table_if_baked(
+    d: &DictData,
+    opts: &PinyinOptions,
+) -> Option<&'static [&'static str]> {
     use PinyinStyle::*;
     let baked = match opts.style {
         // v_to_u is baked for Plain only; other styles ignore it in
@@ -75,7 +78,7 @@ pub(crate) fn pick_table_if_baked(opts: &PinyinOptions) -> Option<&'static [&'st
             !opts.v_to_u && !opts.strict_initial && opts.neutral_tone_with_five
         },
     };
-    if baked { Some(pick_table(opts)) } else { None }
+    baked.then(|| pick_table(d, opts))
 }
 
 #[cfg(test)]
@@ -88,8 +91,9 @@ mod tests {
             style: PinyinStyle::Plain,
             ..Default::default()
         };
-        let t = pick_table(&opts);
-        assert_eq!(t.len(), crate::dict::DictData::global().syllables().len());
+        let d = DictData::global();
+        let t = pick_table(d, &opts);
+        assert_eq!(t.len(), d.syllables().len());
     }
 
     #[test]
@@ -99,8 +103,8 @@ mod tests {
             v_to_u: true,
             ..Default::default()
         };
-        let t = pick_table(&opts);
-        let d = crate::dict::DictData::global();
+        let d = DictData::global();
+        let t = pick_table(d, &opts);
         let nuu = d.syllables().iter().position(|s| *s == "nǚ").unwrap();
         // `push_vowel_plainstyle` (src/pinyin/mod.rs:1321-1331) rewrites ü
         // to the two ASCII chars `u:` under `v_to_u=true`. The plan text
@@ -111,7 +115,7 @@ mod tests {
 
     #[test]
     fn pick_table_tone_number_suppresses_neutral_five_when_flag_false() {
-        let d = crate::dict::DictData::global();
+        let d = DictData::global();
         let default_opts = PinyinOptions {
             style: PinyinStyle::ToneNumber,
             ..Default::default()
@@ -126,12 +130,12 @@ mod tests {
         // this proves the dispatcher chose the specific blob — not merely a
         // blob that happens to have equal contents.
         assert!(std::ptr::eq(
-            pick_table(&default_opts),
+            pick_table(d, &default_opts),
             d.syllables_tone_number()
         ));
         // flag=false picks the `_neutral5` blob (suppresses trailing 5).
         assert!(std::ptr::eq(
-            pick_table(&flipped),
+            pick_table(d, &flipped),
             d.syllables_tone_number_neutral5()
         ));
     }
@@ -155,7 +159,7 @@ mod tests {
                 style,
                 ..Default::default()
             };
-            let t = pick_table(&opts);
+            let t = pick_table(DictData::global(), &opts);
             assert!(!t.is_empty(), "{style:?} dispatch returned empty");
         }
     }

@@ -1,265 +1,118 @@
-//! Heteronym (polyphonic "all readings") conversion path. Mirrors the
-//! monophonic ToneMark hot loop but for every polyphonic codepoint
-//! emits **all** readings, borrowed from the global ToneMark syllable
-//! table when possible. Sandhi is not run in heteronym mode (each cell
-//! already carries every reading).
+//! Expand each character independently, without tone sandhi.
 
 use super::{
-    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions, PinyinSyllable,
-    format::format_syllable_with,
-    gather::{self, Scratch},
+    CJK_BASE, CJK_LIMIT, POLYPHONIC, PinyinConverter, PinyinOptions,
+    output::{ASCII, Formatter, Output, passthrough},
 };
-use crate::dict::DictData;
-use std::borrow::Cow;
 
-/// Heteronym borrowed hot loop. Called from
-/// [`PinyinConverter::convert_heteronym_tonemark_borrowed`] (a thin
-/// forwarder kept in `pinyin/mod.rs` for API stability).
-pub(super) fn convert_heteronym_tonemark_borrowed<'a>(
-    conv: &PinyinConverter<'a>,
-    input: &str,
-) -> Vec<Vec<PinyinSyllable<'static>>> {
-    let dict = DictData::global();
-    let static_syllables: &'static [&'static str] = dict.syllables();
-    let syl_static = |idx: u16| -> &'static str {
-        let i = idx as usize;
-        debug_assert!(i < static_syllables.len(), "syllable idx OOB");
-        static_syllables[i]
-    };
-
-    // Produce a row of borrowed syllables from a list of heteronym
-    // syllable indices. The heteronym blob guarantees each `idx` points at
-    // a valid `static_syllables` slot, so every element of the row can
-    // be a zero-allocation borrow.
-    let row_from_indices = |idx_list: &'static [u16]| -> Vec<PinyinSyllable<'static>> {
-        idx_list
-            .iter()
-            .map(|&i| PinyinSyllable::borrowed(syl_static(i)))
-            .collect()
-    };
-
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut pos: usize = 0;
-    let mut result: Vec<Vec<PinyinSyllable<'static>>> = Vec::with_capacity(input.len() / 2);
-
-    // Hold a single mutable borrow of the scratch cell for the whole
-    // call and split it via destructuring. None of the helper calls
-    // below (`gather::disambiguate`, `dict.heteronym_indices`,
-    // `conv.char_trie.default_reading`) touch `conv.scratch`, so no
-    // nested borrows are required.
-    let mut scratch_guard = conv.scratch.borrow_mut();
-    let Scratch {
-        codepoints,
-        indices,
-        run_byte_offsets,
-        ..
-    } = &mut *scratch_guard;
-    run_byte_offsets.clear();
-
-    while pos < len {
-        // --- ASCII fast lane ---
-        let skip = crate::simd::ascii_skip(&bytes[pos..]);
-        if skip > 0 {
-            for i in 0..skip {
-                let s = input[pos + i..pos + i + 1].to_owned();
-                result.push(vec![PinyinSyllable::owned(s)]);
-            }
-            pos += skip;
-            continue;
-        }
-
-        // --- Collect a non-ASCII run and SIMD-gather syllable indices
-        // in one batch. The run runs from `pos` until the next ASCII byte
-        // (or end of input). Polyphonic resolution and out-of-range
-        // fallback remain per-position.
-        let run_start = pos;
-        run_byte_offsets.clear();
-        codepoints.clear();
-        let mut scan = pos;
-        while scan < len {
-            let b = bytes[scan];
-            if b < 0x80 {
-                break;
-            }
-            // SAFETY: `input` is valid UTF-8, so any non-ASCII byte
-            // begins a valid multi-byte sequence.
-            let ch = input[scan..].chars().next().unwrap();
-            run_byte_offsets.push(scan);
-            codepoints.push(ch as u32);
-            scan += ch.len_utf8();
-        }
-        gather::gather_cjk_run(codepoints, &conv.flat_table[..], indices);
-
-        let run_len = run_byte_offsets.len();
-        let mut i = 0;
-        while i < run_len {
-            debug_assert_eq!(pos, run_byte_offsets[i]);
-            let cp = codepoints[i];
-            // SAFETY: cp was decoded from valid UTF-8 above.
-            let ch = unsafe { char::from_u32_unchecked(cp) };
-            let ch_len = ch.len_utf8();
-
-            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
-                // Use the SIMD-gathered syllable index for the monophonic
-                // fast path.
-                let syllable_idx = indices[i];
-
-                if syllable_idx == POLYPHONIC {
-                    // O(log N) lookup.
-                    let idx_list = dict.heteronym_indices(cp);
-                    if !idx_list.is_empty() {
-                        result.push(row_from_indices(idx_list));
-                    } else {
-                        // No heteronym blob entry: char is polyphonic per
-                        // the flat table but the build step decided it
-                        // resolves via phrase / context heuristics. Fall
-                        // through to the old scalar path.
-                        let resolved = gather::disambiguate(conv, input, pos, ch);
-                        // Try to borrow if it matches a stored syllable.
-                        let sy = static_syllables
-                            .iter()
-                            .find(|t| **t == resolved.as_str())
-                            .map(|&t| PinyinSyllable::borrowed(t))
-                            .unwrap_or_else(|| PinyinSyllable::owned(resolved));
-                        result.push(vec![sy]);
-                    }
-                } else {
-                    result.push(vec![PinyinSyllable::borrowed(syl_static(syllable_idx))]);
-                }
-            } else {
-                // CJK Extension A/B and special characters. The SIMD
-                // gather wrote 0 here (out-of-range sentinel); fall back
-                // to the scalar non-CJK-range path.
-                let idx_list = dict.heteronym_indices(cp);
-                if !idx_list.is_empty() {
-                    result.push(row_from_indices(idx_list));
-                } else if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
-                    result.push(vec![PinyinSyllable::borrowed(syl_static(reading_idx))]);
-                } else {
-                    result.push(vec![PinyinSyllable::owned(ch.to_string())]);
-                }
-            }
-
-            pos += ch_len;
-            i += 1;
-        }
-
-        // Sanity: the run must have advanced `pos` past `run_start`,
-        // otherwise the outer loop would spin forever.
-        debug_assert!(pos > run_start || run_len == 0);
-        // If the run was empty (pos was already at EOF or produced no
-        // codepoints), bail to avoid an infinite loop.
-        if run_len == 0 {
-            break;
-        }
-    }
-
-    result
-}
-
-// ---------------------------------------------------------------------------
-// Owned-string heteronym path (`convert_heteronym`, `convert_heteronym_with`)
-// ---------------------------------------------------------------------------
-
-/// Owned-string heteronym hot loop (mirror of
-/// [`PinyinConverter::convert_heteronym`]).
-pub(super) fn convert_heteronym(
-    conv: &PinyinConverter<'_>,
-    input: &str,
-) -> Vec<Vec<Cow<'static, str>>> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut pos: usize = 0;
-    let mut result: Vec<Vec<Cow<'static, str>>> = Vec::with_capacity(input.len() / 2);
-
-    while pos < len {
-        let skip = crate::simd::ascii_skip(&bytes[pos..]);
-        if skip > 0 {
-            for i in 0..skip {
-                result.push(vec![Cow::Owned(input[pos + i..pos + i + 1].to_owned())]);
-            }
-            pos += skip;
-            continue;
-        }
-
-        let ch = match input[pos..].chars().next() {
-            Some(c) => c,
-            None => break,
-        };
-        let ch_len = ch.len_utf8();
-        let cp = ch as u32;
-
-        if (CJK_BASE..CJK_LIMIT).contains(&cp) {
-            let idx = (cp - CJK_BASE) as usize;
-            let syllable_idx = conv.flat_table[idx];
-
-            if syllable_idx == POLYPHONIC {
-                if let Some(readings) = conv.char_trie.all_readings_for_char(ch, conv.syllable_refs)
-                {
-                    result.push(readings.into_iter().map(Cow::Owned).collect());
-                } else {
-                    let resolved = gather::disambiguate(conv, input, pos, ch);
-                    result.push(vec![Cow::Owned(resolved)]);
-                }
-            } else {
-                result.push(vec![Cow::Borrowed(gather::syllable_str(
-                    conv,
-                    syllable_idx,
-                ))]);
-            }
-        } else if let Some(readings) = conv.char_trie.all_readings_for_char(ch, conv.syllable_refs)
-        {
-            result.push(readings.into_iter().map(Cow::Owned).collect());
-        } else if let Some(reading_idx) = conv.char_trie.default_reading(ch) {
-            result.push(vec![Cow::Borrowed(gather::syllable_str(conv, reading_idx))]);
-        } else {
-            result.push(vec![Cow::Owned(ch.to_string())]);
-        }
-
-        pos += ch_len;
-    }
-
-    result
-}
-
-/// Heteronym mode honouring [`PinyinOptions`] (mirror of
-/// [`PinyinConverter::convert_heteronym_with`]).
-pub(super) fn convert_heteronym_with(
+pub(super) fn convert<T: Output>(
     conv: &PinyinConverter<'_>,
     input: &str,
     opts: &PinyinOptions,
-) -> Vec<Vec<Cow<'static, str>>> {
-    let raw = convert_heteronym(conv, input);
-    let has_pinyin: Vec<bool> = {
-        let mut flags: Vec<bool> = Vec::with_capacity(raw.len());
-        let mut input_chars = input.chars();
-        for _ in &raw {
-            match input_chars.next() {
-                Some(ch) => {
-                    let cp = ch as u32;
-                    let is_cjk = (CJK_BASE..CJK_LIMIT).contains(&cp);
-                    let is_ext = (0x3400..0x4DC0).contains(&cp)
-                        || (0x20000..0x30000).contains(&cp)
-                        || cp == 0x3007;
-                    flags.push(is_cjk || is_ext);
-                },
-                None => flags.push(false),
-            }
+) -> Vec<Vec<T>> {
+    let dict = conv.dict;
+    let format = Formatter::new(opts, dict);
+    let starters = conv.phrase_starters();
+    let mut result = Vec::with_capacity(input.chars().count());
+    let bytes = input.as_bytes();
+    for (pos, ch) in input.char_indices() {
+        if ch.is_ascii() {
+            result.push(vec![T::from(ASCII[ch as usize])]);
+            continue;
         }
-        flags
-    };
-    raw.into_iter()
-        .zip(has_pinyin)
-        .map(|(group, is_pinyin)| {
-            if is_pinyin {
-                group
-                    .iter()
-                    .map(|s| Cow::Owned(format_syllable_with(s, opts)))
-                    .collect()
+        let cp = ch as u32;
+        let cjk = (CJK_BASE..CJK_LIMIT).contains(&cp);
+        let off = cp.wrapping_sub(CJK_BASE) as usize;
+        if cjk && dict.pinyin_char_table[off] != POLYPHONIC {
+            result.push(vec![format.reading(dict.pinyin_char_table[off])]);
+            continue;
+        }
+
+        // The char trie stores all readings in dictionary order as the
+        // same length-prefixed LE indices as a phrase. Borrow that slice
+        // directly, avoiding both a binary search and an intermediate row.
+        let tail = &bytes[pos..];
+        if let Some(value) = dict.pinyin_char_trie.exact_match(&tail[..ch.len_utf8()])
+            && let Some(indices) = dict
+                .pinyin_char_trie
+                .phrase_pinyin_indices_bytes(value, usize::MAX)
+            && !indices.is_empty()
+        {
+            // Legacy heteronym formatting applies only to these ranges.
+            // Private-use characters can have unformatted dictionary readings.
+            let styled = cjk || matches!(cp, 0x3400..0x4DC0 | 0x20000..0x30000 | 0x3007);
+            let row = indices
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| {
+                    let idx = u16::from_le_bytes(pair);
+                    if styled {
+                        format.reading(idx)
+                    } else {
+                        T::from(dict.syllables.get(idx as usize).copied().unwrap_or("?"))
+                    }
+                })
+                .collect();
+            result.push(row);
+        } else if cjk {
+            // A phrase may supply a missing reading, but never consume
+            // the following positions in heteronym mode.
+            let reading = if starters[off / 64] & (1 << (off % 64)) != 0
+                && let Some((_, value)) = dict.pinyin_phrase_trie.longest_prefix_match(tail)
+                && let Some(idx) = dict.pinyin_phrase_trie.get_first_pinyin_index(value)
+            {
+                format.reading(idx)
             } else {
-                group
-            }
-        })
-        .collect()
+                format.unknown()
+            };
+            result.push(vec![reading]);
+        } else if matches!(cp, 0x3400..0x4DC0 | 0x20000..0x30000 | 0x3007) {
+            // Unknown extension characters were passed through the runtime
+            // formatter by convert_heteronym_with.
+            result.push(vec![T::from(super::format_syllable_with(
+                &input[pos..pos + ch.len_utf8()],
+                opts,
+            ))]);
+        } else {
+            result.push(vec![passthrough(ch)]);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PinyinStyle;
+    use crate::dict::DictData;
+    use std::borrow::Cow;
+
+    #[test]
+    fn all_readings_borrow_in_dictionary_order() {
+        let dict = DictData::global();
+        let conv = PinyinConverter::new(dict);
+        let opts = PinyinOptions::with_style(PinyinStyle::ToneNumber);
+        let rows = conv.convert_heteronym_with("重㐤A，", &opts);
+        assert!(rows.iter().flatten().all(|s| matches!(s, Cow::Borrowed(_))));
+        for (row, ch) in rows.iter().zip(['重', '㐤']) {
+            let expected: Vec<_> = dict
+                .heteronym_indices(ch as u32)
+                .iter()
+                .map(|&idx| {
+                    super::super::format_syllable_with(dict.syllables()[idx as usize], &opts)
+                })
+                .collect();
+            assert_eq!(row, &expected);
+        }
+    }
+
+    #[test]
+    fn private_use_and_unmapped_extensions_keep_legacy_formatting() {
+        let conv = PinyinConverter::new(DictData::global());
+        let opts = PinyinOptions::with_style(PinyinStyle::ToneNumber);
+        let rows = conv.convert_heteronym_with("\u{e816}𠀁", &opts);
+        assert_eq!(rows[0], ["zuǒ", "yǒu"]);
+        assert_eq!(rows[1], ["𠀁5"]);
+    }
 }

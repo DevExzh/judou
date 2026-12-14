@@ -2,16 +2,9 @@
 
 //! Lock-free pool of [`PinyinConverter`] instances.
 //!
-//! Mirrors [`crate::segment::pool::SegmenterPool`]: a crossbeam
-//! `ArrayQueue` is used to recycle converters across pipeline / pinyin
-//! invocations so the per-call `PinyinConverter::new(dict)` cost
-//! (syllable-ref slice setup, scratch `RefCell`, plain-fn dispatch) is
-//! amortised. On `PooledPinyinConverter::drop` the instance is returned
-//! to the pool; when the pool is full the instance is dropped normally.
-//!
-//! The internal `Scratch` (codepoints / indices / sandhi / decode
-//! buffers) lives on the pooled `PinyinConverter` itself, so pooling a
-//! converter pools those buffers too.
+//! Each pooled converter retains its SIMD selection and scratch buffers
+//! for codepoints and syllable indices. Dropping the guard returns it to
+//! the queue, or frees it if the queue is full.
 
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
