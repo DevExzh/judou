@@ -16,17 +16,20 @@ pub(crate) struct Scratch {
     pub indices: Vec<u16>,
 }
 
+/// Minimum input length in codepoints to trigger the one-time construction
+/// of the built-in default reading cache. Shorter inputs can still reuse it.
+const DEFAULTS_MIN_CODEPOINTS: usize = 16 * 1024;
+
 /// Materialize default readings for the polyphonic slots once. Phrase
-/// matches still take precedence. Only long inputs pay the initial cost of
-/// walking the character trie for ~7,000 slots. Short inputs can reuse the
-/// table once it exists, or fall back to individual lookups.
+/// matches still take precedence. Building the cache walks the character
+/// trie for roughly 7,000 slots.
 fn defaults(conv: &PinyinConverter<'_>, count: usize) -> &'static [u16] {
     static DEFAULTS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
     let dict = conv.dict;
     if !dict.is_global() {
         return dict.pinyin_char_table;
     }
-    if count < 16 * 1024 {
+    if count < DEFAULTS_MIN_CODEPOINTS {
         return DEFAULTS.get().map_or(dict.pinyin_char_table, Vec::as_slice);
     }
     DEFAULTS.get_or_init(|| {
