@@ -48,6 +48,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
 
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps --all-features
+      - run: cargo doc --workspace --no-deps --all-features --document-private-items
+
   wasm:
     name: WASM
     runs-on: ubuntu-latest
@@ -74,6 +86,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
+      - name: Docs (wasm32)
+        working-directory: wasm
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --target wasm32-unknown-unknown
       - name: Test (node, scalar)
         working-directory: wasm
         run: wasm-pack test --node

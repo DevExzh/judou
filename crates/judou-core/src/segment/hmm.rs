@@ -34,7 +34,7 @@ pub struct HmmModel<'a> {
     /// Initial state log-probabilities. Length = NUM_STATES.
     pub initial: &'a [f64; NUM_STATES],
     /// Transition log-probabilities. `transition[from][to]`.
-    /// Shape: [NUM_STATES][NUM_STATES]. Invalid transitions store f64::NEG_INFINITY.
+    /// Shape: `[NUM_STATES][NUM_STATES]`. Invalid transitions store `f64::NEG_INFINITY`.
     pub transition: &'a [[f64; NUM_STATES]; NUM_STATES],
     /// Per-state emission tables.
     pub emission: &'a [HmmEmission<'a>; NUM_STATES],

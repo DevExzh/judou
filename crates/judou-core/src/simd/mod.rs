@@ -51,7 +51,7 @@ type PinyinGatherFn = fn(&[u32], &[u16], &mut [u16]);
 
 /// The set of function pointers for the four scanner primitives.
 ///
-/// Created once via [`Scanner::detect`] and cached in a process-global
+/// Created once via `Scanner::detect` and cached in a process-global
 /// [`OnceLock`].
 #[derive(Clone, Copy)]
 pub struct Scanner {

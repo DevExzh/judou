@@ -179,7 +179,7 @@ fn memchr_nul(input: &[u8], from: usize) -> usize {
 /// character when none does.
 ///
 /// Matches are discovered with one forward trie walk per character start
-/// (see [`MatchTable`]), then the greedy pick runs right to left.
+/// (see `MatchTable`), then the greedy pick runs right to left.
 ///
 /// Results are appended to `result` in left-to-right order.
 pub fn reverse_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usize>>) {

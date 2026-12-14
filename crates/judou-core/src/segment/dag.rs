@@ -9,9 +9,9 @@
 //! log-probability route.
 //!
 //! Two implementations with identical results exist:
-//! * [`best_route`] (used by `Segmenter`) walks positions right to left and
+//! * `best_route` (used by `Segmenter`) walks positions right to left and
 //!   consumes each position's edges immediately, so no edge list or
-//!   byte-to-char map is built; edge weights come from [`EdgeWeights`].
+//!   byte-to-char map is built; edge weights come from `EdgeWeights`.
 //! * The public [`build_dag`] + [`dp_route`] pair materialises the edges as
 //!   packed `u64`s in a flat [`Dag`], then runs the DP over it.
 
