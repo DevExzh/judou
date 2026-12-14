@@ -19,12 +19,12 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::dict::{DictData, HmmData};
-use dag::{EdgeWeights, Route, best_route, utf8_char_len};
+use dag::{EdgeWeights, Route, best_route, is_char_boundary_byte, utf8_char_len};
 use hmm::{
     CJK_BASE, CJK_TABLE_LEN, EmitRow, FastHmm, NUM_STATES, UNSEEN_EMISSION_PENALTY, ViterbiScratch,
     viterbi_str,
 };
-use mmseg::{bidirectional_max_match, forward_max_match, reverse_max_match};
+use mmseg::{MatchTable, bidirectional_max_match_with, forward_max_match, reverse_max_match_with};
 
 // ---------------------------------------------------------------------------
 // SegmentMode
@@ -118,9 +118,12 @@ pub struct Segmenter<'a> {
     // Reusable Viterbi scratch buffers (avoids per-call allocation).
     viterbi_scratch: ViterbiScratch,
     /// CutForSearch scratch: character positions of one word, and the
-    /// recycled buffer of DAG ranges.
+    /// recycled buffer of DAG ranges (also the bidirectional max-match
+    /// reverse-result scratch).
     char_positions: Vec<usize>,
     search_scratch: Vec<Range<usize>>,
+    /// Reverse / bidirectional max-match scratch.
+    match_table: MatchTable,
 }
 
 /// Tables derived from a [`DictData`] that never change after construction.
@@ -211,6 +214,7 @@ impl<'a> Segmenter<'a> {
             viterbi_scratch: ViterbiScratch::new(),
             char_positions: Vec::new(),
             search_scratch: Vec::new(),
+            match_table: MatchTable::default(),
         }
     }
 
@@ -251,10 +255,21 @@ impl<'a> Segmenter<'a> {
                 forward_max_match(bytes, self.dict.seg_trie(), &mut self.ranges);
             },
             SegmentMode::Reverse => {
-                reverse_max_match(bytes, self.dict.seg_trie(), &mut self.ranges);
+                reverse_max_match_with(
+                    bytes,
+                    self.dict.seg_trie(),
+                    &mut self.match_table,
+                    &mut self.ranges,
+                );
             },
             SegmentMode::Bidirectional => {
-                bidirectional_max_match(bytes, self.dict.seg_trie(), &mut self.ranges);
+                bidirectional_max_match_with(
+                    bytes,
+                    self.dict.seg_trie(),
+                    &mut self.match_table,
+                    &mut self.search_scratch,
+                    &mut self.ranges,
+                );
             },
         }
 
@@ -390,7 +405,7 @@ impl<'a> Segmenter<'a> {
                 char_positions.extend(
                     word.iter()
                         .enumerate()
-                        .filter(|&(_, &b)| (b as i8) >= -0x40)
+                        .filter(|&(_, &b)| is_char_boundary_byte(b))
                         .map(|(i, _)| range.start + i),
                 );
                 let char_count = char_positions.len();

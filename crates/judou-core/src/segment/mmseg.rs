@@ -32,23 +32,28 @@ pub fn forward_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usi
 const MAX_WORD_CHARS: usize = 20;
 
 /// Sentinel for "no dictionary word ends here" in [`MatchTable::best_start`].
-const NO_START: u32 = u32::MAX;
+const NO_START: usize = usize::MAX;
 
 /// Dictionary matches discovered by one forward trie walk per character
 /// start, shared by reverse and bidirectional max-match.
-struct MatchTable {
+///
+/// Offsets and indices are `usize`, so inputs of any length are handled.
+/// The buffers keep their capacity, so a table can be reused across calls
+/// (see [`reverse_max_match_with`]).
+#[derive(Default)]
+pub(crate) struct MatchTable {
     /// Byte offset of each character start, plus a sentinel `input.len()`.
     /// Characters are delimited with [`utf8_char_len`] stepping, exactly as
     /// the per-character scans of the original algorithm.
-    starts: Vec<u32>,
+    starts: Vec<usize>,
     /// `best_start[e]` (for `e` in `1..=num_chars`) is the smallest start
     /// character index `s` with `e - s <= MAX_WORD_CHARS` such that
     /// `input[starts[s]..starts[e]]` is a dictionary key, or [`NO_START`].
-    best_start: Vec<u32>,
+    best_start: Vec<usize>,
     /// `fwd_end[s]` is the end character index of the longest dictionary key
     /// starting at character `s` (no length bound), or `0` if none. Only
     /// filled when requested.
-    fwd_end: Vec<u32>,
+    fwd_end: Vec<usize>,
 }
 
 impl MatchTable {
@@ -59,28 +64,31 @@ impl MatchTable {
     /// on a character boundary. Under those rules a span is reported here iff
     /// `longest_prefix_match(span)` returns `span.len()`, which is the
     /// exact-match test the reverse scan used to perform per candidate.
-    fn build(input: &[u8], trie: &DATrie, want_forward: bool) -> Self {
+    fn fill(&mut self, input: &[u8], trie: &DATrie, want_forward: bool) {
         let len = input.len();
-        let mut starts = Vec::with_capacity(len / 3 + 2);
+        let starts = &mut self.starts;
+        starts.clear();
         let mut pos = 0;
         while pos < len {
-            starts.push(pos as u32);
+            starts.push(pos);
             pos += utf8_char_len(input[pos]);
         }
         let num_chars = starts.len();
-        starts.push(len as u32);
+        starts.push(len);
 
-        let mut best_start = vec![NO_START; num_chars + 1];
-        let mut fwd_end = if want_forward {
-            vec![0u32; num_chars]
-        } else {
-            Vec::new()
-        };
+        let best_start = &mut self.best_start;
+        best_start.clear();
+        best_start.resize(num_chars + 1, NO_START);
+        let fwd_end = &mut self.fwd_end;
+        fwd_end.clear();
+        if want_forward {
+            fwd_end.resize(num_chars, 0);
+        }
 
         // Byte offset of the next NUL at or after the current start.
         let mut next_nul = memchr_nul(input, 0);
         for s in 0..num_chars {
-            let start = starts[s] as usize;
+            let start = starts[s];
             if next_nul < start {
                 next_nul = memchr_nul(input, start);
             }
@@ -88,32 +96,29 @@ impl MatchTable {
             // MAX_WORD_CHARS characters.
             let mut limit = next_nul;
             if !want_forward {
-                let window_end = starts[(s + MAX_WORD_CHARS).min(num_chars)] as usize;
-                limit = limit.min(window_end);
+                limit = limit.min(starts[(s + MAX_WORD_CHARS).min(num_chars)]);
             }
             let mut k = s;
             for (end_rel, _value) in trie.common_prefix_iter(&input[start..limit]) {
-                let end = (start + end_rel) as u32;
+                let end = start + end_rel;
                 while starts[k] < end {
                     k += 1;
                 }
                 if starts[k] != end {
-                    // Ends inside a character: never a candidate span.
+                    // Ends inside a character. Impossible for valid UTF-8
+                    // keys on valid UTF-8 input (a matched key is itself a
+                    // sequence of whole characters); kept so that arbitrary
+                    // byte input never yields a span the original
+                    // per-candidate scan could not produce.
                     continue;
                 }
                 if k - s <= MAX_WORD_CHARS && best_start[k] == NO_START {
-                    best_start[k] = s as u32;
+                    best_start[k] = s;
                 }
                 if want_forward {
-                    fwd_end[s] = k as u32;
+                    fwd_end[s] = k;
                 }
             }
-        }
-
-        Self {
-            starts,
-            best_start,
-            fwd_end,
         }
     }
 
@@ -124,11 +129,10 @@ impl MatchTable {
         while e > 0 {
             let s = self.best_start[e];
             if s != NO_START {
-                let s = s as usize;
-                out.push(self.starts[s] as usize..self.starts[e] as usize);
+                out.push(self.starts[s]..self.starts[e]);
                 e = s;
             } else {
-                let start_byte = self.starts[e - 1] as usize;
+                let start_byte = self.starts[e - 1];
                 out.push(start_byte..start_byte + utf8_char_len(input[start_byte]));
                 e -= 1;
             }
@@ -136,17 +140,20 @@ impl MatchTable {
         out[first..].reverse();
     }
 
-    /// Left-to-right greedy pick; identical to [`forward_max_match`] (a
-    /// forward match always ends on a character boundary, so the forward
-    /// scan only ever visits entries of `starts`).
+    /// Left-to-right greedy pick, identical to [`forward_max_match`].
+    ///
+    /// Relies on dictionary keys being valid UTF-8: a key matched at a
+    /// character start then spans whole characters (under [`utf8_char_len`]
+    /// stepping, even on arbitrary bytes), so `longest_prefix_match` always
+    /// ends on an entry of `starts` and the forward scan only visits starts.
     fn forward(&self, input: &[u8], out: &mut Vec<Range<usize>>) {
         let num_chars = self.starts.len() - 1;
         let mut s = 0;
         while s < num_chars {
-            let start_byte = self.starts[s] as usize;
-            let e = self.fwd_end[s] as usize;
+            let start_byte = self.starts[s];
+            let e = self.fwd_end[s];
             if e != 0 {
-                out.push(start_byte..self.starts[e] as usize);
+                out.push(start_byte..self.starts[e]);
                 s = e;
             } else {
                 out.push(start_byte..start_byte + utf8_char_len(input[start_byte]));
@@ -176,10 +183,21 @@ fn memchr_nul(input: &[u8], from: usize) -> usize {
 ///
 /// Results are appended to `result` in left-to-right order.
 pub fn reverse_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usize>>) {
+    reverse_max_match_with(input, trie, &mut MatchTable::default(), result);
+}
+
+/// [`reverse_max_match`] using `table` as reusable scratch.
+pub(crate) fn reverse_max_match_with(
+    input: &[u8],
+    trie: &DATrie,
+    table: &mut MatchTable,
+    result: &mut Vec<Range<usize>>,
+) {
     if input.is_empty() {
         return;
     }
-    MatchTable::build(input, trie, false).reverse(input, result);
+    table.fill(input, trie, false);
+    table.reverse(input, result);
 }
 
 /// Bidirectional maximum match segmentation.
@@ -188,22 +206,40 @@ pub fn reverse_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usi
 /// with fewer single-character words. On tie, picks the forward result.
 /// Both directions share one set of trie walks.
 pub fn bidirectional_max_match(input: &[u8], trie: &DATrie, result: &mut Vec<Range<usize>>) {
+    bidirectional_max_match_with(
+        input,
+        trie,
+        &mut MatchTable::default(),
+        &mut Vec::new(),
+        result,
+    );
+}
+
+/// [`bidirectional_max_match`] using `table` and `reverse_result` as
+/// reusable scratch.
+pub(crate) fn bidirectional_max_match_with(
+    input: &[u8],
+    trie: &DATrie,
+    table: &mut MatchTable,
+    reverse_result: &mut Vec<Range<usize>>,
+    result: &mut Vec<Range<usize>>,
+) {
     if input.is_empty() {
         return;
     }
-    let table = MatchTable::build(input, trie, true);
+    table.fill(input, trie, true);
 
     let first = result.len();
     table.forward(input, result);
     let forward_singles = count_single_char_words(input, &result[first..]);
 
-    let mut reverse_result = Vec::new();
-    table.reverse(input, &mut reverse_result);
-    let reverse_singles = count_single_char_words(input, &reverse_result);
+    reverse_result.clear();
+    table.reverse(input, reverse_result);
+    let reverse_singles = count_single_char_words(input, reverse_result);
 
     if reverse_singles < forward_singles {
         result.truncate(first);
-        result.extend(reverse_result);
+        result.extend_from_slice(reverse_result);
     }
     // Forward wins on tie (already in `result`).
 }
