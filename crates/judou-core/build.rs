@@ -1529,15 +1529,15 @@ fn generate_dict_data_rs(
         }}
     }}
 
-    let seg_trie = DATrie::from_utf8_bytes(SEG_TRIE_DATA_BYTES)
+    let seg_trie = DATrie::from_bytes(SEG_TRIE_DATA_BYTES)
         .expect("build-generated seg_trie.bin is invalid");
-    let st_phrase_trie = DATrie::from_utf8_bytes(ST_PHRASE_TRIE_DATA_BYTES)
+    let st_phrase_trie = DATrie::from_bytes(ST_PHRASE_TRIE_DATA_BYTES)
         .expect("build-generated st_phrase_trie.bin is invalid");
-    let ts_phrase_trie = DATrie::from_utf8_bytes(TS_PHRASE_TRIE_DATA_BYTES)
+    let ts_phrase_trie = DATrie::from_bytes(TS_PHRASE_TRIE_DATA_BYTES)
         .expect("build-generated ts_phrase_trie.bin is invalid");
-    let pinyin_char_trie = DATrie::from_utf8_bytes(PINYIN_CHAR_TRIE_DATA_BYTES)
+    let pinyin_char_trie = DATrie::from_bytes(PINYIN_CHAR_TRIE_DATA_BYTES)
         .expect("build-generated pinyin_char_trie.bin is invalid");
-    let pinyin_phrase_trie = DATrie::from_utf8_bytes(PINYIN_PHRASE_TRIE_DATA_BYTES)
+    let pinyin_phrase_trie = DATrie::from_bytes(PINYIN_PHRASE_TRIE_DATA_BYTES)
         .expect("build-generated pinyin_phrase_trie.bin is invalid");
 
     let st_char_table = cast_u32_table(ST_CHAR_TABLE_DATA_BYTES);

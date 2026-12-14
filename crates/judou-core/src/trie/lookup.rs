@@ -44,31 +44,64 @@ impl std::error::Error for TrieError {}
 /// borrowed directly from the caller's blob.
 #[derive(Debug)]
 enum States<'a> {
-    Legacy(&'a [i32]),
+    Legacy(Legacy<'a>),
     Packed(&'a [Cell]),
 }
 
-impl States<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Legacy(base) => base.len(),
-            Self::Packed(nodes) => nodes.len(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+/// Version 1 uses one transition per byte. The two arrays have equal length.
+#[derive(Debug)]
+struct Legacy<'a> {
+    base: &'a [i32],
+    check: &'a [u32],
 }
 
-impl core::ops::Index<usize> for States<'_> {
-    type Output = i32;
+impl Legacy<'_> {
+    fn step(&self, state: usize, byte: u8) -> Option<usize> {
+        let next = (self.base[state] as usize).wrapping_add(byte as usize);
+        (self.check.get(next) == Some(&(state as u32))).then_some(next)
+    }
 
-    fn index(&self, index: usize) -> &i32 {
-        let Self::Legacy(base) = self else {
-            unreachable!("only v1 walks index the base array")
-        };
-        &base[index]
+    fn value_index(&self, state: usize) -> Option<usize> {
+        let mut leaf = self.base[state];
+        if leaf >= 0 {
+            // Internal terminal via a virtual NUL child.
+            leaf = self.base[self.step(state, 0)?];
+        }
+        (leaf < 0).then_some(!leaf as usize)
+    }
+
+    #[inline(never)]
+    fn exact(&self, key: &[u8]) -> Option<usize> {
+        if self.base.is_empty() {
+            return None;
+        }
+        let mut state = 0;
+        for &byte in key {
+            state = self.step(state, byte)?;
+        }
+        self.value_index(state)
+    }
+
+    #[inline(never)]
+    fn longest(&self, input: &[u8]) -> Option<(usize, usize)> {
+        if self.base.is_empty() {
+            return None;
+        }
+        let mut state = 0;
+        let mut last = self.value_index(state).map(|index| (0, index));
+        for (pos, &byte) in input.iter().enumerate() {
+            if byte == 0 || self.base[state] < 0 {
+                break;
+            }
+            let Some(next) = self.step(state, byte) else {
+                break;
+            };
+            state = next;
+            if let Some(index) = self.value_index(state) {
+                last = Some((pos + 1, index));
+            }
+        }
+        last
     }
 }
 
@@ -79,10 +112,8 @@ impl core::ops::Index<usize> for States<'_> {
 /// double-array dictionaries remain readable.
 #[derive(Debug)]
 pub struct DATrie<'a> {
-    base: States<'a>,
-    check: &'a [u32],
+    states: States<'a>,
     vals: &'a [u8],
-    utf8_keys: bool,
 }
 
 impl<'a> DATrie<'a> {
@@ -94,10 +125,11 @@ impl<'a> DATrie<'a> {
     /// not available.
     pub fn empty() -> Self {
         Self {
-            base: States::Legacy(&[]),
-            check: &[],
+            states: States::Legacy(Legacy {
+                base: &[],
+                check: &[],
+            }),
             vals: &[],
-            utf8_keys: false,
         }
     }
 
@@ -131,9 +163,8 @@ impl<'a> DATrie<'a> {
                 return Err(TrieError::UnalignedData);
             }
             return Ok(Self {
-                base: States::Packed(cells.as_chunks::<CELL_SIZE>().0),
+                states: States::Packed(cells.as_chunks::<CELL_SIZE>().0),
                 vals: &data[end..],
-                ..Self::empty()
             });
         }
         if version != 1 {
@@ -165,10 +196,8 @@ impl<'a> DATrie<'a> {
         // alignment checks and pointer casts entirely.
         if num_states == 0 {
             return Ok(Self {
-                base: States::Legacy(&[]),
-                check: &[],
                 vals: &data[vals_offset..],
-                utf8_keys: false,
+                ..Self::empty()
             });
         }
 
@@ -193,23 +222,9 @@ impl<'a> DATrie<'a> {
             unsafe { core::slice::from_raw_parts(base_ptr as *const i32, num_states) };
         let check: &[u32] =
             unsafe { core::slice::from_raw_parts(check_ptr as *const u32, num_states) };
-        let base = States::Legacy(base);
-        let vals = &data[vals_offset..];
-
         Ok(Self {
-            base,
-            check,
-            vals,
-            utf8_keys: false,
-        })
-    }
-
-    /// The baked dictionaries are built from strings. Public byte tries
-    /// can also store keys that end part way through a UTF-8 sequence.
-    pub(crate) fn from_utf8_bytes(data: &'a [u8]) -> Result<Self, TrieError> {
-        Ok(Self {
-            utf8_keys: true,
-            ..Self::from_bytes(data)?
+            states: States::Legacy(Legacy { base, check }),
+            vals: &data[vals_offset..],
         })
     }
 
@@ -224,50 +239,11 @@ impl<'a> DATrie<'a> {
     /// syllable index).
     #[inline(always)]
     pub fn exact_match(&self, key: &[u8]) -> Option<&'a [u8]> {
-        if let Some(nodes) = self.nodes() {
-            return nodes.exact(key);
+        match &self.states {
+            States::Packed([]) => None,
+            States::Packed(cells) => Nodes(cells).exact(key),
+            States::Legacy(legacy) => legacy.exact(key).map(|i| self.value_bytes(i)),
         }
-        self.exact_legacy(key)
-    }
-
-    #[inline(never)]
-    fn exact_legacy(&self, key: &[u8]) -> Option<&'a [u8]> {
-        if self.base.is_empty() {
-            return None;
-        }
-
-        let mut state: usize = 0;
-
-        for &byte in key {
-            let next = self.base[state] as isize + byte as isize;
-            if next < 0 || next as usize >= self.base.len() {
-                return None;
-            }
-            let next = next as usize;
-            if self.check[next] != state as u32 {
-                return None;
-            }
-            state = next;
-        }
-
-        // Case 1: leaf terminal.
-        if self.base[state] < 0 {
-            let value_index = (-self.base[state] - 1) as usize;
-            return Some(self.value_bytes(value_index));
-        }
-
-        // Case 2: internal terminal via null-byte child.
-        let null_child = self.base[state] as isize;
-        if null_child >= 0
-            && (null_child as usize) < self.base.len()
-            && self.check[null_child as usize] == state as u32
-            && self.base[null_child as usize] < 0
-        {
-            let vi = (-self.base[null_child as usize] - 1) as usize;
-            return Some(self.value_bytes(vi));
-        }
-
-        None
     }
 
     /// Return an iterator that yields every prefix of `input` that
@@ -289,7 +265,7 @@ impl<'a> DATrie<'a> {
             input,
             state: 0,
             pos: 0,
-            done: self.base.is_empty(),
+            done: self.num_states() == 0,
         }
     }
 
@@ -301,79 +277,13 @@ impl<'a> DATrie<'a> {
     /// Used by max-match segmentation and T/S conversion.
     #[inline(always)]
     pub fn longest_prefix_match(&self, input: &[u8]) -> Option<(usize, &'a [u8])> {
-        if let Some(nodes) = self.nodes() {
-            return nodes.longest(input);
+        match &self.states {
+            States::Packed([]) => None,
+            States::Packed(cells) => Nodes(cells).longest(input),
+            States::Legacy(legacy) => legacy
+                .longest(input)
+                .map(|(end, i)| (end, self.value_bytes(i))),
         }
-        self.longest_legacy(input)
-    }
-
-    #[inline(never)]
-    fn longest_legacy(&self, input: &[u8]) -> Option<(usize, &'a [u8])> {
-        if self.base.is_empty() {
-            return None;
-        }
-
-        let mut state = 0;
-        let mut pos = 0;
-        let mut last = None;
-        loop {
-            let base = self.base[state];
-            if base < 0 {
-                return Some((pos, self.value_bytes(!base as usize)));
-            }
-            if let Some(index) = self.internal_value(state, base as usize) {
-                last = Some((pos, index));
-            }
-            // A NUL would consume an internal terminal's virtual child.
-            if pos == input.len() || input[pos] == 0 {
-                break;
-            }
-            let Some(next) = self.advance(state, &input[pos..], &mut pos) else {
-                break;
-            };
-            state = next;
-        }
-        last.map(|(len, index)| (len, self.value_bytes(index)))
-    }
-
-    #[inline]
-    fn internal_value(&self, state: usize, child: usize) -> Option<usize> {
-        if self.check.get(child) == Some(&(state as u32)) {
-            let leaf = self.base[child];
-            if leaf < 0 {
-                return Some(!leaf as usize);
-            }
-        }
-        None
-    }
-
-    /// Walk a whole character before looking for a terminal. Use the
-    /// lead byte, since even a valid key can be followed by a stray
-    /// continuation byte in a caller's arbitrary byte slice.
-    #[inline]
-    fn advance(&self, mut state: usize, input: &[u8], pos: &mut usize) -> Option<usize> {
-        let step = |parent: usize, byte: u8| {
-            let next = (self.base[parent] as usize).wrapping_add(byte as usize);
-            (self.check.get(next) == Some(&(parent as u32))).then_some(next)
-        };
-        let first = input[0];
-        state = step(state, first)?;
-        if self.utf8_keys && first >= 0xc0 {
-            if (0xe0..0xf0).contains(&first) {
-                let [_, b, c, ..] = *input else { return None };
-                state = step(step(state, b)?, c)?;
-                *pos += 3;
-            } else {
-                let width = if first < 0xe0 { 2 } else { 4 };
-                for &byte in input.get(1..width)? {
-                    state = step(state, byte)?;
-                }
-                *pos += width;
-            }
-        } else {
-            *pos += 1;
-        }
-        Some(state)
     }
 
     // -- Value access helpers -------------------------------------------------
@@ -400,13 +310,7 @@ impl<'a> DATrie<'a> {
         // Variable-length decoding is deferred to dict-specific
         // wrapper methods (get_string, get_phrase_pinyin, etc.)
         // which reinterpret the raw bytes.
-        let start = index * 4;
-        let end = start + 4;
-        if end <= self.vals.len() {
-            &self.vals[start..end]
-        } else {
-            &[]
-        }
+        self.vals.as_chunks::<4>().0.get(index).map_or(&[], |v| v)
     }
 
     /// Read a `u32` value at the given value index.
@@ -609,14 +513,9 @@ impl<'a> DATrie<'a> {
 
     /// Number of storage slots, including any unused transition slots.
     pub fn num_states(&self) -> usize {
-        self.base.len()
-    }
-
-    #[inline]
-    fn nodes(&self) -> Option<Nodes<'a>> {
-        match self.base {
-            States::Packed(cells) if !cells.is_empty() => Some(Nodes(cells)),
-            _ => None,
+        match &self.states {
+            States::Packed(cells) => cells.len(),
+            States::Legacy(legacy) => legacy.base.len(),
         }
     }
 
@@ -624,7 +523,7 @@ impl<'a> DATrie<'a> {
     /// Packed tries return values directly from cells, including the
     /// value cells immediately preceding internal terminals' child rows.
     pub(crate) fn value_storage(&self) -> &'a [u8] {
-        match self.base {
+        match self.states {
             States::Packed(cells) => cells.as_flattened(),
             States::Legacy(_) => self.vals,
         }
@@ -662,38 +561,29 @@ where
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(nodes) = self.trie.nodes() {
-            return nodes.next(self);
+        match &self.trie.states {
+            States::Packed(cells) => Nodes(cells).next(self),
+            States::Legacy(legacy) => self.next_legacy(legacy),
         }
-        self.next_legacy()
     }
 }
 
 impl<'a> CommonPrefixIter<'a, '_> {
     #[inline(never)]
-    fn next_legacy(&mut self) -> Option<(usize, &'a [u8])> {
-        loop {
-            if self.done || self.pos >= self.input.len() {
-                return None;
-            }
-
-            let Some(next) = self
-                .trie
-                .advance(self.state, &self.input[self.pos..], &mut self.pos)
-            else {
+    fn next_legacy(&mut self, legacy: &Legacy<'_>) -> Option<(usize, &'a [u8])> {
+        while !self.done && self.pos < self.input.len() {
+            let Some(next) = legacy.step(self.state, self.input[self.pos]) else {
                 self.done = true;
                 return None;
             };
+            self.pos += 1;
             self.state = next;
-            let base = self.trie.base[next];
-            if base < 0 {
-                self.done = true;
-                return Some((self.pos, self.trie.value_bytes(!base as usize)));
-            }
-            if let Some(index) = self.trie.internal_value(next, base as usize) {
+            if let Some(index) = legacy.value_index(next) {
+                self.done = legacy.base[next] < 0;
                 return Some((self.pos, self.trie.value_bytes(index)));
             }
         }
+        None
     }
 }
 
@@ -951,37 +841,6 @@ mod tests {
             matches[0].1[3],
         ]);
         assert_eq!(num, 42);
-    }
-
-    #[test]
-    fn text_walk_matches_byte_walk_at_character_boundaries() {
-        use crate::trie::build::{build_datrie, serialize_trie};
-
-        let keys = ["", "a", "aé", "aé中", "aé中𠀀", "aé中𠀀b"];
-        let entries: Vec<_> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| (key.as_bytes().to_vec(), vec![i as u8]))
-            .collect();
-        let blob = serialize_trie(&build_datrie(&entries));
-        let bytes = DATrie::from_bytes(&blob).unwrap();
-        let text = DATrie::from_utf8_bytes(&blob).unwrap();
-        let input = keys.last().unwrap().as_bytes();
-        for end in 0..=input.len() {
-            for suffix in [b"".as_slice(), b"\0", b"\x80", b"x"] {
-                let query = [&input[..end], suffix].concat();
-                assert_eq!(
-                    text.longest_prefix_match(&query),
-                    bytes.longest_prefix_match(&query)
-                );
-                assert!(
-                    text.common_prefix_iter(&query)
-                        .eq(bytes.common_prefix_iter(&query))
-                );
-            }
-        }
-        assert_eq!(text.longest_prefix_match(b"a\x80").unwrap().0, 1);
-        assert_eq!(text.longest_prefix_match(b"a\0").unwrap().0, 1);
     }
 
     #[test]
