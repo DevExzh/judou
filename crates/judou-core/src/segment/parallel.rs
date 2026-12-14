@@ -1,58 +1,64 @@
 // crates/judou-core/src/segment/parallel.rs
 //
-// Parallel segmentation for large inputs.
+// Parallel segmentation for large inputs. The output is bit-for-bit the
+// serial `Segmenter`'s, for every thread count and chunk layout.
 //
-// Strategy: split the input at positions where the serial segmenter is
-// guaranteed to place a token boundary, segment each chunk on a
-// persistent worker pool, then write every chunk's tokens (with offsets
-// made absolute) straight into the final output buffer.
+// # DAG mode: exact parallel pipeline
 //
-// # When is a split position safe?
+// The serial DAG route (`dag::best_route`) is a right-to-left DP whose
+// `f64` sums depend on everything to their right, so segmenting chunks
+// independently is *not* exact: a chunk computes `w1 + w2` where the
+// whole-input DP computes `w1 + (w2 + R)`, and exact ties (common with
+// reduplicated words such as 宝宝宝宝宝) can then resolve differently.
+// We therefore split only the expensive part:
+//
+// 1. Gather (parallel, chunks cut at any char boundary): for every
+//    character, the trie matches starting there, as compact SoA
+//    (u8 char delta, cached f64 edge weight) pairs, in trie order. Matches
+//    read past the chunk end, so the edge lists are exactly those
+//    `best_route` sees.
+// 2. Sweep (serial, overlapped with 1): one task runs the add-and-compare
+//    DP over the whole input, right to left, with exactly `best_route`'s
+//    operations and order, so the route is bit-identical. Chunks are
+//    gathered last-first, and the sweep consumes each one as soon as it
+//    is ready, so only the sweep's own cost is serial.
+// 3. Index (parallel): global char starts, `next` by char index and the
+//    longest edge per char. Part boundaries are then found near each
+//    chunk start: the route must visit a *forced* char (no edge crosses
+//    it), and from there we step along the route past any run of
+//    single-CJK words (an HMM run must not be split).
+// 4. Emit (parallel): route words plus the HMM pass for each part,
+//    mirroring `Segmenter::segment_dag`.
+//
+// The buffers are kept across calls (up to 64 MiB) to avoid page faults.
+//
+// # Max-match modes: split at forced points
 //
 // Call a char boundary `p` *forced* when no dictionary word crosses it:
 // for every char start `i < p`, every trie match starting at `i` ends at
-// or before `p`. Words are at most `MAX_WORD_BYTES` long, so only the
-// starts in `p - MAX_WORD_BYTES < i < p` need checking.
-//
-// * Forward max-match: from any position before `p` the longest match
-//   ends at or before `p`, so the token walk cannot jump over `p`; it
-//   lands on `p` and continues exactly as a fresh walk starting at `p`.
-//   The matches it sees before `p` are the same whether or not the input
-//   is truncated at `p`.
-// * Reverse max-match: a candidate span crossing `p` would have to be a
-//   dictionary word crossing `p`, and the single-char fallback never
-//   crosses a char boundary, so the right-to-left walk lands on `p` too.
+// or before `p` (only `p - SEG_MAX_KEY_BYTES < i < p` can matter).
+// * Forward: the longest match from any position before `p` ends at or
+//   before `p`, so the walk lands on `p` and continues as a fresh walk
+//   from `p`, seeing the same matches as on the truncated input.
+// * Reverse: a candidate span crossing `p` would be a dictionary word
+//   crossing `p`, and the single-char fallback never crosses a char
+//   boundary, so the right-to-left walk lands on `p` too.
 // * Bidirectional: both walks are split-invariant, and the single-char
 //   counts are summed over chunks before the global forward/reverse
-//   decision (forward wins ties, as in `bidirectional_max_match`).
-// * DAG: every DAG edge is a trie match or a single-char fallback, so
-//   every path through the DAG visits `p`, and the best path is the best
-//   path of `[.., p)` followed by the best path of `[p, ..)`. The HMM pass
-//   then merges runs of single-CJK-char tokens; such a run crosses `p`
-//   only if the raw (pre-HMM) tokens on both sides of `p` are single CJK
-//   chars. That can only happen if the chars on both sides of `p` are
-//   CJK, and in that case we check it explicitly: the raw tokens next to
-//   `p` are those of the raw segmentation of the window between the
-//   neighbouring forced points `q' < p < q`, because every path visits
-//   `q'`, `p` and `q` too.
-//
-// Floating-point caveat (DAG only): `dp_route` accumulates log
-// probabilities right to left, so a chunk computes `w + 0.0` where the
-// whole-input run computes `w + route[p]`. In exact arithmetic the
-// argmax decisions are identical; in `f64` an exact tie between two
-// paths could in principle round differently. This caveat applies
-// equally to the original punctuation-only splitting. The equivalence
-// tests (and the campaign golden file) found no difference on any input.
+//   decision (forward wins ties). All integer arithmetic: exact.
 
 use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 use core::ops::Range;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::dict::DictData;
-use crate::segment::mmseg::{forward_max_match, reverse_max_match};
+use crate::dict::SEG_MAX_KEY_BYTES;
+use crate::segment::dag::{EdgeWeights, is_char_boundary_byte};
+use crate::segment::hmm::{FastHmm, viterbi_str};
+use crate::segment::mmseg::{forward_max_match, reverse_max_match_with};
 use crate::segment::pool::SegmenterPool;
-use crate::segment::{SegmentMode, SegmentOptions};
+use crate::segment::{SegmentMode, is_single_unknown_cjk};
 use crate::trie::DATrie;
 
 /// Minimum input size at which we consider going parallel.
@@ -71,18 +77,9 @@ const MIN_CHUNK_BYTES: usize = 8 * 1024;
 /// delays the job by one small chunk rather than by 1/threads of it.
 const CHUNKS_PER_THREAD: usize = 4;
 
-/// Longest key, in bytes, in the segmentation dictionary
-/// (`data/segment/dict.txt`). A test re-checks this against the file.
-const MAX_WORD_BYTES: usize = 48;
-
-/// How far past each target offset we look for a safe split before
+/// How far past each target offset we look for a forced point before
 /// giving up on that split (the chunk just becomes bigger).
 const SPLIT_SEARCH_BYTES: usize = 4 * 1024;
-
-/// How far before each target offset the forced-point scan starts, so
-/// that the forced point preceding a candidate is usually known (needed
-/// by the DAG HMM check). Must be at least `MAX_WORD_BYTES`.
-const SPLIT_BACKSCAN_BYTES: usize = 2 * MAX_WORD_BYTES;
 
 /// Outputs smaller than this are stitched on the calling thread; larger
 /// ones are copied into the final buffer by the workers in parallel.
@@ -92,19 +89,28 @@ const PARALLEL_FILL_MIN_ITEMS: usize = 32 * 1024;
 // Parallelism degree
 // ---------------------------------------------------------------------------
 
-/// Number of hardware threads available to this process, computed once.
+/// Number of threads one call may use by default, computed once.
 ///
-/// `std::thread::available_parallelism` walks cgroup files on Linux
-/// (about 15 syscalls), so it must not run per call. Platforms that
-/// cannot report it (e.g. `wasm32-unknown-unknown`, which also cannot
-/// spawn threads) get 1, which disables intra-call parallelism.
+/// This is `std::thread::available_parallelism()` (which walks cgroup
+/// files on Linux, about 15 syscalls, so it must not run per call),
+/// capped by the `JUDOU_MAX_THREADS` environment variable if that is set
+/// to a positive integer when this is first called. Platforms that cannot
+/// report it (e.g. `wasm32-unknown-unknown`, which cannot spawn threads
+/// either) get 1, which disables intra-call parallelism.
 pub(crate) fn available_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+    *THREADS.get_or_init(|| {
+        let hw = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let env_cap = std::env::var("JUDOU_MAX_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1);
+        env_cap.map_or(hw, |n| n.min(hw))
+    })
 }
 
 /// Resolve a user thread cap (`0` = automatic) into a thread count:
-/// at least 1 and at most the available hardware threads.
+/// at least 1 and at most [`available_threads`].
 pub(crate) fn resolve_threads(max_threads: usize) -> usize {
     let available = available_threads();
     if max_threads == 0 {
@@ -125,6 +131,23 @@ pub(crate) fn resolve_threads(max_threads: usize) -> usize {
 /// about 0.5 ms, as much as segmenting 1 MiB on 32 cores. Pool threads are
 /// created lazily, on the first call that needs them, and then park on a
 /// condition variable between jobs.
+///
+/// Process-level behaviour:
+/// * Up to `available_threads() - 1` threads named `judou-worker` stay
+///   parked (no CPU use) for the rest of the process once created. A
+///   thread cap of 1 (`Judou::with_max_threads(1)`, `JUDOU_MAX_THREADS=1`,
+///   `judou_new_with_threads(1)` over FFI) never creates them.
+/// * One job runs at a time. A call that finds the pool busy (another
+///   thread's job, or a nested call from inside a task) runs serially
+///   instead of spawning threads, so concurrent callers never
+///   oversubscribe the machine.
+/// * `fork()`: the child has no worker threads. The pool records the pid
+///   it was created in and is never used from another process, so a
+///   child (even one forked while a worker held a pool lock) simply runs
+///   serially.
+/// * The worker threads execute this library's code, so a dynamic library
+///   containing judou must not be unloaded (`dlclose`) after the pool has
+///   been created. Callers that need to unload it should cap threads at 1.
 pub(crate) mod workers {
     use std::any::Any;
     use std::panic::{self, AssertUnwindSafe};
@@ -139,7 +162,7 @@ pub(crate) mod workers {
     struct State {
         /// Bumped for every published job.
         generation: u64,
-        /// The current job; `Some` only while `run` is executing it.
+        /// The current job; `Some` only while `Team::run` is executing it.
         job: Option<&'static Task<'static>>,
         n_tasks: usize,
         /// How many more workers may join the current job.
@@ -153,6 +176,8 @@ pub(crate) mod workers {
     }
 
     struct Pool {
+        /// Process the pool was created in (see the fork note above).
+        pid: u32,
         state: Mutex<State>,
         /// Signalled when a job is published.
         work: Condvar,
@@ -160,7 +185,7 @@ pub(crate) mod workers {
         done: Condvar,
         /// Next unclaimed task index of the current job.
         next: AtomicUsize,
-        /// Held by the thread that owns the pool for one job.
+        /// Held by the `Team` that owns the pool.
         busy: Mutex<()>,
     }
 
@@ -173,6 +198,7 @@ pub(crate) mod workers {
     fn pool() -> &'static Pool {
         static POOL: OnceLock<Pool> = OnceLock::new();
         POOL.get_or_init(|| Pool {
+            pid: std::process::id(),
             state: Mutex::new(State {
                 generation: 0,
                 job: None,
@@ -190,8 +216,8 @@ pub(crate) mod workers {
     }
 
     /// Claim and run tasks from `next` until none are left. Panics are
-    /// caught so that the caller can always finish its bookkeeping; the
-    /// first one is returned.
+    /// caught so that bookkeeping always completes; the first one is
+    /// returned.
     fn claim_loop(next: &AtomicUsize, n_tasks: usize, task: &Task<'_>) -> Option<Panic> {
         let mut first_panic = None;
         loop {
@@ -251,101 +277,128 @@ pub(crate) mod workers {
         }
     }
 
-    /// Run `task(i)` for every `i in 0..n_tasks` on the calling thread
-    /// plus up to `helpers` pool threads, and return once every call has
-    /// returned. A panic in any task is re-raised here after all tasks
-    /// have finished.
-    ///
-    /// The pool runs one job at a time. If another thread owns it (a
-    /// concurrent caller, or a nested call from inside a task), the job
-    /// runs on freshly spawned scoped threads instead.
-    pub(crate) fn run(n_tasks: usize, helpers: usize, task: &Task<'_>) {
-        let helpers = helpers.min(n_tasks.saturating_sub(1));
-        if helpers == 0 {
-            (0..n_tasks).for_each(task);
-            return;
-        }
-        let pool = pool();
-        let _busy = match pool.busy.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => return run_scoped(n_tasks, helpers, task),
-        };
+    /// Ends the current job when dropped: waits until every worker that
+    /// joined it has left, then unpublishes it. Runs on unwind too.
+    struct JobGuard {
+        pool: &'static Pool,
+    }
 
-        // SAFETY: only the lifetime is changed (same fat-pointer layout).
-        // The `'static` reference is stored in `State::job`, and workers
-        // only copy it out while holding the state lock, at which point
-        // they also increment `active`. Below, before returning, `run`
-        // waits (under the same lock) until `active == 0` and then clears
-        // `job`, so no worker can call or hold `job` once `run` returns.
-        // Nothing between publishing and clearing can unwind: task panics
-        // are caught by `claim_loop`, and lock poisoning is ignored.
-        let job: &'static Task<'static> =
-            unsafe { core::mem::transmute::<&Task<'_>, &'static Task<'static>>(task) };
-        {
-            let mut st = pool.lock();
-            ensure_spawned(pool, &mut st, helpers);
-            let helpers = helpers.min(st.spawned);
-            st.generation = st.generation.wrapping_add(1);
-            st.job = Some(job);
-            st.n_tasks = n_tasks;
-            st.wanted = helpers;
-            pool.next.store(0, Ordering::Relaxed);
-            for _ in 0..helpers {
-                pool.work.notify_one();
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            let mut st = self.pool.lock();
+            while st.active > 0 {
+                st = self
+                    .pool
+                    .done
+                    .wait(st)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
-        }
-
-        let own_panic = claim_loop(&pool.next, n_tasks, task);
-
-        let mut st = pool.lock();
-        while st.active > 0 {
-            st = pool.done.wait(st).unwrap_or_else(PoisonError::into_inner);
-        }
-        st.job = None;
-        st.wanted = 0;
-        let worker_panic = st.panic.take();
-        drop(st);
-        if let Some(p) = own_panic.or(worker_panic) {
-            panic::resume_unwind(p);
+            st.job = None;
+            st.wanted = 0;
         }
     }
 
-    /// Fallback for `run` when the pool is owned by another job.
-    fn run_scoped(n_tasks: usize, helpers: usize, task: &Task<'_>) {
-        let next = AtomicUsize::new(0);
-        let mut first_panic = None;
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(helpers);
-            for _ in 0..helpers {
-                let spawned = std::thread::Builder::new()
-                    .spawn_scoped(s, || claim_loop(&next, n_tasks, task));
-                match spawned {
-                    Ok(h) => handles.push(h),
-                    Err(_) => break,
+    /// Exclusive use of the worker pool for the lifetime of the value.
+    pub(crate) struct Team {
+        pool: &'static Pool,
+        _busy: MutexGuard<'static, ()>,
+    }
+
+    impl Team {
+        /// Take the pool, or `None` if another job owns it or we are in a
+        /// forked child; callers then run serially.
+        pub(crate) fn acquire() -> Option<Team> {
+            let pool = pool();
+            if pool.pid != std::process::id() {
+                return None;
+            }
+            let busy = match pool.busy.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    if WAIT_FOR_POOL.get() {
+                        return Some(Team {
+                            pool,
+                            _busy: pool.busy.lock().unwrap_or_else(PoisonError::into_inner),
+                        });
+                    }
+                    return None;
+                },
+            };
+            Some(Team { pool, _busy: busy })
+        }
+
+        /// Run `task(i)` for every `i in 0..n_tasks` on the calling thread
+        /// plus up to `helpers` pool threads, and return once every call
+        /// has returned. A panic in any task is re-raised here after all
+        /// tasks have finished.
+        pub(crate) fn run(&self, n_tasks: usize, helpers: usize, task: &Task<'_>) {
+            let helpers = helpers.min(n_tasks.saturating_sub(1));
+            if helpers == 0 {
+                (0..n_tasks).for_each(task);
+                return;
+            }
+            let pool = self.pool;
+
+            // SAFETY: only the lifetime is changed (same fat-pointer
+            // layout). The `'static` reference is stored in `State::job`,
+            // and workers only copy it out while holding the state lock,
+            // at which point they also increment `active`; they stop using
+            // it before decrementing `active` under the lock. `guard`
+            // below is created right after publishing, and its `Drop`
+            // (which runs on return *and* on unwind) waits under the same
+            // lock until `active == 0` and then clears `job`. So no worker
+            // can use `job` after this function exits, while `task` is
+            // borrowed for all of it. Publishing itself cannot unwind
+            // (lock poisoning is ignored, spawn errors are handled).
+            let job: &'static Task<'static> =
+                unsafe { core::mem::transmute::<&Task<'_>, &'static Task<'static>>(task) };
+            {
+                let mut st = pool.lock();
+                ensure_spawned(pool, &mut st, helpers);
+                let helpers = helpers.min(st.spawned);
+                st.generation = st.generation.wrapping_add(1);
+                st.job = Some(job);
+                st.n_tasks = n_tasks;
+                st.wanted = helpers;
+                pool.next.store(0, Ordering::Relaxed);
+                for _ in 0..helpers {
+                    pool.work.notify_one();
                 }
             }
-            first_panic = claim_loop(&next, n_tasks, task);
-            for h in handles {
-                // `claim_loop` catches task panics, so `join` only fails
-                // if the thread itself died; keep the first panic.
-                let p = match h.join() {
-                    Ok(p) => p,
-                    Err(p) => Some(p),
-                };
-                if first_panic.is_none() {
-                    first_panic = p;
-                }
+            let guard = JobGuard { pool };
+
+            let own_panic = claim_loop(&pool.next, n_tasks, task);
+            drop(guard);
+            let worker_panic = pool.lock().panic.take();
+            if let Some(p) = own_panic.or(worker_panic) {
+                panic::resume_unwind(p);
             }
-        });
-        if let Some(p) = first_panic {
-            panic::resume_unwind(p);
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Test-only: make `Team::acquire` wait for a busy pool instead of
+        /// returning `None`, so concurrently running tests that need the
+        /// parallel path do not silently fall back to serial.
+        pub(crate) static WAIT_FOR_POOL: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) };
+    }
+
+    /// Run a job on the pool if it is free, else serially on the caller.
+    #[cfg(test)]
+    pub(crate) fn run(n_tasks: usize, helpers: usize, task: &Task<'_>) {
+        match Team::acquire() {
+            Some(team) => team.run(n_tasks, helpers, task),
+            None => (0..n_tasks).for_each(task),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Split-point search
+// Shared helpers
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -363,34 +416,591 @@ fn utf8_char_len(lead: u8) -> usize {
     }
 }
 
-/// Byte-pattern test from `segment::is_single_unknown_cjk`: does
-/// `bytes[start..start + len]`, one UTF-8 char, count as a single
-/// unknown CJK char for the HMM pass? Must stay identical to it.
-#[inline]
-fn is_cjk_pattern(bytes: &[u8], start: usize, len: usize) -> bool {
-    let lead = bytes[start];
-    match len {
-        3 => (0xE4..=0xE9).contains(&lead) || (lead == 0xE3 && bytes[start + 1] >= 0x90),
-        4 => lead == 0xF0 && bytes[start + 1] >= 0xA0,
-        _ => false,
+/// `n` chunk boundaries `[0, b1, ..., len]` at char boundaries, evenly
+/// spaced by bytes (duplicates removed).
+fn even_char_splits(input: &str, n: usize) -> Vec<usize> {
+    let len = input.len();
+    let mut splits = Vec::with_capacity(n + 1);
+    splits.push(0);
+    for k in 1..n {
+        let mut p = k * len / n;
+        while !input.is_char_boundary(p) {
+            p += 1;
+        }
+        if p > *splits.last().unwrap() && p < len {
+            splits.push(p);
+        }
+    }
+    splits.push(len);
+    splits
+}
+
+/// Concatenate per-chunk results into one `Vec<T>`, mapping every range
+/// (`offsets[i]` is added to chunk `i`'s ranges). Large outputs are
+/// written by the workers in parallel, straight into the final buffer.
+fn fill<T, F>(
+    team: &workers::Team,
+    helpers: usize,
+    parts: &[&[Range<usize>]],
+    offsets: &[usize],
+    map: &F,
+) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize, usize) -> T + Sync,
+{
+    let n = parts.len();
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out: Vec<T> = Vec::with_capacity(total);
+    if total < PARALLEL_FILL_MIN_ITEMS {
+        for (part, &off) in parts.iter().zip(offsets) {
+            out.extend(part.iter().map(|r| map(r.start + off, r.end + off)));
+        }
+        return out;
+    }
+    {
+        let mut rest: &mut [MaybeUninit<T>] = &mut out.spare_capacity_mut()[..total];
+        let mut slots: Vec<Mutex<&mut [MaybeUninit<T>]>> = Vec::with_capacity(n);
+        for part in parts {
+            let (head, tail) = rest.split_at_mut(part.len());
+            slots.push(Mutex::new(head));
+            rest = tail;
+        }
+        team.run(n, helpers, &|i| {
+            let off = offsets[i];
+            let mut slot = slots[i].lock().unwrap_or_else(PoisonError::into_inner);
+            for (dst, r) in slot.iter_mut().zip(parts[i]) {
+                dst.write(map(r.start + off, r.end + off));
+            }
+        });
+    }
+    // SAFETY: `out` has capacity >= `total`. The first `total` slots were
+    // split into consecutive, disjoint sub-slices, one per part, whose
+    // lengths are exactly the part lengths, and each task wrote every
+    // element of its sub-slice (`zip` over two slices of equal length).
+    // `Team::run` returns only after every task has finished (it re-raises
+    // a task panic instead of returning, in which case `set_len` is never
+    // reached and `out` is dropped with len 0).
+    unsafe { out.set_len(total) };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DAG mode
+// ---------------------------------------------------------------------------
+
+/// Phase-1 output for one chunk: the DAG edges of its characters.
+#[derive(Default)]
+struct DagChunk {
+    /// Byte offset of each character start.
+    starts: Vec<u32>,
+    /// Number of trie matches starting at each character (0: fallback).
+    counts: Vec<u8>,
+    /// Per match, in trie order: characters spanned.
+    delta: Vec<u8>,
+    /// Per match: cached edge weight.
+    weight: Vec<f64>,
+}
+
+/// Phase 1: gather into `c` the DAG edges of the characters in
+/// `bytes[lo..hi]`, exactly as `best_route` enumerates them (it reads past
+/// `hi`).
+fn gather_edges(
+    c: &mut DagChunk,
+    bytes: &[u8],
+    lo: usize,
+    hi: usize,
+    trie: &DATrie<'_>,
+    w: &EdgeWeights,
+) {
+    c.starts.clear();
+    c.counts.clear();
+    c.delta.clear();
+    c.weight.clear();
+    let mut pos = lo;
+    while pos < hi {
+        c.starts.push(pos as u32);
+        let mut count = 0u8;
+        let mut scan = pos;
+        let mut delta = 0usize;
+        for (end_rel, value_bytes) in trie.common_prefix_iter(&bytes[pos..]) {
+            let end = pos + end_rel;
+            for &b in &bytes[scan..end] {
+                delta += is_char_boundary_byte(b) as usize;
+            }
+            scan = end;
+            // Keys are at most `SEG_MAX_KEY_BYTES` (< 256) bytes, so both
+            // fit in a u8.
+            c.delta.push(delta as u8);
+            c.weight.push(w.get(value_bytes));
+            count += 1;
+        }
+        c.counts.push(count);
+        pos += utf8_char_len(bytes[pos]);
     }
 }
 
-/// Start of the char that ends right before char boundary `p > 0`.
-#[inline]
-fn prev_char_start(bytes: &[u8], p: usize) -> usize {
-    let mut i = p - 1;
-    while i > 0 && (bytes[i] & 0xC0) == 0x80 {
-        i -= 1;
-    }
-    i
+const _: () = assert!(
+    SEG_MAX_KEY_BYTES < 256,
+    "DAG edge deltas/counts are stored as u8"
+);
+
+/// Right-to-left DP state, indexed by `r = num_chars - ci` (distance from
+/// the end) so the sweep can start on the last chunk before the total
+/// character count is known.
+#[derive(Default)]
+struct Sweep {
+    /// `prob_rev[r]`: best cumulative log-probability from char
+    /// `num_chars - r` to the end (`prob_rev[0] = 0.0`, the sentinel).
+    prob_rev: Vec<f64>,
+    /// `next_rev[r - 1]`: `r` index of the end of the best word starting
+    /// at char `num_chars - r`.
+    next_rev: Vec<u32>,
+    /// `prob_rev[r]` of the last processed char, kept in a register: most
+    /// characters read it (fallback and single-char edges), and reloading
+    /// a value just stored would add store-forwarding latency to the
+    /// serial dependency chain.
+    p1: f64,
 }
 
-/// Byte length of the longest dictionary word starting at `bytes[i..]`,
-/// as seen by both trie entry points the segmenters use
-/// (`common_prefix_iter` for the DAG, `longest_prefix_match` for
-/// max-match). Taking the max of both keeps the forced-point test valid
-/// whichever one a mode uses.
+impl Sweep {
+    fn reset(&mut self) {
+        self.prob_rev.clear();
+        self.prob_rev.push(0.0);
+        self.next_rev.clear();
+        self.p1 = 0.0;
+    }
+
+    /// Process one chunk's characters, right to left, with exactly the
+    /// operations, order and tie-breaking of `best_route` (bit-identical
+    /// sums). Chunks must be fed from last to first.
+    fn chunk(&mut self, c: &DagChunk, unknown_weight: f64) {
+        let mut e = c.delta.len();
+        let mut p1 = self.p1;
+        for &count in c.counts.iter().rev() {
+            let r = self.prob_rev.len();
+            if count == 0 {
+                // Single-character fallback edge (freq = 0): the same
+                // operation as `unknown_weight + prob[ci + 1]` (IEEE
+                // addition is commutative).
+                p1 += unknown_weight;
+                self.prob_rev.push(p1);
+                self.next_rev.push((r - 1) as u32);
+                continue;
+            }
+            let s = e - count as usize;
+            let mut best_prob = f64::NEG_INFINITY;
+            let mut best_end = r - 1;
+            for (&d, &w) in c.delta[s..e].iter().zip(&c.weight[s..e]) {
+                let end = r - d as usize;
+                let p = if d == 1 { p1 } else { self.prob_rev[end] };
+                let total = w + p;
+                if total > best_prob {
+                    best_prob = total;
+                    best_end = end;
+                }
+            }
+            e = s;
+            self.prob_rev.push(best_prob);
+            self.next_rev.push(best_end as u32);
+            p1 = best_prob;
+        }
+        self.p1 = p1;
+    }
+}
+
+/// Gather state of one chunk in the overlapped gather + sweep phase.
+const UNCLAIMED: u8 = 0;
+const GATHERING: u8 = 1;
+const GATHERED: u8 = 2;
+const FAILED: u8 = 3;
+
+/// Phase 4 for one part: emit the route words starting at characters
+/// `from..to` with the HMM pass, mirroring `Segmenter::segment_dag`.
+/// `from` and `to` are word starts that do not split a single-CJK run.
+fn emit_words(
+    out: &mut Vec<Range<usize>>,
+    pool: &SegmenterPool,
+    input: &str,
+    starts: &[u32],
+    next: &[u32],
+    from: usize,
+    to: usize,
+) {
+    let bytes = input.as_bytes();
+    let word = |ci: usize| starts[ci] as usize..starts[next[ci] as usize] as usize;
+    let mut seg = pool.acquire();
+    let seg = &mut *seg;
+    let tables = &*seg.tables;
+    let hmm_data = seg.dict.hmm();
+    out.clear();
+    let mut model: Option<FastHmm<'_>> = None;
+    let mut ci = from;
+    while ci < to {
+        let range = word(ci);
+        ci = next[ci] as usize;
+        if !is_single_unknown_cjk(bytes, &range) {
+            out.push(range);
+            continue;
+        }
+        let oov_start = range.start;
+        let mut oov_end = range.end;
+        let mut run_len = 1;
+        while ci < to {
+            let r = word(ci);
+            if !is_single_unknown_cjk(bytes, &r) {
+                break;
+            }
+            oov_end = r.end;
+            run_len += 1;
+            ci = next[ci] as usize;
+        }
+        if run_len > 1 {
+            let model = model.get_or_insert_with(|| FastHmm {
+                initial: &hmm_data.initial,
+                transition: &hmm_data.transition,
+                flat: tables.hmm_flat(hmm_data),
+                emission: [
+                    &hmm_data.emission_b,
+                    &hmm_data.emission_m,
+                    &hmm_data.emission_e,
+                    &hmm_data.emission_s,
+                ],
+            });
+            viterbi_str(
+                model,
+                &input[oov_start..oov_end],
+                oov_start,
+                &mut seg.viterbi_scratch,
+                out,
+            );
+        } else {
+            out.push(range);
+        }
+    }
+}
+
+/// Buffers of the DAG driver, kept across calls so that big inputs do not
+/// page-fault fresh memory every time. Only the `Team` owner uses them.
+#[derive(Default)]
+struct DagScratch {
+    chunks: Vec<DagChunk>,
+    sweep: Sweep,
+    starts: Vec<u32>,
+    next: Vec<u32>,
+    reach: Vec<u8>,
+    parts: Vec<Vec<Range<usize>>>,
+}
+
+/// Scratch holding more than this many bytes is released after the call.
+const DAG_SCRATCH_KEEP_BYTES: usize = 64 << 20;
+
+impl DagScratch {
+    fn heap_bytes(&self) -> usize {
+        let chunks: usize = self
+            .chunks
+            .iter()
+            .map(|c| {
+                c.starts.capacity() * 4
+                    + c.counts.capacity()
+                    + c.delta.capacity()
+                    + c.weight.capacity() * 8
+            })
+            .sum();
+        let parts: usize = self.parts.iter().map(|p| p.capacity() * 16).sum();
+        chunks
+            + parts
+            + self.sweep.prob_rev.capacity() * 8
+            + self.sweep.next_rev.capacity() * 4
+            + (self.next.capacity() + self.starts.capacity()) * 4
+            + self.reach.capacity()
+    }
+}
+
+static DAG_SCRATCH: Mutex<Option<DagScratch>> = Mutex::new(None);
+
+/// Marks a chunk `FAILED` if its gather unwinds, so the sweeper waiting
+/// for it panics instead of spinning forever.
+struct GatherGuard<'a>(&'a AtomicU8);
+
+impl Drop for GatherGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.load(Ordering::Relaxed) == GATHERING {
+            self.0.store(FAILED, Ordering::Release);
+        }
+    }
+}
+
+/// A word-start boundary near char `target` that is on the route and not
+/// inside a run of single-CJK words, or `None`. `reach[i]` is the number
+/// of chars spanned by the longest DAG edge from char `i`.
+fn route_boundary(
+    bytes: &[u8],
+    starts: &[u32],
+    next: &[u32],
+    reach: &[u8],
+    target: usize,
+) -> Option<usize> {
+    let n = next.len();
+    let single = |ci: usize| {
+        is_single_unknown_cjk(
+            bytes,
+            &(starts[ci] as usize..starts[next[ci] as usize] as usize),
+        )
+    };
+    // Find forced points (no edge crosses them; every route visits them):
+    // the first one `p >= target`, and the last one `q < p`. Edges are at
+    // most `SEG_MAX_KEY_BYTES` chars long, so edges from before `scan`
+    // cannot reach `scan + SEG_MAX_KEY_BYTES`.
+    let scan = target.saturating_sub(4 * SEG_MAX_KEY_BYTES);
+    let trusted = if scan == 0 {
+        0
+    } else {
+        scan + SEG_MAX_KEY_BYTES
+    };
+    let limit = (target + SPLIT_SEARCH_BYTES).min(n);
+    let mut max_end = 0usize;
+    let mut q = None;
+    let mut p = None;
+    let mut i = scan;
+    while i < limit {
+        if i >= trusted && max_end <= i {
+            if i >= target {
+                p = Some(i);
+                break;
+            }
+            q = Some(i);
+        }
+        max_end = max_end.max(i + reach[i] as usize);
+        i += 1;
+    }
+    let (q, p) = (q?, p?);
+    // The route word that ends at `p`: walk the route from `q`.
+    let mut pred = q;
+    while (next[pred] as usize) < p {
+        pred = next[pred] as usize;
+    }
+    debug_assert_eq!(next[pred] as usize, p);
+    // Move forward along the route while `p` would split an HMM run.
+    let mut cur = p;
+    while cur < n && single(pred) && single(cur) {
+        pred = cur;
+        cur = next[cur] as usize;
+    }
+    (cur > 0 && cur < n).then_some(cur)
+}
+
+fn dag_parallel<T, F>(
+    team: &workers::Team,
+    pool: &SegmenterPool,
+    input: &str,
+    n_chunks: usize,
+    helpers: usize,
+    map: &F,
+) -> Option<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize, usize) -> T + Sync,
+{
+    let bytes = input.as_bytes();
+    let splits = even_char_splits(input, n_chunks);
+    let n_chunks = splits.len() - 1;
+    if n_chunks < 2 {
+        return None;
+    }
+    let mut scratch_slot = DAG_SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut scratch = scratch_slot.take().unwrap_or_default();
+    if scratch.chunks.len() < n_chunks {
+        scratch.chunks.resize_with(n_chunks, DagChunk::default);
+    }
+
+    // Any segmenter of this pool shares the dictionary's weight cache.
+    let weights_owner = pool.acquire();
+    let trie = weights_owner.dict.seg_trie();
+    let weights = &weights_owner.tables.weights;
+    let unknown = weights.unknown();
+
+    // Phase 1+2: gather edges per chunk in parallel (last chunk first)
+    // while one task sweeps the DP from the end, consuming each chunk as
+    // soon as it is gathered.
+    let slots: Vec<Mutex<DagChunk>> = scratch.chunks[..n_chunks]
+        .iter_mut()
+        .map(|c| Mutex::new(core::mem::take(c)))
+        .collect();
+    let state: Vec<AtomicU8> = (0..n_chunks).map(|_| AtomicU8::new(UNCLAIMED)).collect();
+    let sweep = Mutex::new(core::mem::take(&mut scratch.sweep));
+    let gather = |j: usize| -> bool {
+        if state[j]
+            .compare_exchange(UNCLAIMED, GATHERING, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let guard = GatherGuard(&state[j]);
+        let mut slot = slots[j].lock().unwrap_or_else(PoisonError::into_inner);
+        // Fill a local value: neighbouring slots share cache lines, and
+        // the Vec lengths change on every push (false sharing).
+        let mut c = core::mem::take(&mut *slot);
+        gather_edges(&mut c, bytes, splits[j], splits[j + 1], trie, weights);
+        *slot = c;
+        drop(slot);
+        state[j].store(GATHERED, Ordering::Release);
+        drop(guard);
+        true
+    };
+    team.run(n_chunks + 1, helpers, &|i| {
+        if i > 0 {
+            gather(n_chunks - i);
+            return;
+        }
+        let mut sw = sweep.lock().unwrap_or_else(PoisonError::into_inner);
+        sw.reset();
+        for j in (0..n_chunks).rev() {
+            // Gather it ourselves if no worker has started it yet.
+            if !gather(j) {
+                let mut spins = 0u32;
+                loop {
+                    match state[j].load(Ordering::Acquire) {
+                        GATHERED => break,
+                        FAILED => panic!("DAG edge gathering failed"),
+                        _ => {},
+                    }
+                    spins += 1;
+                    if spins < 1 << 10 {
+                        core::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            let c = slots[j].lock().unwrap_or_else(PoisonError::into_inner);
+            sw.chunk(&c, unknown);
+        }
+    });
+    drop(weights_owner);
+    for (dst, slot) in scratch.chunks.iter_mut().zip(slots) {
+        *dst = slot.into_inner().unwrap_or_else(PoisonError::into_inner);
+    }
+    scratch.sweep = sweep.into_inner().unwrap_or_else(PoisonError::into_inner);
+
+    // Phase 3: global char starts, `next` by char index, and the longest
+    // edge per char, per chunk in parallel.
+    let chunks = &scratch.chunks[..n_chunks];
+    let num_chars = scratch.sweep.next_rev.len();
+    let mut first_char = Vec::with_capacity(n_chunks + 1);
+    let mut acc = 0;
+    for c in chunks {
+        first_char.push(acc);
+        acc += c.counts.len();
+    }
+    first_char.push(acc);
+    debug_assert_eq!(acc, num_chars);
+    scratch.starts.resize(num_chars + 1, 0);
+    scratch.starts.truncate(num_chars + 1);
+    scratch.starts[num_chars] = bytes.len() as u32;
+    scratch.next.resize(num_chars, 0);
+    scratch.next.truncate(num_chars);
+    scratch.reach.resize(num_chars, 0);
+    scratch.reach.truncate(num_chars);
+    {
+        let next_rev = &scratch.sweep.next_rev[..];
+        let mut slots = Vec::with_capacity(n_chunks);
+        let (mut starts, mut next, mut reach) = (
+            &mut scratch.starts[..num_chars],
+            &mut scratch.next[..],
+            &mut scratch.reach[..],
+        );
+        for c in chunks {
+            let len = c.counts.len();
+            let (s0, s1) = starts.split_at_mut(len);
+            let (n0, n1) = next.split_at_mut(len);
+            let (r0, r1) = reach.split_at_mut(len);
+            slots.push(Mutex::new((s0, n0, r0)));
+            (starts, next, reach) = (s1, n1, r1);
+        }
+        team.run(n_chunks, helpers, &|k| {
+            let mut slot = slots[k].lock().unwrap_or_else(PoisonError::into_inner);
+            let (s, nx, rc) = &mut *slot;
+            let c = &chunks[k];
+            s.copy_from_slice(&c.starts);
+            let base = first_char[k];
+            for (off, dst) in nx.iter_mut().enumerate() {
+                let r = num_chars - (base + off);
+                *dst = (num_chars - next_rev[r - 1] as usize) as u32;
+            }
+            let mut e = 0;
+            for (dst, &count) in rc.iter_mut().zip(&c.counts) {
+                let count = count as usize;
+                *dst = c.delta[e..e + count].iter().copied().max().unwrap_or(1);
+                e += count;
+            }
+        });
+    }
+    let starts = &scratch.starts[..];
+    let next = &scratch.next[..];
+
+    // Part boundaries (serial, a few hundred chars each).
+    let mut bounds = Vec::with_capacity(n_chunks + 1);
+    bounds.push(0usize);
+    for &target in &first_char[1..n_chunks] {
+        if target <= *bounds.last().unwrap() {
+            continue;
+        }
+        if let Some(b) = route_boundary(bytes, starts, next, &scratch.reach, target)
+            && b > *bounds.last().unwrap()
+        {
+            bounds.push(b);
+        }
+    }
+    bounds.push(num_chars);
+    let n_parts = bounds.len() - 1;
+
+    // Phase 4: emit words with the HMM pass per part.
+    if scratch.parts.len() < n_parts {
+        scratch.parts.resize_with(n_parts, Vec::new);
+    }
+    let part_slots: Vec<Mutex<Vec<Range<usize>>>> = scratch.parts[..n_parts]
+        .iter_mut()
+        .map(|p| Mutex::new(core::mem::take(p)))
+        .collect();
+    team.run(n_parts, helpers, &|i| {
+        let mut slot = part_slots[i].lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = core::mem::take(&mut *slot);
+        emit_words(
+            &mut out,
+            pool,
+            input,
+            starts,
+            next,
+            bounds[i],
+            bounds[i + 1],
+        );
+        *slot = out;
+    });
+    let parts: Vec<Vec<Range<usize>>> = part_slots
+        .into_iter()
+        .map(|p| p.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect();
+    let refs: Vec<&[Range<usize>]> = parts.iter().map(Vec::as_slice).collect();
+    let out = fill(team, helpers, &refs, &vec![0; n_parts], map);
+    drop(refs);
+
+    for (dst, p) in scratch.parts.iter_mut().zip(parts) {
+        *dst = p;
+    }
+    if scratch.heap_bytes() <= DAG_SCRATCH_KEEP_BYTES {
+        *scratch_slot = Some(scratch);
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Max-match modes: forced-point splits
+// ---------------------------------------------------------------------------
+
+/// Byte length of the longest dictionary word starting at `tail`, as seen
+/// by both trie entry points (`common_prefix_iter`, `longest_prefix_match`),
+/// so the forced-point test holds whichever one a mode uses.
 #[inline]
 fn longest_word_at(trie: &DATrie<'_>, tail: &[u8]) -> usize {
     let lpm = trie.longest_prefix_match(tail).map_or(0, |(len, _)| len);
@@ -401,163 +1011,54 @@ fn longest_word_at(trie: &DATrie<'_>, tail: &[u8]) -> usize {
     lpm.max(cpi)
 }
 
-/// Finds split points that are safe for one segmentation mode.
-struct SplitFinder<'a, 'p> {
-    input: &'a str,
-    trie: &'a DATrie<'static>,
-    /// DAG with HMM: CJK|CJK splits need the raw-token check.
-    hmm_check: bool,
-    pool: &'p SegmenterPool,
-    seg: Option<crate::segment::pool::PooledSegmenter<'p>>,
+/// First forced point `p` with `lo <= p < hi` (`0 < lo`, `hi <= len`).
+fn find_forced_point(input: &str, trie: &DATrie<'_>, lo: usize, hi: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    debug_assert!(lo > 0 && hi <= bytes.len());
+    // Words starting before `pos` cannot reach `lo`.
+    let mut pos = lo.saturating_sub(SEG_MAX_KEY_BYTES);
+    while !input.is_char_boundary(pos) {
+        pos += 1;
+    }
+    // Max end of any word starting in [scan start, pos).
+    let mut reach = 0usize;
+    while pos < hi {
+        if pos >= lo && reach <= pos {
+            return Some(pos);
+        }
+        reach = reach.max(pos + longest_word_at(trie, &bytes[pos..]));
+        pos += utf8_char_len(bytes[pos]);
+    }
+    None
 }
 
-impl<'a, 'p> SplitFinder<'a, 'p> {
-    fn new(input: &'a str, mode: SegmentMode, pool: &'p SegmenterPool) -> Self {
-        Self {
-            input,
-            trie: DictData::global().seg_trie(),
-            hmm_check: mode == SegmentMode::Dag,
-            pool,
-            seg: None,
-        }
-    }
-
-    /// Does a split at forced point `p` need the raw HMM check, i.e. are
-    /// the chars on both sides of `p` CJK by the HMM byte test?
-    fn needs_raw_check(&self, p: usize) -> bool {
-        if !self.hmm_check {
-            return false;
-        }
-        let bytes = self.input.as_bytes();
-        let before = prev_char_start(bytes, p);
-        let after_len = utf8_char_len(bytes[p]);
-        is_cjk_pattern(bytes, before, p - before)
-            && p + after_len <= bytes.len()
-            && is_cjk_pattern(bytes, p, after_len)
-    }
-
-    /// For forced points `qp < p < q`: true unless the raw (pre-HMM) DAG
-    /// tokens on both sides of `p` are single CJK chars, which would let
-    /// the HMM pass merge across `p`.
-    fn raw_check_ok(&mut self, qp: usize, p: usize, q: usize) -> bool {
-        let pool = self.pool;
-        let seg = self.seg.get_or_insert_with(|| pool.acquire());
-        let opts = SegmentOptions {
-            mode: SegmentMode::Dag,
-            use_hmm: false,
-        };
-        let bytes = self.input.as_bytes();
-        let left_single = seg
-            .segment_with(&self.input[qp..p], &opts)
-            .last()
-            .is_some_and(|r| is_cjk_pattern(bytes, qp + r.start, r.end - r.start));
-        if !left_single {
-            return true;
-        }
-        let right_single = seg
-            .segment_with(&self.input[p..q], &opts)
-            .first()
-            .is_some_and(|r| is_cjk_pattern(bytes, p + r.start, r.end - r.start));
-        !right_single
-    }
-
-    /// Find a safe split `p` with `lo <= p < hi` (`0 < lo`, `hi <= len`),
-    /// preferring the smallest. Returns `None` if there is none.
-    fn find(&mut self, lo: usize, hi: usize) -> Option<usize> {
-        let bytes = self.input.as_bytes();
-        let len = bytes.len();
-        debug_assert!(lo > 0 && hi <= len);
-
-        // Start early enough that (a) words starting before `scan_start`
-        // cannot reach `lo` and (b) we usually see a forced point before
-        // `lo` for the HMM check.
-        let mut pos = lo.saturating_sub(SPLIT_BACKSCAN_BYTES);
-        while !self.input.is_char_boundary(pos) {
-            pos += 1;
-        }
-        // A word starting before `pos` ends before `trusted_from`.
-        let trusted_from = if pos == 0 { 0 } else { pos + MAX_WORD_BYTES };
-        // Pending candidate awaiting the next forced point: (q', p).
-        let mut pending: Option<(usize, usize)> = None;
-        let mut prev_forced: Option<usize> = None;
-        // Max end of any word starting in [scan start, pos).
-        let mut reach = 0usize;
-
-        // The scan may run past `hi` only to resolve a pending candidate.
-        while pos <= len {
-            if pos >= trusted_from && reach <= pos {
-                // `pos` is a forced point (`len` always is).
-                if let Some((qp, p)) = pending.take()
-                    && self.raw_check_ok(qp, p, pos)
-                {
-                    return Some(p);
-                }
-                if pos >= hi {
-                    return None;
-                }
-                if pos >= lo && pos > 0 {
-                    if !self.needs_raw_check(pos) {
-                        return Some(pos);
-                    }
-                    if let Some(qp) = prev_forced {
-                        pending = Some((qp, pos));
-                    }
-                }
-                prev_forced = Some(pos);
-            } else if pos >= hi && (pending.is_none() || pos >= hi + SPLIT_SEARCH_BYTES) {
-                // Out of range, or the forced point needed to validate the
-                // pending candidate is too far away.
-                return None;
-            }
-            if pos == len {
-                break;
-            }
-            reach = reach.max(pos + longest_word_at(self.trie, &bytes[pos..]));
-            pos += utf8_char_len(bytes[pos]);
-        }
-        None
-    }
-}
-
-/// Split `input` into at most `n_chunks` chunks at safe split points.
+/// Split `input` into at most `n_chunks` chunks at forced points.
 /// Returns `[0, s1, ..., len]`.
-fn find_split_points(
-    input: &str,
-    n_chunks: usize,
-    mode: SegmentMode,
-    pool: &SegmenterPool,
-) -> Vec<usize> {
+fn find_split_points(input: &str, n_chunks: usize, trie: &DATrie<'_>) -> Vec<usize> {
     let len = input.len();
     let mut splits = Vec::with_capacity(n_chunks + 1);
     splits.push(0);
-    if n_chunks > 1 {
-        let mut finder = SplitFinder::new(input, mode, pool);
-        let target = len / n_chunks;
-        let mut last = 0;
-        for k in 1..n_chunks {
-            let lo = (k * target).max(last + 1);
-            let hi = (lo + SPLIT_SEARCH_BYTES).min(len);
-            if lo >= hi {
-                break;
-            }
-            if let Some(p) = finder.find(lo, hi) {
-                splits.push(p);
-                last = p;
-            }
+    let target = len / n_chunks.max(1);
+    let mut last = 0;
+    for k in 1..n_chunks {
+        let lo = (k * target).max(last + 1);
+        let hi = (lo + SPLIT_SEARCH_BYTES).min(len);
+        if lo >= hi {
+            break;
+        }
+        if let Some(p) = find_forced_point(input, trie, lo, hi) {
+            splits.push(p);
+            last = p;
         }
     }
     splits.push(len);
     splits
 }
 
-// ---------------------------------------------------------------------------
-// Parallel drivers
-// ---------------------------------------------------------------------------
-
-/// Per-chunk result, with ranges relative to the chunk start.
+/// Per-chunk max-match result, with ranges relative to the chunk start.
 #[derive(Default)]
-struct ChunkOut {
-    /// DAG / Forward / Reverse ranges, or Bidirectional forward ranges.
+struct MmChunk {
+    /// Forward / Reverse ranges, or Bidirectional forward ranges.
     primary: Vec<Range<usize>>,
     /// Bidirectional reverse ranges.
     reverse: Vec<Range<usize>>,
@@ -566,7 +1067,7 @@ struct ChunkOut {
 }
 
 /// Count the segments that span exactly one UTF-8 character
-/// (same logic as the private `mmseg::count_single_char_words`).
+/// (same logic as `mmseg::count_single_char_words`).
 #[inline]
 fn count_single_char_words(input: &[u8], segments: &[Range<usize>]) -> usize {
     segments
@@ -575,60 +1076,91 @@ fn count_single_char_words(input: &[u8], segments: &[Range<usize>]) -> usize {
         .count()
 }
 
-/// Range-count estimate used to pre-size max-match outputs.
-#[inline]
-fn estimate_chunk_ranges(chunk_bytes: usize) -> usize {
-    chunk_bytes / 2 + 4
-}
-
-fn segment_chunk(pool: &SegmenterPool, chunk: &str, mode: SegmentMode) -> ChunkOut {
-    let trie = DictData::global().seg_trie();
+fn segment_mm_chunk(pool: &SegmenterPool, chunk: &str, mode: SegmentMode) -> MmChunk {
     let bytes = chunk.as_bytes();
+    let mut seg = pool.acquire();
     match mode {
-        SegmentMode::Dag => {
-            let mut seg = pool.acquire();
-            seg.segment(chunk, SegmentMode::Dag);
-            ChunkOut {
+        SegmentMode::Forward | SegmentMode::Reverse => {
+            seg.segment(chunk, mode);
+            MmChunk {
                 primary: seg.take_ranges(),
-                ..ChunkOut::default()
+                ..MmChunk::default()
             }
         },
-        SegmentMode::Forward => {
-            let mut primary = Vec::with_capacity(estimate_chunk_ranges(bytes.len()));
+        _ => {
+            let seg = &mut *seg;
+            let trie = seg.dict.seg_trie();
+            let mut primary = Vec::with_capacity(bytes.len() / 2 + 4);
             forward_max_match(bytes, trie, &mut primary);
-            ChunkOut {
-                primary,
-                ..ChunkOut::default()
-            }
-        },
-        SegmentMode::Reverse => {
-            let mut primary = Vec::with_capacity(estimate_chunk_ranges(bytes.len()));
-            reverse_max_match(bytes, trie, &mut primary);
-            ChunkOut {
-                primary,
-                ..ChunkOut::default()
-            }
-        },
-        SegmentMode::Bidirectional => {
-            let mut primary = Vec::with_capacity(estimate_chunk_ranges(bytes.len()));
-            forward_max_match(bytes, trie, &mut primary);
-            let mut reverse = Vec::with_capacity(estimate_chunk_ranges(bytes.len()));
-            reverse_max_match(bytes, trie, &mut reverse);
+            let mut reverse = Vec::with_capacity(primary.len());
+            reverse_max_match_with(bytes, trie, &mut seg.match_table, &mut reverse);
             let singles = (
                 count_single_char_words(bytes, &primary),
                 count_single_char_words(bytes, &reverse),
             );
-            ChunkOut {
+            MmChunk {
                 primary,
                 reverse,
                 singles,
             }
         },
-        SegmentMode::Full | SegmentMode::CutForSearch => {
-            unreachable!("only the four core modes are segmented in parallel")
-        },
     }
 }
+
+fn mm_parallel<T, F>(
+    team: &workers::Team,
+    pool: &SegmenterPool,
+    input: &str,
+    mode: SegmentMode,
+    n_chunks: usize,
+    helpers: usize,
+    map: &F,
+) -> Option<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize, usize) -> T + Sync,
+{
+    let splits = find_split_points(input, n_chunks, pool.acquire().dict.seg_trie());
+    let n_chunks = splits.len() - 1;
+    if n_chunks < 2 {
+        return None;
+    }
+    let outs: Vec<OnceLock<MmChunk>> = (0..n_chunks).map(|_| OnceLock::new()).collect();
+    team.run(n_chunks, helpers, &|i| {
+        let _ = outs[i].set(segment_mm_chunk(
+            pool,
+            &input[splits[i]..splits[i + 1]],
+            mode,
+        ));
+    });
+    let outs: Vec<MmChunk> = outs
+        .into_iter()
+        .map(|o| o.into_inner().expect("every chunk task ran"))
+        .collect();
+
+    // Bidirectional: global decision over the summed single-char counts
+    // (reverse wins only if strictly fewer; forward wins ties).
+    let pick_reverse = mode == SegmentMode::Bidirectional && {
+        let fwd: usize = outs.iter().map(|o| o.singles.0).sum();
+        let rev: usize = outs.iter().map(|o| o.singles.1).sum();
+        rev < fwd
+    };
+    let parts: Vec<&[Range<usize>]> = outs
+        .iter()
+        .map(|o| {
+            if pick_reverse {
+                &o.reverse[..]
+            } else {
+                &o.primary[..]
+            }
+        })
+        .collect();
+    Some(fill(team, helpers, &parts, &splits[..n_chunks], map))
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
 
 /// Tuning knobs, exposed so tests can force many chunk layouts.
 #[derive(Clone, Copy, Debug)]
@@ -658,7 +1190,8 @@ impl ParallelParams {
 /// Segment `input` in parallel and map every token's absolute byte range
 /// through `map`. Returns `None` when the serial path should be used:
 /// the mode is not one of the four core modes, the input is small, only
-/// one thread is allowed, or no safe split point exists.
+/// one thread is allowed, the worker pool is busy, or (max-match modes)
+/// no safe split point exists.
 ///
 /// The output is identical to the serial segmenter's.
 pub(crate) fn segment_parallel_map<T, F>(
@@ -684,86 +1217,20 @@ where
     if input.len() < params.min_input_bytes || params.threads < 2 {
         return None;
     }
-    let mut threads = params.threads;
-    if mode == SegmentMode::Dag {
-        // Each running DAG chunk holds a pooled `Segmenter`; going past
-        // the pool capacity would allocate fresh ones on every call.
-        threads = threads.min(pool.capacity());
-    }
-    let n_chunks = (input.len() / params.min_chunk_bytes.max(1))
-        .min(threads.saturating_mul(params.chunks_per_thread.max(1)));
+    let n_chunks = (input.len() / params.min_chunk_bytes.max(1)).min(
+        params
+            .threads
+            .saturating_mul(params.chunks_per_thread.max(1)),
+    );
     if n_chunks < 2 {
         return None;
     }
-
-    let splits = find_split_points(input, n_chunks, mode, pool);
-    let n_chunks = splits.len() - 1;
-    if n_chunks < 2 {
-        return None;
+    let team = workers::Team::acquire()?;
+    let helpers = params.threads - 1;
+    match mode {
+        SegmentMode::Dag => dag_parallel(&team, pool, input, n_chunks, helpers, &map),
+        _ => mm_parallel(&team, pool, input, mode, n_chunks, helpers, &map),
     }
-    let helpers = (threads - 1).min(n_chunks - 1);
-
-    // Phase 1: segment every chunk.
-    let outs: Vec<OnceLock<ChunkOut>> = (0..n_chunks).map(|_| OnceLock::new()).collect();
-    workers::run(n_chunks, helpers, &|i| {
-        let out = segment_chunk(pool, &input[splits[i]..splits[i + 1]], mode);
-        let _ = outs[i].set(out);
-    });
-    let outs: Vec<ChunkOut> = outs
-        .into_iter()
-        .map(|o| o.into_inner().expect("every chunk task ran"))
-        .collect();
-
-    // Bidirectional: global decision over the summed single-char counts
-    // (reverse wins only if strictly fewer; forward wins ties).
-    let pick_reverse = mode == SegmentMode::Bidirectional && {
-        let fwd: usize = outs.iter().map(|o| o.singles.0).sum();
-        let rev: usize = outs.iter().map(|o| o.singles.1).sum();
-        rev < fwd
-    };
-    let ranges_of = |i: usize| -> &[Range<usize>] {
-        if pick_reverse {
-            &outs[i].reverse
-        } else {
-            &outs[i].primary
-        }
-    };
-
-    // Phase 2: write every chunk straight into the final buffer.
-    let total: usize = (0..n_chunks).map(|i| ranges_of(i).len()).sum();
-    let mut out: Vec<T> = Vec::with_capacity(total);
-    if total < PARALLEL_FILL_MIN_ITEMS {
-        for (i, &off) in splits[..n_chunks].iter().enumerate() {
-            out.extend(ranges_of(i).iter().map(|r| map(r.start + off, r.end + off)));
-        }
-        return Some(out);
-    }
-
-    {
-        let mut rest: &mut [MaybeUninit<T>] = &mut out.spare_capacity_mut()[..total];
-        let mut slots: Vec<Mutex<&mut [MaybeUninit<T>]>> = Vec::with_capacity(n_chunks);
-        for i in 0..n_chunks {
-            let (head, tail) = rest.split_at_mut(ranges_of(i).len());
-            slots.push(Mutex::new(head));
-            rest = tail;
-        }
-        workers::run(n_chunks, helpers, &|i| {
-            let off = splits[i];
-            let mut slot = slots[i].lock().unwrap_or_else(PoisonError::into_inner);
-            for (dst, r) in slot.iter_mut().zip(ranges_of(i)) {
-                dst.write(map(r.start + off, r.end + off));
-            }
-        });
-    }
-    // SAFETY: `out` has capacity >= `total`. The first `total` slots were
-    // split into consecutive, disjoint sub-slices, one per chunk, whose
-    // lengths are exactly the chunk range counts, and each chunk task
-    // wrote every element of its sub-slice (`zip` over two slices of
-    // equal length). `workers::run` returns only after every task has
-    // finished (it re-raises a task panic instead of returning, in which
-    // case `set_len` is never reached and `out` is dropped with len 0).
-    unsafe { out.set_len(total) };
-    Some(out)
 }
 
 /// Segment `input` in parallel, returning absolute byte ranges.
@@ -792,6 +1259,7 @@ pub(crate) fn segment_parallel_strs<'a>(
 mod tests {
     use super::*;
     use crate::Judou;
+    use crate::dict::DictData;
     use crate::segment::Segmenter;
 
     const MODES: [SegmentMode; 4] = [
@@ -886,6 +1354,19 @@ mod tests {
         s
     }
 
+    /// Makes this test thread wait for the (process-global) worker pool
+    /// instead of falling back to serial when another test is using it.
+    struct PoolWait;
+    impl Drop for PoolWait {
+        fn drop(&mut self) {
+            workers::WAIT_FOR_POOL.set(false);
+        }
+    }
+    fn pool_lock() -> PoolWait {
+        workers::WAIT_FOR_POOL.set(true);
+        PoolWait
+    }
+
     fn serial(input: &str, mode: SegmentMode) -> Vec<Range<usize>> {
         Segmenter::new(DictData::global())
             .segment(input, mode)
@@ -903,11 +1384,15 @@ mod tests {
 
     /// Compare against serial for one input over a grid of layouts.
     fn check_equivalence(name: &str, input: &str, grid: &[(usize, usize, usize)]) {
+        let _lock = pool_lock();
         let pool = SegmenterPool::new(DictData::global());
         for mode in MODES {
             let expected = serial(input, mode);
             for &(threads, min_chunk, cpt) in grid {
                 let got = segment_parallel(&pool, input, mode, params(threads, min_chunk, cpt));
+                if mode == SegmentMode::Dag {
+                    assert!(got.is_some(), "{name}: DAG must take the parallel path");
+                }
                 if let Some(got) = got {
                     assert!(
                         got == expected,
@@ -973,6 +1458,7 @@ mod tests {
 
     #[test]
     fn judou_segment_is_identical_for_every_thread_cap() {
+        let _wait = pool_lock();
         let input = sampled_text(3, 300 * 1024, true);
         let serial_words = Judou::new()
             .with_max_threads(1)
@@ -993,6 +1479,7 @@ mod tests {
 
     #[test]
     fn parallel_path_engages() {
+        let _wait = pool_lock();
         let input = sampled_text(4, 200 * 1024, false);
         let pool = SegmenterPool::new(DictData::global());
         for mode in MODES {
@@ -1018,43 +1505,27 @@ mod tests {
     }
 
     #[test]
-    fn max_word_bytes_covers_dictionary() {
-        let longest = dict_words().iter().map(|(w, _)| w.len()).max().unwrap();
-        assert!(
-            longest <= MAX_WORD_BYTES,
-            "dictionary word of {longest} bytes exceeds MAX_WORD_BYTES"
-        );
-    }
-
-    #[test]
     fn split_points_are_valid_and_forced() {
         let input = sampled_text(8, 100 * 1024, false);
-        let pool = SegmenterPool::new(DictData::global());
         let trie = DictData::global().seg_trie();
         let bytes = input.as_bytes();
-        for mode in MODES {
-            let splits = find_split_points(&input, 64, mode, &pool);
-            assert_eq!(splits.first(), Some(&0));
-            assert_eq!(splits.last(), Some(&input.len()));
-            assert!(
-                splits.len() > 32,
-                "{mode:?}: too few splits ({})",
-                splits.len()
-            );
-            for w in splits.windows(2) {
-                assert!(w[0] < w[1]);
-            }
-            for &p in &splits[1..splits.len() - 1] {
-                assert!(input.is_char_boundary(p));
-                // No dictionary word crosses p (brute force).
-                for i in
-                    (p.saturating_sub(MAX_WORD_BYTES) + 1..p).filter(|&i| input.is_char_boundary(i))
-                {
-                    assert!(
-                        longest_word_at(trie, &bytes[i..]) <= p - i,
-                        "word crosses {p}"
-                    );
-                }
+        let splits = find_split_points(&input, 64, trie);
+        assert_eq!(splits.first(), Some(&0));
+        assert_eq!(splits.last(), Some(&input.len()));
+        assert!(splits.len() > 32, "too few splits ({})", splits.len());
+        for w in splits.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        for &p in &splits[1..splits.len() - 1] {
+            assert!(input.is_char_boundary(p));
+            // No dictionary word crosses p (brute force).
+            for i in
+                (p.saturating_sub(SEG_MAX_KEY_BYTES) + 1..p).filter(|&i| input.is_char_boundary(i))
+            {
+                assert!(
+                    longest_word_at(trie, &bytes[i..]) <= p - i,
+                    "word crosses {p}"
+                );
             }
         }
     }
@@ -1076,6 +1547,7 @@ mod tests {
 
     #[test]
     fn worker_pool_runs_every_task_once() {
+        let _wait = pool_lock();
         use std::sync::atomic::{AtomicUsize, Ordering};
         for n in [1, 2, 5, 64, 1000] {
             let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
@@ -1088,6 +1560,7 @@ mod tests {
 
     #[test]
     fn worker_pool_propagates_panics_and_recovers() {
+        let _wait = pool_lock();
         let r = std::panic::catch_unwind(|| {
             workers::run(16, 4, &|i| {
                 if i == 11 {
@@ -1106,7 +1579,7 @@ mod tests {
     #[test]
     fn concurrent_callers_get_correct_results() {
         // Several threads segment at once: one owns the pool, the others
-        // take the scoped-thread fallback.
+        // fall back to serial (`None`). Every result must be correct.
         let input = sampled_text(12, 120 * 1024, true);
         let expected = serial(&input, SegmentMode::Dag);
         let pool = SegmenterPool::new(DictData::global());
@@ -1116,10 +1589,127 @@ mod tests {
                     for _ in 0..3 {
                         let got =
                             segment_parallel(&pool, &input, SegmentMode::Dag, params(4, 2048, 2));
-                        assert_eq!(got.as_ref(), Some(&expected));
+                        if let Some(got) = got {
+                            assert_eq!(got, expected);
+                        }
                     }
                 });
             }
         });
+    }
+
+    /// Reviewer repro: reduplicated words create exact `f64` ties in the
+    /// DP, which a per-chunk DP resolved differently from the serial one.
+    fn reduplication_text(seed: u64, target: usize) -> String {
+        let mut rng = Rng(seed);
+        let tails = ["很多很多很多", "宝宝宝宝宝", "亲亲亲亲亲", "哈哈哈哈哈"];
+        let mut s = String::with_capacity(target + 64);
+        while s.len() < target {
+            s.push_str("我们");
+            for _ in 0..rng.below(5) {
+                s.push('的');
+            }
+            s.push_str(tails[rng.below(tails.len())]);
+        }
+        s
+    }
+
+    /// Random text over an alphabet of reduplicating characters and words
+    /// (lots of exact ties), plus OOV characters and punctuation.
+    fn tie_heavy_text(seed: u64, target: usize) -> String {
+        let mut rng = Rng(seed);
+        let atoms = [
+            "宝",
+            "亲",
+            "哈",
+            "很多",
+            "我们",
+            "的",
+            "谢谢",
+            "看",
+            "一",
+            "不",
+            "天天",
+            "人人",
+            "试试",
+            "妈妈",
+            "爸爸",
+            "宝宝",
+            "哥哥",
+            "姐姐",
+            "家家户户",
+            "高高兴兴",
+            "，",
+            "\n",
+            "a",
+        ];
+        let mut s = String::with_capacity(target + 64);
+        while s.len() < target {
+            let a = atoms[rng.below(atoms.len())];
+            for _ in 0..rng.below(4) + 1 {
+                s.push_str(a);
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn dag_reduplication_ties_match_serial_for_every_layout() {
+        let input = reduplication_text(1, 64 * 1024);
+        check_equivalence("redup", &input, &GRID);
+        // Every chunk count from 2 to 64.
+        let _lock = pool_lock();
+        let pool = SegmenterPool::new(DictData::global());
+        let expected = serial(&input, SegmentMode::Dag);
+        for n in 2..=64 {
+            let p = ParallelParams {
+                threads: 8,
+                min_input_bytes: 0,
+                min_chunk_bytes: input.len() / n,
+                chunks_per_thread: 8,
+            };
+            let got = segment_parallel(&pool, &input, SegmentMode::Dag, p).unwrap();
+            assert!(got == expected, "redup: {n} chunks differ from serial");
+        }
+    }
+
+    #[test]
+    fn dag_tie_heavy_random_inputs_match_serial() {
+        for seed in 0..40 {
+            let input = tie_heavy_text(seed, 4 * 1024 + (seed as usize) * 1531);
+            check_equivalence("ties", &input, &[(2, 512, 1), (5, 97, 3), (16, 31, 16)]);
+            let input = reduplication_text(seed + 100, 2 * 1024 + (seed as usize) * 701);
+            check_equivalence("redup-small", &input, &[(3, 64, 4), (64, 17, 64)]);
+        }
+    }
+
+    #[test]
+    fn judou_reduplication_identical_for_every_thread_cap() {
+        let _lock = pool_lock();
+        let input = reduplication_text(2, 96 * 1024);
+        let expected = Judou::new()
+            .with_max_threads(1)
+            .segment(&input, SegmentMode::Dag);
+        for threads in [0, 2, 3, 4, 8, 16] {
+            let got = Judou::new()
+                .with_max_threads(threads)
+                .segment(&input, SegmentMode::Dag);
+            assert!(got == expected, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn busy_pool_falls_back_to_serial() {
+        let _lock = pool_lock();
+        let input = sampled_text(13, 100 * 1024, true);
+        let pool = SegmenterPool::new(DictData::global());
+        let team = workers::Team::acquire().expect("waits for the pool");
+        workers::WAIT_FOR_POOL.set(false);
+        for mode in MODES {
+            assert!(segment_parallel(&pool, &input, mode, params(4, 1024, 2)).is_none());
+        }
+        drop(team);
+        workers::WAIT_FOR_POOL.set(true);
+        assert!(segment_parallel(&pool, &input, SegmentMode::Dag, params(4, 1024, 2)).is_some());
     }
 }

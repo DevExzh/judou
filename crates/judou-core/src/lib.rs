@@ -92,6 +92,14 @@ impl Judou {
     /// intra-call parallelism; `0` (the default) uses every available
     /// core. Values above the number of available cores are clamped to
     /// it. Output is identical for every setting.
+    ///
+    /// The process-wide default can be capped with the `JUDOU_MAX_THREADS`
+    /// environment variable (read once, on first use). Worker threads are
+    /// created lazily, on the first parallel call, and then stay parked for
+    /// the life of the process; they are shared by all `Judou` instances,
+    /// one call at a time (a call that finds them busy runs serially). A
+    /// forked child never uses them. A dynamic library containing judou
+    /// must not be unloaded once they exist; use `1` if it must be.
     #[must_use]
     pub fn with_max_threads(mut self, max_threads: usize) -> Self {
         self.max_threads = max_threads;
@@ -329,6 +337,36 @@ impl Judou {
     /// multi-step conversions.
     pub fn convert_step(&self, direction: ConvertDirection) -> ConvertStep<'_> {
         ConvertStep::for_direction(self.dict, direction)
+    }
+}
+
+/// Test-only access to the parallel segmentation driver with an explicit
+/// chunk layout (enabled by the `test-hooks` feature). Not a stable API.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod __parallel_test_hooks {
+    use crate::SegmentMode;
+    use crate::segment::parallel::{ParallelParams, segment_parallel};
+    use crate::segment::pool::SegmenterPool;
+
+    /// Segment `input` in parallel on up to `threads` threads with chunks
+    /// of at least `min_chunk_bytes` (`chunks_per_thread` per thread), or
+    /// `None` if the driver declines (see `segment_parallel`).
+    pub fn segment_parallel_with(
+        input: &str,
+        mode: SegmentMode,
+        threads: usize,
+        min_chunk_bytes: usize,
+        chunks_per_thread: usize,
+    ) -> Option<Vec<core::ops::Range<usize>>> {
+        let pool = SegmenterPool::new(crate::dict::DictData::global());
+        let params = ParallelParams {
+            threads,
+            min_input_bytes: 0,
+            min_chunk_bytes,
+            chunks_per_thread,
+        };
+        segment_parallel(&pool, input, mode, params)
     }
 }
 

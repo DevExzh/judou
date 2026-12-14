@@ -15,7 +15,7 @@ pub(crate) struct SegmenterPool {
 
 impl SegmenterPool {
     pub(crate) fn new(dict: &'static DictData) -> Self {
-        let cap = crate::segment::parallel::available_threads().clamp(2, 32);
+        let cap = crate::segment::parallel::available_threads().clamp(2, 256);
         Self {
             queue: ArrayQueue::new(cap),
             dict,
@@ -37,6 +37,7 @@ impl SegmenterPool {
     pub(crate) fn len(&self) -> usize {
         self.queue.len()
     }
+    #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.queue.capacity()
     }
