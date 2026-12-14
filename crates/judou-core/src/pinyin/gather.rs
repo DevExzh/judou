@@ -88,30 +88,6 @@ pub(super) fn syllable_str(conv: &PinyinConverter<'_>, idx: u16) -> &'static str
     }
 }
 
-/// Disambiguate a polyphonic character using the phrase trie.
-///
-/// Falls back to the char trie's `default_reading`, then to "?".
-pub(super) fn disambiguate(
-    conv: &PinyinConverter<'_>,
-    input: &str,
-    byte_pos: usize,
-    ch: char,
-) -> String {
-    let tail = &input.as_bytes()[byte_pos..];
-
-    if let Some((_matched_len, value_bytes)) = conv.phrase_trie.longest_prefix_match(tail)
-        && let Some(idx) = conv.phrase_trie.get_first_pinyin_index(value_bytes)
-    {
-        return syllable_str(conv, idx).to_owned();
-    }
-
-    if let Some(idx) = conv.char_trie.default_reading(ch) {
-        return syllable_str(conv, idx).to_owned();
-    }
-
-    "?".to_owned()
-}
-
 /// Disambiguate polyphonic characters starting at `byte_pos` using
 /// phrase-level trie matching, returning syllable indices.
 pub(super) fn disambiguate_phrase_indexed(
@@ -901,11 +877,11 @@ mod tests {
             phrase_trie: &empty_phrase,
             char_trie: &empty_char,
             syllables: SYLLABLES,
-            syllable_refs: SYLLABLES,
             scratch: RefCell::new(Scratch::default()),
             plain_fn: crate::pinyin::plain_borrowed::select_plain_fn(),
         };
-        let result = disambiguate(&conv, "\u{4E2D}", 0, '\u{4E2D}');
-        assert_eq!(result, "?");
+        let (indices, consumed) = disambiguate_phrase_indexed(&conv, "中", 0, '中');
+        assert_eq!(indices, [SANDHI_SENTINEL]);
+        assert_eq!(consumed, 3);
     }
 }

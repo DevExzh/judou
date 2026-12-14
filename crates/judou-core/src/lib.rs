@@ -285,10 +285,9 @@ impl Judou {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<Vec<Cow<'static, str>>> {
-        self.pinyin_heteronym_ref_with(input, opts)
-            .into_iter()
-            .map(|row| row.into_iter().map(PinyinSyllable::into_cow).collect())
-            .collect()
+        self.pinyin_pool
+            .acquire()
+            .convert_heteronym_with(input, opts)
     }
 
     /// Convert Chinese text to pinyin, borrowing syllable strings from

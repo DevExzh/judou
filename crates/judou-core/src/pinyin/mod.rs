@@ -65,6 +65,7 @@ pub(crate) mod format;
 pub use format::{format_syllable, format_syllable_with};
 
 pub(crate) mod heteronym;
+mod output;
 
 mod sandhi;
 
@@ -196,7 +197,6 @@ pub struct PinyinConverter<'a> {
     pub(super) phrase_trie: &'a DATrie<'static>,
     pub(super) char_trie: &'a DATrie<'static>,
     pub(super) syllables: &'static [&'static str],
-    pub(super) syllable_refs: &'static [&'static str],
     pub(super) scratch: RefCell<Scratch>,
     pub(super) plain_fn: plain_borrowed::PlainFn,
 }
@@ -210,7 +210,6 @@ impl<'a> PinyinConverter<'a> {
             phrase_trie: dict.pinyin_phrase_trie(),
             char_trie: dict.pinyin_char_trie(),
             syllables,
-            syllable_refs: syllables,
             scratch: RefCell::new(Scratch::default()),
             plain_fn: plain_borrowed::select_plain_fn(),
         }
@@ -293,7 +292,7 @@ impl<'a> PinyinConverter<'a> {
     /// Convert input text to pinyin, returning all possible readings for
     /// each polyphonic character (heteronym mode).
     pub fn convert_heteronym(&self, input: &str) -> Vec<Vec<Cow<'static, str>>> {
-        heteronym::convert_heteronym(self, input)
+        heteronym::convert(self, input, &PinyinOptions::default())
     }
 
     /// Heteronym mode honouring [`PinyinOptions`].
@@ -302,7 +301,7 @@ impl<'a> PinyinConverter<'a> {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<Vec<Cow<'static, str>>> {
-        heteronym::convert_heteronym_with(self, input, opts)
+        heteronym::convert(self, input, opts)
     }
 
     // -----------------------------------------------------------------------
@@ -347,7 +346,7 @@ impl<'a> PinyinConverter<'a> {
 
     /// Heteronym mode returning borrowed syllables.
     pub fn convert_heteronym_ref(&self, input: &str) -> Vec<Vec<PinyinSyllable<'static>>> {
-        heteronym::convert_heteronym_tonemark_borrowed(self, input)
+        heteronym::convert(self, input, &PinyinOptions::default())
     }
 
     /// Heteronym mode with options.
@@ -356,21 +355,7 @@ impl<'a> PinyinConverter<'a> {
         input: &str,
         opts: &PinyinOptions,
     ) -> Vec<Vec<PinyinSyllable<'static>>> {
-        if matches!(opts.style, PinyinStyle::ToneMark) && !opts.v_to_u {
-            heteronym::convert_heteronym_tonemark_borrowed(self, input)
-        } else {
-            self.convert_heteronym_with(input, opts)
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|c| match c {
-                            Cow::Borrowed(s) => PinyinSyllable::borrowed(s),
-                            Cow::Owned(s) => PinyinSyllable::owned(s),
-                        })
-                        .collect()
-                })
-                .collect()
-        }
+        heteronym::convert(self, input, opts)
     }
 
     /// Convert using pre-scanned chunks (pipeline fusion path).
