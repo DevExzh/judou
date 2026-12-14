@@ -71,11 +71,9 @@ fn rep(seed: &str, n: usize) -> String {
 }
 
 /// Size above which `Judou::segment` may split its input across worker
-/// threads (`PARALLEL_THRESHOLD_BYTES` in `src/segment/parallel.rs`).
+/// threads (`PARALLEL_THRESHOLD_BYTES` in `src/segment/parallel.rs`; it was
+/// 64 KiB when the fixture was generated and is 32 KiB now).
 const PARALLEL_THRESHOLD: usize = 64 * 1024;
-/// Input bytes per worker (`TARGET_CHUNK_BYTES` there): an input of exactly
-/// `k * CHUNK` bytes asks for `min(k, available CPUs, 8)` workers.
-const CHUNK: usize = 32 * 1024;
 
 /// Fails unless the parallel segmentation path can actually run.
 fn require_parallelism() {
@@ -270,43 +268,88 @@ fn public_outputs_match_golden_fingerprints() {
 #[test]
 fn parallel_segment_matches_serial() {
     require_parallelism();
-    let ju = Judou::new();
     let mut serial = Segmenter::new(DictData::global());
-    let real = corpus::real_text(8 * CHUNK);
+    let real = corpus::real_text(256 * 1024);
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    for workers in [2usize, 3, 5, 8] {
-        let len = workers * CHUNK;
-        let mut input = prefix(&real, len).to_owned();
-        while input.len() < len {
-            input.push(' ');
+    let modes = [
+        ("Dag", SegmentMode::Dag),
+        ("Forward", SegmentMode::Forward),
+        ("Reverse", SegmentMode::Reverse),
+        ("Bidirectional", SegmentMode::Bidirectional),
+    ];
+    let check = |what: &str, mode_name: &str, input: &str, got: &[&str], expected: &[&str]| {
+        if got != expected {
+            let first = got
+                .iter()
+                .zip(expected)
+                .position(|(a, b)| a != b)
+                .unwrap_or(got.len().min(expected.len()));
+            panic!(
+                "{what} ({mode_name}) differs from the serial Segmenter on a {}-byte \
+                 real-text input ({cpus} CPUs): {} vs {} words, first difference at word \
+                 {first}: {:?} vs {:?}",
+                input.len(),
+                got.len(),
+                expected.len(),
+                got.get(first),
+                expected.get(first)
+            );
         }
-        assert!(input.len() > PARALLEL_THRESHOLD || workers == 2);
-        for (mode_name, mode) in [
-            ("Dag", SegmentMode::Dag),
-            ("Forward", SegmentMode::Forward),
-            ("Reverse", SegmentMode::Reverse),
-            ("Bidirectional", SegmentMode::Bidirectional),
-        ] {
-            let parallel = ju.segment(&input, mode);
+    };
+    // Public API: every thread cap, on inputs above and below the
+    // threshold. The internal chunk layout is not assumed.
+    for len in [40 * 1024, 100 * 1024, 256 * 1024] {
+        let input = prefix(&real, len);
+        for (mode_name, mode) in modes {
             let expected: Vec<&str> = serial
-                .segment(&input, mode)
+                .segment(input, mode)
                 .iter()
                 .map(|r| &input[r.clone()])
                 .collect();
-            if parallel != expected {
-                let first = parallel
-                    .iter()
-                    .zip(&expected)
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(parallel.len().min(expected.len()));
-                panic!(
-                    "Judou::segment({mode_name}) differs from the serial Segmenter on a \
-                     {len}-byte real-text input ({workers} requested workers, {cpus} CPUs): \
-                     {} vs {} words, first difference at word {first}: {:?} vs {:?}",
-                    parallel.len(),
-                    expected.len(),
-                    parallel.get(first),
-                    expected.get(first)
+            for threads in [0, 1, 2, 3, 5, 8] {
+                let got = Judou::new().with_max_threads(threads).segment(input, mode);
+                check(
+                    &format!("Judou::segment, {threads} threads"),
+                    mode_name,
+                    input,
+                    &got,
+                    &expected,
+                );
+            }
+        }
+    }
+    // Explicit chunk-count sweep through the internal driver.
+    #[cfg(feature = "test-hooks")]
+    {
+        let input = prefix(&real, 128 * 1024);
+        for (mode_name, mode) in modes {
+            let expected: Vec<&str> = serial
+                .segment(input, mode)
+                .iter()
+                .map(|r| &input[r.clone()])
+                .collect();
+            for n_chunks in 2..=48 {
+                let min_chunk = input.len() / n_chunks;
+                // `None` means the worker pool is busy (the other test may be
+                // using it): retry for up to ~10 s.
+                let ranges = (0..2000)
+                    .find_map(|_| {
+                        let r = judou_core::__parallel_test_hooks::segment_parallel_with(
+                            input, mode, 4, min_chunk, 64,
+                        );
+                        if r.is_none() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        r
+                    })
+                    .expect("the parallel driver never ran");
+                let got: Vec<&str> = ranges.into_iter().map(|r| &input[r]).collect();
+                check(
+                    &format!("{n_chunks} chunks"),
+                    mode_name,
+                    input,
+                    &got,
+                    &expected,
                 );
             }
         }
