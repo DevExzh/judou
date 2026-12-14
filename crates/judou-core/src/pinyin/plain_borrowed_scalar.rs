@@ -14,9 +14,3 @@ pub fn convert_plain_borrowed_scalar(
         Backend::SCALAR,
     )
 }
-
-pub mod __test_hooks {
-    pub use crate::pinyin::plain_tables::{
-        PLAIN_PTR_BY_CP, PLAIN_STRING_POOL, plain_ptr_is_sentinel, plain_ptr_len, plain_ptr_offset,
-    };
-}

@@ -2,8 +2,7 @@
 //! Deterministic three-way parity: scalar vs AVX2 vs AVX-512 (feature-gated)
 //! Plain borrowed paths must produce the exact same Vec<Cow<'static, str>>
 //! on a curated mix of short, long, polyphone-heavy, yi/bu sandhi, and
-//! boundary-length inputs. Locks in the CJK classifier fix that prevents
-//! out-of-range codepoints from being funnelled into PLAIN_PTR_BY_CP.
+//! boundary-length inputs, including codepoints outside the flat table.
 
 use judou_core::dict::DictData;
 use judou_core::pinyin::PinyinConverter;
@@ -21,10 +20,7 @@ const POLYPHONE_HEAVY: &str = "长长长长长 重重重重 还还还 行行行 
 const PHRASE_HEAVY: &str = "中国人民银行 北京大学 清华大学 上海交通大学 复旦大学";
 const YI_BU_ADVERSARIAL: &str = "一个 一个不 不一 一不二 不一二 一心一意 不亦乐乎";
 
-// Exercises the classifier fix: the byte range 0xE4 0x80..0xB7 encodes
-// U+4000..U+4DFF (Yijing Hexagrams etc.), which is NOT CJK and must NOT
-// be funnelled into PLAIN_PTR_BY_CP. A naive gather would wrap the
-// subtraction and index ~4.3B into the flat table.
+// U+4000..U+4DFF share a UTF-8 lead byte with CJK but precede the flat table.
 const CLASSIFIER_GUARD: &str = "\u{4000}\u{4100}\u{4DFF} 中 \u{4000}";
 
 const CORPORA: &[(&str, &str)] = &[
@@ -41,14 +37,14 @@ fn scalar_vs_avx2_parity_all_corpora() {
     #[cfg(target_arch = "x86_64")]
     {
         use judou_core::pinyin::plain_borrowed_avx2::convert_plain_borrowed_avx2;
-        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2")) {
-            eprintln!("skipping: host lacks avx2/bmi2");
+        if !is_x86_feature_detected!("avx2") {
+            eprintln!("skipping: host lacks avx2");
             return;
         }
         let conv = PinyinConverter::new(DictData::global());
         for (name, input) in CORPORA {
             let s = convert_plain_borrowed_scalar(&conv, input);
-            // SAFETY: runtime detect above confirms avx2+bmi2.
+            // SAFETY: runtime detect above confirms AVX2.
             let a = unsafe { convert_plain_borrowed_avx2(&conv, input) };
             assert_eq!(s.len(), a.len(), "len mismatch in {name}");
             for (i, (sx, ax)) in s.iter().zip(a.iter()).enumerate() {
@@ -62,12 +58,8 @@ fn scalar_vs_avx2_parity_all_corpora() {
 #[test]
 fn scalar_vs_avx512_parity_all_corpora() {
     use judou_core::pinyin::plain_borrowed_avx512::convert_plain_borrowed_avx512;
-    if !(is_x86_feature_detected!("avx512vl")
-        && is_x86_feature_detected!("avx512bw")
-        && is_x86_feature_detected!("avx512f")
-        && is_x86_feature_detected!("bmi2"))
-    {
-        eprintln!("skipping: host lacks avx512vl/bw/f/bmi2");
+    if !(is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f")) {
+        eprintln!("skipping: host lacks avx512bw/f");
         return;
     }
     let conv = PinyinConverter::new(DictData::global());
@@ -79,17 +71,14 @@ fn scalar_vs_avx512_parity_all_corpora() {
     }
 }
 
-/// Exercise every CJK run length 0..32 so both the AVX2 16-char head +
-/// scalar tail and the AVX-512 32-char widened head get covered. Uses a
-/// polyphone-rich base so the phrase-trie fallback is hit alongside the
-/// flat-table fast path.
+/// Cover vector blocks and scalar tails with polyphonic and monophonic input.
 #[test]
 fn boundary_lengths_exercise_tail() {
     #[cfg(target_arch = "x86_64")]
     {
         use judou_core::pinyin::plain_borrowed_avx2::convert_plain_borrowed_avx2;
-        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2")) {
-            eprintln!("skipping: host lacks avx2/bmi2");
+        if !is_x86_feature_detected!("avx2") {
+            eprintln!("skipping: host lacks avx2");
             return;
         }
         let conv = PinyinConverter::new(DictData::global());
@@ -99,7 +88,7 @@ fn boundary_lengths_exercise_tail() {
         for n in 0..=base.len() {
             let input: String = base.iter().take(n).collect();
             let s = convert_plain_borrowed_scalar(&conv, &input);
-            // SAFETY: runtime detect above confirms avx2+bmi2.
+            // SAFETY: runtime detect above confirms AVX2.
             let a = unsafe { convert_plain_borrowed_avx2(&conv, &input) };
             assert_eq!(s, a, "tail mismatch at n={n}: scalar={s:?} avx2={a:?}");
         }

@@ -37,15 +37,10 @@ serde_json = "1"
 [features]
 default = []
 serde = ["dep:serde"]
-# Exposes internal hooks (e.g. baked Plain pinyin tables via
-# `pinyin::plain_borrowed_scalar::__test_hooks`) so integration tests can
-# re-verify lookup-table invariants at runtime. Not for production use.
+# Expose explicit scalar and SIMD pinyin backends for parity tests.
 test-hooks = []
-# Opt-in AVX-512 widened (32-char/iter) Plain pinyin variant. Default OFF —
-# AVX-512 adoption is uneven on consumer x86-64-v3 hosts, so this compiles
-# in only when explicitly requested. The runtime dispatcher selects this
-# variant only when `is_x86_feature_detected!` confirms
-# avx512vl + avx512bw + avx512f + bmi2.
+# Opt into AVX-512 ASCII scanning and index gathering across pinyin styles
+# on x86-64 CPUs with AVX-512F and AVX-512BW detected at runtime.
 plain-avx512 = []
 # Gates the PGO training harness bench (`benches/pgo_train.rs`). Default OFF
 # so `cargo bench` never picks it up accidentally; enabled only by

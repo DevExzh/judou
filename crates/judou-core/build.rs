@@ -703,9 +703,8 @@ fn build_pinyin_phrases(
 //
 // Emit a 328-word (2,624-byte) bitset over the CJK block U+4E00..U+A000. For
 // each multi-character phrase key in the pinyin phrase trie, set the bit at
-// `(first_codepoint - CJK_BASE)`. Consumed at runtime by the Plain fast path
-// as an O(1) guard that short-circuits the phrase-trie `longest_prefix_match`
-// on ~95% of codepoints.
+// `(first_codepoint - CJK_BASE)`. The pinyin resolver uses this to skip
+// trie lookups for characters that cannot start a phrase.
 //
 // The build-time emitter here is the single source of truth; `dict/mod.rs`
 // just decodes.
@@ -1266,193 +1265,6 @@ mod style_transforms {
     }
 }
 
-// -- Plain direct-gather tables ---------------------------------------------
-
-/// Emit the three baked Plain tables plus the include!()'d
-/// `plain_tables.rs` shell that wires them into
-/// `pinyin/plain_borrowed_scalar.rs`.
-///
-/// Layout (packed form):
-///   PLAIN_STRING_POOL:   deduplicated UTF-8 bytes of every Plain form.
-///   PLAIN_PTR_BY_CP[i]:  packed `u32` — low 24 bits = byte offset into pool,
-///                        high 8 bits = byte length. `u32::MAX` sentinel for
-///                        polyphonic/unmapped slots.
-///
-/// Invariants 1, 2, 3, 5 (string-pool / pointer-table consistency) are
-/// enforced here; panic on violation.
-fn write_plain_tables(
-    out_dir: &std::path::Path,
-    flat_table: &[u16; CJK_TABLE_LEN],
-    syllables: &[String],
-    plain_forms: &[String],
-) {
-    use std::collections::HashMap;
-
-    // -- 2.1: deduplicate Plain forms into a single pool ------------------
-    let mut pool: Vec<u8> = Vec::with_capacity(4 * 1024);
-    let mut dedup: HashMap<&str, (u32, u8)> = HashMap::with_capacity(plain_forms.len());
-    for p in plain_forms.iter() {
-        if dedup.contains_key(p.as_str()) {
-            continue;
-        }
-        let off = u32::try_from(pool.len()).expect("Plain pool overflowed u32 offset range");
-        let len = u8::try_from(p.len())
-            .expect("Plain syllable longer than 255 bytes (impossible for real data)");
-        pool.extend_from_slice(p.as_bytes());
-        dedup.insert(p.as_str(), (off, len));
-    }
-
-    // -- 2.2: emit packed PLAIN_PTR_BY_CP (24:8 offset:len) ----------------
-    const PLAIN_SENTINEL: u32 = u32::MAX;
-    let mut ptr_by_cp: Vec<u32> = vec![PLAIN_SENTINEL; CJK_TABLE_LEN];
-    for i in 0..CJK_TABLE_LEN {
-        let sidx = flat_table[i];
-        if sidx == 0xFFFFu16 {
-            continue;
-        }
-        let sidx = sidx as usize;
-        assert!(
-            sidx < syllables.len(),
-            "flat_table[{i}] = {sidx} but syllables.len() = {}",
-            syllables.len()
-        );
-        let plain = plain_forms[sidx].as_str();
-        let (off, len) = *dedup.get(plain).unwrap_or_else(|| {
-            panic!("Plain form {plain:?} missing from dedup pool (Stage 2 invariant 1)")
-        });
-        assert!(
-            off < (1u32 << 24),
-            "PLAIN_STRING_POOL offset {off} exceeds 24-bit field at cp_off=0x{i:04X}"
-        );
-        // `len` is `u8` — the 8-bit high field always holds it. Guarded at
-        // dedup construction via `u8::try_from(p.len())`.
-        ptr_by_cp[i] = (off & 0x00FF_FFFF) | ((len as u32) << 24);
-
-        let slice = &pool[off as usize..off as usize + len as usize];
-        let s =
-            std::str::from_utf8(slice).expect("Stage 2 pool slice not valid UTF-8 (invariant 1)");
-        assert_eq!(
-            s, plain,
-            "Stage 2 invariant 1 violated at i={i}: pool slice {s:?} != Plain form {plain:?}"
-        );
-    }
-
-    // -- 2.3: invariant 3 cross-check (packed variant) --------------------
-    // Post-Task-3.1: the sentinel is u32::MAX (high byte 0xFF, low 24 bits
-    // 0xFFFFFF). The `len==0 ↔ ptr==u32::MAX` biconditional from the parallel
-    // layout becomes: "entry is either `u32::MAX` (sentinel) or
-    // `offset + len <= pool.len()` with a live flat-table slot". Check that
-    // explicitly — any live entry must produce a valid pool slice; any
-    // flat-table-polyphonic slot must be the sentinel.
-    let pool_len = pool.len() as u32;
-    for i in 0..CJK_TABLE_LEN {
-        let packed = ptr_by_cp[i];
-        let is_sentinel = packed == PLAIN_SENTINEL;
-        let is_flat_polyphonic = flat_table[i] == 0xFFFFu16;
-        if is_sentinel {
-            assert!(
-                is_flat_polyphonic,
-                "Stage 2 invariant 3 violated at i={i}: sentinel packed entry on live flat slot"
-            );
-            continue;
-        }
-        assert!(
-            !is_flat_polyphonic,
-            "Stage 2 invariant 3 violated at i={i}: non-sentinel packed entry on polyphonic slot"
-        );
-        let offset = packed & 0x00FF_FFFF;
-        let len = packed >> 24;
-        assert!(
-            offset + len <= pool_len,
-            "Stage 2 invariant 3 violated at i={i}: offset={offset} len={len} exceeds pool_len={pool_len}"
-        );
-        // Invariant 1 (packed): the pool slice at this entry must be valid
-        // UTF-8 matching the expected Plain form — already checked in the
-        // per-entry loop above via `pool[off..off+len]`. Re-read here to guard
-        // against encoding slippage between compute and storage.
-        let slice = &pool[offset as usize..(offset + len) as usize];
-        std::str::from_utf8(slice).expect("Stage 2 invariant 3: packed pool slice not valid UTF-8");
-    }
-
-    // -- 2.3: invariant 5 (sandhi invariance of Plain) --------------------
-    for (orig_idx, orig_syl) in syllables.iter().enumerate() {
-        let orig_plain = &plain_forms[orig_idx];
-        for (mut_idx, mut_syl) in syllables.iter().enumerate() {
-            if orig_idx == mut_idx {
-                continue;
-            }
-            if !sandhi_reachable(orig_syl, mut_syl) {
-                continue;
-            }
-            let mut_plain = &plain_forms[mut_idx];
-            assert_eq!(
-                orig_plain, mut_plain,
-                "Stage 2 invariant 5 violated: sandhi pair \
-                 ({orig_idx}={orig_syl:?}, {mut_idx}={mut_syl:?}) has \
-                 plain({orig_syl:?})={orig_plain:?} != plain({mut_syl:?})={mut_plain:?}"
-            );
-        }
-    }
-
-    // -- write blobs + include!()'d shell ---------------------------------
-    write_bytes_blob(out_dir, "plain_string_pool", &pool)
-        .expect("cannot write plain_string_pool blob");
-    write_u32_blob(out_dir, "plain_ptr_by_cp", &ptr_by_cp)
-        .expect("cannot write plain_ptr_by_cp blob");
-
-    let rs = out_dir.join("plain_tables.rs");
-    let mut f = std::fs::File::create(&rs)
-        .unwrap_or_else(|e| panic!("cannot create {}: {}", rs.display(), e));
-    use std::io::Write as _;
-    writeln!(f, "// Auto-generated by build.rs — do not edit.").unwrap();
-    writeln!(f).unwrap();
-    // Emitted as `pub` so the `test-hooks`-gated `__test_hooks` module
-    // in `plain_borrowed_scalar.rs` can re-export them for integration tests.
-    // The enclosing `plain_tables` module is `pub(crate)` in `pinyin/mod.rs`
-    // without that feature, keeping these statics crate-private in
-    // production builds.
-    writeln!(
-        f,
-        r#"pub static PLAIN_STRING_POOL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plain_string_pool.bin"));"#
-    )
-    .unwrap();
-    writeln!(f).unwrap();
-    writeln!(
-        f,
-        r#"pub static PLAIN_PTR_BY_CP: &[u32; 0x5200] = {{
-    #[repr(C, align(4))]
-    struct Aligned([u8; 0x5200 * 4]);
-    const BYTES: &Aligned = &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/plain_ptr_by_cp.bin")));
-    unsafe {{ &*(BYTES.0.as_ptr() as *const [u32; 0x5200]) }}
-}};"#
-    )
-    .unwrap();
-    writeln!(f).unwrap();
-    // Accessors — packed 24:8 (offset:len) with `u32::MAX` sentinel.
-    writeln!(
-        f,
-        r#"#[inline(always)]
-pub const fn plain_ptr_is_sentinel(packed: u32) -> bool {{ packed == u32::MAX }}
-
-#[inline(always)]
-pub const fn plain_ptr_offset(packed: u32) -> u32 {{ packed & 0x00FF_FFFF }}
-
-#[inline(always)]
-pub const fn plain_ptr_len(packed: u32) -> u32 {{ packed >> 24 }}"#
-    )
-    .unwrap();
-}
-
-/// Return `true` if `b` could be the post-sandhi form of `a` under
-/// `apply_tone_sandhi` or `apply_neutral_sandhi`. Both passes mutate
-/// only the tone of a syllable, never the segmental skeleton — so two
-/// syllables are sandhi-reachable iff they have the same tone-stripped
-/// form. `plain()` is exactly that stripped form, so the `plain(a) ==
-/// plain(b)` assertion in the caller is what actually closes inv. 5.
-fn sandhi_reachable(a: &str, b: &str) -> bool {
-    strip_tone_marks(a) == strip_tone_marks(b)
-}
-
 // -- Syllables ---------------------------------------------------------------
 
 fn load_syllables(data_path: &Path) -> (Vec<String>, HashMap<String, u16>) {
@@ -1629,14 +1441,11 @@ fn generate_dict_data_rs(
     //
     // 328 × u64 = 2,624 bytes. Bit `(cp - CJK_BASE)` is set iff the pinyin
     // phrase trie contains a multi-char phrase starting at codepoint `cp`.
-    // Consumed by the Plain fast path as an O(1) phrase-trie guard.
     write_phrase_starter_bitset(out_dir, &pinyin_phrases.phrase_keys);
 
     // -- Heteronym codepoint → syllable-index lookup tables -----------------
     //
-    // Three parallel blobs enable O(log N) polyphonic lookup at runtime
-    // (replacing the O(N) `syllables.iter().find(...)` scan that was in the
-    // convert_raw / convert_tonemark_borrowed hot paths).
+    // Three parallel blobs support DictData::heteronym_indices.
     //
     //   * `heteronym_codepoints.bin` — `[u32]`, length N, sorted ascending.
     //   * `heteronym_offsets.bin`    — `[u32]`, length N+1, offset into
@@ -1800,17 +1609,6 @@ fn generate_dict_data_rs(
             .map(|s| style_transforms::to_tone_number_inline_neutral5(s))
             .collect(),
     );
-
-    // Plain direct-gather tables.
-    let mut flat_u16 = [0u16; CJK_TABLE_LEN];
-    for (i, slot) in flat_u16.iter_mut().enumerate() {
-        let off = i * 2;
-        *slot = u16::from_le_bytes([
-            pinyin_chars.char_table[off],
-            pinyin_chars.char_table[off + 1],
-        ]);
-    }
-    write_plain_tables(out_dir, &flat_u16, syllables, &plain);
 
     // Generate dict_data.rs.
     let rs_path = out_dir.join("dict_data.rs");
@@ -2050,9 +1848,6 @@ const PINYIN_STYLE_BLOB_NAMES: &[&str] = &[
     "syllables_tone_number_neutral5_bytes.bin",
     "syllables_tone_number_inline_neutral5_offsets.bin",
     "syllables_tone_number_inline_neutral5_bytes.bin",
-    // -- Plain direct-gather tables -----------------------------------------
-    "plain_string_pool.bin",
-    "plain_ptr_by_cp.bin",
     // -- Heteronym codepoint → indices table --------------------------------
     "heteronym_codepoints.bin",
     "heteronym_offsets.bin",

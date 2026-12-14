@@ -66,23 +66,8 @@ fn write_u8_blob(
     f.sync_all()
 }
 
-/// Write a raw byte blob to `{name}.bin` inside `out_dir`. Used for the
-/// Plain string pool, where offsets live in a parallel `u32` table keyed by
-/// CJK codepoint instead of a dense entry index.
-fn write_bytes_blob(
-    out_dir: &std::path::Path,
-    name: &str,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::File::create(out_dir.join(format!("{name}.bin")))?;
-    f.write_all(bytes)?;
-    f.sync_all()
-}
-
 /// Write a flat `u32` blob (LE) to `{name}.bin` inside `out_dir`. Used by
-/// the `heteronym_codepoints` + `heteronym_offsets` tables and the Plain
-/// pointer table.
+/// the `heteronym_codepoints` and `heteronym_offsets` tables.
 fn write_u32_blob(
     out_dir: &std::path::Path,
     name: &str,

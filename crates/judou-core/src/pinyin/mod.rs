@@ -25,8 +25,6 @@ pub mod plain_borrowed_avx2;
 pub mod plain_borrowed_avx512;
 #[cfg(feature = "test-hooks")]
 pub mod plain_borrowed_scalar;
-#[cfg(feature = "test-hooks")]
-pub mod plain_tables;
 
 pub(crate) mod format;
 pub use format::{format_syllable, format_syllable_with};
