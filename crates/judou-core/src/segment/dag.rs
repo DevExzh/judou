@@ -3,11 +3,19 @@
 //! DAG (Directed Acyclic Graph) construction and dynamic-programming route
 //! selection for jieba-style Chinese text segmentation.
 //!
-//! At every byte position that starts a UTF-8 character, we query the
-//! dictionary trie for all words beginning there via `common_prefix_iter`.
-//! The resulting edges are packed into a flat `Vec<u64>` indexed by character
-//! position. A right-to-left DP pass then finds the highest log-probability
-//! route through the DAG.
+//! At every byte position that starts a UTF-8 character, the dictionary trie
+//! yields all words beginning there via `common_prefix_iter`; each is an edge
+//! weighted `ln(freq / total)`. A right-to-left DP pass finds the highest
+//! log-probability route.
+//!
+//! Two implementations with identical results exist:
+//! * [`best_route`] (used by `Segmenter`) walks positions right to left and
+//!   consumes each position's edges immediately, so no edge list or
+//!   byte-to-char map is built; edge weights come from [`EdgeWeights`].
+//! * The public [`build_dag`] + [`dp_route`] pair materialises the edges as
+//!   packed `u64`s in a flat [`Dag`], then runs the DP over it.
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::trie::DATrie;
 
@@ -64,7 +72,15 @@ pub fn utf8_char_len(b: u8) -> usize {
 /// index as the preceding character start. The sentinel `map[input.len()]`
 /// holds the total character count.
 pub fn build_byte_offsets(input: &[u8]) -> Vec<u32> {
-    let mut map = Vec::with_capacity(input.len() + 1);
+    let mut map = Vec::new();
+    fill_byte_offsets(input, &mut map);
+    map
+}
+
+/// [`build_byte_offsets`] into an existing buffer, reusing its capacity.
+fn fill_byte_offsets(input: &[u8], map: &mut Vec<u32>) {
+    map.clear();
+    map.reserve(input.len() + 1);
     let mut char_idx: u32 = 0;
     let mut pos = 0;
     while pos < input.len() {
@@ -77,7 +93,6 @@ pub fn build_byte_offsets(input: &[u8]) -> Vec<u32> {
     }
     // Sentinel: total number of characters.
     map.push(char_idx);
-    map
 }
 
 /// Convert a byte offset to a character index using the precomputed map.
@@ -170,7 +185,9 @@ pub fn build_dag(input: &[u8], trie: &DATrie<'_>, dag: &mut Dag) {
         return;
     }
 
-    let byte_to_char = build_byte_offsets(input);
+    // Reuse the map's allocation across calls.
+    let mut byte_to_char = core::mem::take(&mut dag.byte_to_char);
+    fill_byte_offsets(input, &mut byte_to_char);
     let num_chars = byte_to_char[input.len()] as usize;
 
     // Reserve approximate space.
@@ -285,6 +302,229 @@ pub fn dp_route(dag: &Dag, total_freq: f64, route: &mut Vec<(u32, f64)>) {
 
         route[ci] = (best_end, best_prob);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fused DAG + DP (used by `Segmenter`)
+// ---------------------------------------------------------------------------
+
+/// Best route through the DAG of a UTF-8 string, computed by
+/// [`best_route`]. Buffers keep their capacity across calls.
+#[derive(Default)]
+pub(crate) struct Route {
+    /// Byte offset of each character start, plus a sentinel `input.len()`.
+    pub starts: Vec<u32>,
+    /// `next[ci]` is the character index one past the best word that starts
+    /// at character `ci`.
+    pub next: Vec<u32>,
+    /// Cumulative log-probability of the best route from each character to
+    /// the end. Length `num_chars + 1` (sentinel `0.0`).
+    pub prob: Vec<f64>,
+}
+
+impl Route {
+    /// Number of characters in the last routed input.
+    #[inline]
+    pub fn num_chars(&self) -> usize {
+        self.next.len()
+    }
+}
+
+/// Edge weights `ln(freq) - ln(total)` per trie value index, computed on
+/// first use and cached.
+///
+/// Replaces both the frequency load from the trie's value region and the
+/// `ln()` call per DAG edge. Cached values are produced by exactly the same
+/// expression as the uncached path, so they are bit-identical. The cache of
+/// the global dictionary is shared by all its `Segmenter`s (other
+/// dictionaries get one per `Segmenter`), hence the relaxed atomics: a racing
+/// reader either sees `0` (not yet cached) and recomputes the same value, or
+/// sees the complete value.
+pub(crate) struct EdgeWeights {
+    ln_total: f64,
+    /// Address of the trie's value region; value index = offset / 4.
+    vals_base: usize,
+    /// `f64::to_bits` of the weight, or `0` when not yet computed.
+    cache: Box<[AtomicU64]>,
+}
+
+impl EdgeWeights {
+    /// Create an empty cache for `trie` (whose values are `u32` frequencies)
+    /// and the dictionary's total frequency.
+    pub fn new(trie: &DATrie<'_>, total_freq: f64) -> Self {
+        let vals = trie.vals();
+        let n = vals.len() / 4;
+        Self {
+            ln_total: total_freq.ln(),
+            vals_base: vals.as_ptr() as usize,
+            cache: zeroed_atomic_slice(n),
+        }
+    }
+
+    /// Weight of a single-character fallback edge (`freq = 0`).
+    #[inline]
+    pub fn unknown(&self) -> f64 {
+        -self.ln_total
+    }
+
+    /// The uncached edge weight, exactly as `dp_route` computes it.
+    #[inline]
+    fn compute(&self, value_bytes: &[u8]) -> f64 {
+        let freq = if value_bytes.len() >= 4 {
+            u32::from_le_bytes([
+                value_bytes[0],
+                value_bytes[1],
+                value_bytes[2],
+                value_bytes[3],
+            ])
+        } else {
+            0
+        };
+        if freq > 0 {
+            (freq as f64).ln() - self.ln_total
+        } else {
+            -self.ln_total
+        }
+    }
+
+    /// Edge weight for a match whose value bytes were returned by the trie
+    /// this cache was created for.
+    #[inline]
+    pub fn get(&self, value_bytes: &[u8]) -> f64 {
+        // The cache key is the position of the 4 value bytes inside the
+        // trie's value region; the weight is a pure function of those bytes.
+        // Slices from anywhere else (or misaligned) bypass the cache.
+        let offset = (value_bytes.as_ptr() as usize).wrapping_sub(self.vals_base);
+        match self.cache.get(offset / 4) {
+            Some(slot) if offset.is_multiple_of(4) && value_bytes.len() >= 4 => {
+                let bits = slot.load(Ordering::Relaxed);
+                if bits != 0 {
+                    return f64::from_bits(bits);
+                }
+                let w = self.compute(value_bytes);
+                // A weight of +0.0 has bit pattern 0, the "not cached"
+                // sentinel, so it is recomputed on every use: still correct,
+                // and unreachable in practice (it needs freq == total).
+                slot.store(w.to_bits(), Ordering::Relaxed);
+                w
+            },
+            _ => self.compute(value_bytes),
+        }
+    }
+}
+
+/// A zero-initialised `[AtomicU64]` of length `n`, allocated with
+/// `alloc_zeroed` so untouched pages are never faulted in (the edge-weight
+/// cache is a few MB but only its hot part is ever used).
+fn zeroed_atomic_slice(n: usize) -> Box<[AtomicU64]> {
+    use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
+    if n == 0 {
+        return Box::new([]);
+    }
+    let layout = Layout::array::<AtomicU64>(n).expect("edge-weight cache size overflows");
+    // SAFETY: `layout` has non-zero size (n > 0).
+    let ptr = unsafe { alloc_zeroed(layout) }.cast::<AtomicU64>();
+    if ptr.is_null() {
+        handle_alloc_error(layout);
+    }
+    // SAFETY: `ptr` is a live, global-allocator allocation of exactly
+    // `Layout::array::<AtomicU64>(n)`, which is the layout `Box<[AtomicU64]>`
+    // frees with. Every element is initialised: `AtomicU64` has the same
+    // in-memory representation as `u64`, for which all-zero bytes is `0`.
+    unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, n)) }
+}
+
+/// Is `b` the first byte of a UTF-8 sequence (not a continuation byte)?
+#[inline(always)]
+pub(crate) fn is_char_boundary_byte(b: u8) -> bool {
+    (b as i8) >= -0x40
+}
+
+/// Build the DAG and run the right-to-left DP in a single pass.
+///
+/// Byte offsets are stored as `u32`, the same limit as [`Dag`] (whose packed
+/// edges hold `u32` end offsets): inputs must be shorter than 4 GiB.
+///
+/// Equivalent to [`build_dag`] followed by [`dp_route`] on valid UTF-8 input
+/// (bit-identical log-probabilities, so identical tie-breaking): edges are
+/// visited in the same order with the same weights and the same strict `>`
+/// comparison. Because the DP runs right to left, each position's trie walk
+/// can be consumed immediately, so no edge list or byte-to-char map is
+/// materialised.
+///
+/// `weight(value_bytes)` must return the edge weight for a dictionary match
+/// (`ln(freq) - ln(total)`, or `-ln(total)` when `freq == 0`);
+/// `unknown_weight` (`-ln(total)`) is used for single-character fallback
+/// edges.
+pub(crate) fn best_route<W>(
+    input: &str,
+    trie: &DATrie<'_>,
+    weight: W,
+    unknown_weight: f64,
+    route: &mut Route,
+) where
+    W: Fn(&[u8]) -> f64,
+{
+    let bytes = input.as_bytes();
+    debug_assert!(u32::try_from(bytes.len()).is_ok(), "input must be < 4 GiB");
+    let num_chars = input.chars().count();
+
+    route.starts.clear();
+    route.starts.resize(num_chars + 1, 0);
+    route.next.clear();
+    route.next.resize(num_chars, 0);
+    route.prob.clear();
+    route.prob.resize(num_chars + 1, 0.0);
+
+    let starts = &mut route.starts[..];
+    let next = &mut route.next[..];
+    let prob = &mut route.prob[..];
+    starts[num_chars] = bytes.len() as u32;
+
+    let mut pos = bytes.len();
+    for ci in (0..num_chars).rev() {
+        // Step back to the start of character `ci`.
+        pos -= 1;
+        while !is_char_boundary_byte(bytes[pos]) {
+            pos -= 1;
+        }
+        starts[ci] = pos as u32;
+
+        let mut best_prob = f64::NEG_INFINITY;
+        let mut best_next = ci + 1;
+        let mut found_any = false;
+
+        // Count characters from `pos` up to each match end. This relies on
+        // dictionary keys being valid UTF-8: a match equals a key, so on
+        // (valid UTF-8) `&str` input it spans whole characters and ends on a
+        // character boundary, making `end_char` exact.
+        let mut scan = pos;
+        let mut end_char = ci;
+        for (end_rel, value_bytes) in trie.common_prefix_iter(&bytes[pos..]) {
+            let end = pos + end_rel;
+            for &b in &bytes[scan..end] {
+                end_char += is_char_boundary_byte(b) as usize;
+            }
+            scan = end;
+            found_any = true;
+
+            let total = weight(value_bytes) + prob[end_char];
+            if total > best_prob {
+                best_prob = total;
+                best_next = end_char;
+            }
+        }
+
+        if !found_any {
+            // Single-character fallback edge (freq = 0).
+            best_prob = unknown_weight + prob[ci + 1];
+            best_next = ci + 1;
+        }
+
+        prob[ci] = best_prob;
+        next[ci] = best_next as u32;
+    }
+    debug_assert_eq!(pos, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -706,5 +946,36 @@ mod tests {
             byte_pos = end_byte;
         }
         assert_eq!(total_bytes, input.len());
+    }
+
+    // -- EdgeWeights -----------------------------------------------------------
+
+    #[test]
+    fn edge_weights_cached_equal_computed() {
+        use crate::dict::DictData;
+        let dd = DictData::global();
+        let trie = dd.seg_trie();
+        let w = EdgeWeights::new(trie, dd.total_freq() as f64);
+        let input = "中华人民共和国的长江大桥我们喜欢北京烤鸭AT&T";
+        for _ in 0..2 {
+            for (pos, _) in input.char_indices() {
+                for (_, v) in trie.common_prefix_iter(&input.as_bytes()[pos..]) {
+                    assert_eq!(w.get(v).to_bits(), w.compute(v).to_bits());
+                }
+            }
+        }
+        // Slices that are not 4-byte values of the trie bypass the cache.
+        let vals = trie.vals();
+        let foreign = 7u32.to_le_bytes();
+        assert_eq!(w.get(&foreign).to_bits(), w.compute(&foreign).to_bits());
+        assert_eq!(
+            w.get(&vals[1..5]).to_bits(),
+            w.compute(&vals[1..5]).to_bits()
+        );
+        assert_eq!(w.get(&[]).to_bits(), w.unknown().to_bits());
+        assert_eq!(
+            w.get(&vals[1..5]).to_bits(),
+            w.compute(&vals[1..5]).to_bits()
+        );
     }
 }

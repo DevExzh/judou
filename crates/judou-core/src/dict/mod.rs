@@ -844,6 +844,14 @@ impl DictData {
     pub fn global() -> &'static DictData {
         GLOBAL_DICT.get_or_init(_build_dict_data)
     }
+
+    /// Is `self` the instance returned by [`DictData::global`]? Never
+    /// initialises the global dictionary.
+    pub(crate) fn is_global(&self) -> bool {
+        GLOBAL_DICT
+            .get()
+            .is_some_and(|global| core::ptr::eq(self, global))
+    }
 }
 
 // ---------------------------------------------------------------------------
