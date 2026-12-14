@@ -100,6 +100,14 @@ impl Judou {
     /// one call at a time (a call that finds them busy runs serially). A
     /// forked child never uses them. A dynamic library containing judou
     /// must not be unloaded once they exist; use `1` if it must be.
+    ///
+    /// Memory: each `Judou` caches up to `clamp(available threads, 2, 256)`
+    /// idle segmenters (about 0.25 MiB each), created on demand as calls
+    /// and worker threads use them. A parallel DAG call also keeps its
+    /// working buffers (about 20 bytes per input byte of CJK text) for
+    /// reuse by the next call, process-wide, while they total at most
+    /// 32 MiB, i.e. after inputs up to roughly 1.5 MiB; larger inputs
+    /// free them.
     #[must_use]
     pub fn with_max_threads(mut self, max_threads: usize) -> Self {
         self.max_threads = max_threads;

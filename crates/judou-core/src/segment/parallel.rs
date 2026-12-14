@@ -32,6 +32,12 @@
 //
 // The buffers are kept across calls (up to 32 MiB) to avoid page faults.
 //
+// Speedup is capped by the serial sweep (Amdahl): it costs about 1.5-2 ms
+// per MiB of input, so beyond 8-16 threads more cores barely help. On
+// 1 MiB of real text with 16-32 threads DAG mode reaches about 250 MB/s
+// (about 40 MB/s single-threaded), which is 1.4-2x the previous inexact
+// chunk-local version on real text.
+//
 // # Max-match modes: split at forced points
 //
 // Call a char boundary `p` *forced* when no dictionary word crosses it:
@@ -97,6 +103,9 @@ const PARALLEL_FILL_MIN_ITEMS: usize = 32 * 1024;
 /// to a positive integer when this is first called. Platforms that cannot
 /// report it (e.g. `wasm32-unknown-unknown`, which cannot spawn threads
 /// either) get 1, which disables intra-call parallelism.
+///
+/// It is also the upper bound for explicit `with_max_threads` values (see
+/// [`resolve_threads`]) and sizes each `Judou`'s segmenter pool.
 pub(crate) fn available_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
