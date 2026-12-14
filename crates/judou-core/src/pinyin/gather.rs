@@ -350,11 +350,6 @@ pub(super) fn convert_raw(
             tone_mark_result[i] = Cow::Borrowed(syllable_str(conv, sandhi_indices[i]));
         }
     }
-    sandhi::apply_neutral_sandhi_cows(
-        input_chars,
-        &mut tone_mark_result,
-        Some(&mut sandhi_indices),
-    );
 
     (tone_mark_result, has_pinyin, sandhi_indices)
 }
@@ -545,11 +540,6 @@ pub(crate) fn convert_prescan(
             tone_mark_result[i] = Cow::Borrowed(syllable_str(conv, sandhi_indices[i]));
         }
     }
-    sandhi::apply_neutral_sandhi_cows(
-        input_chars,
-        &mut tone_mark_result,
-        Some(&mut sandhi_indices),
-    );
 
     if style == PinyinStyle::ToneMark {
         tone_mark_result

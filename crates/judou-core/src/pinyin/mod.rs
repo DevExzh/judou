@@ -205,9 +205,6 @@ impl<'a> PinyinConverter<'a> {
     /// Create a pinyin converter from dictionary data.
     pub fn new(dict: &'a DictData) -> Self {
         let syllables = dict.syllables();
-        // Force sandhi lookup tables off the hot path into construction.
-        let _ = sandhi::sandhi_map();
-        let _ = sandhi::sandhi_yi_tone23();
         Self {
             flat_table: dict.pinyin_char_table(),
             phrase_trie: dict.pinyin_phrase_trie(),

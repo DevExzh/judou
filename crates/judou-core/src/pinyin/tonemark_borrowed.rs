@@ -290,7 +290,6 @@ pub(crate) fn convert_tonemark_borrowed(
             result[i] = PinyinSyllable::borrowed(s_static);
         }
     }
-    sandhi::apply_neutral_sandhi_syllables(input_chars, &mut result);
     debug_assert_eq!(result.len(), natural_idx.len());
 
     result
