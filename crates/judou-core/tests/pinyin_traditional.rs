@@ -16,6 +16,7 @@ fn traditional_and_mixed_phrases() {
     // 銀行行员 requires the longer key, even though 银行 already matches.
     for (text, expected) in [
         ("銀行", "yín háng"),
+        ("特徵", "tè zhēng"),
         ("音樂", "yīn yuè"),
         ("頭髮", "tóu fà"),
         ("頭发", "tóu fà"),
@@ -132,15 +133,9 @@ proptest! {
         prop_assert_eq!(expected.len(), slice.len());
 
         // Don't skip an entire slice because it contains, e.g., 只/隻.
-        // Allow only differing standalone defaults at the changed position,
-        // or the explicit 特徵 reading in phrases.txt (特征 has no entry).
+        // Allow only differing standalone defaults at the changed position.
         for (i, (&a, b)) in slice.iter().zip(t.chars()).enumerate() {
             if got[i] == expected[i] {
-                continue;
-            }
-            if (a, b) == ('征', '徵') && i > 0 && slice[i - 1] == '特'
-                && expected[i] == "zhēng" && got[i] == "zhǐ"
-            {
                 continue;
             }
             prop_assert_ne!(a, b, "index {} in {:?} -> {:?}", i, s, t);
