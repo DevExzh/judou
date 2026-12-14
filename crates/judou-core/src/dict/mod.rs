@@ -831,6 +831,17 @@ fn decode_phrase_starter_bitset(data: &'static [u8]) -> [u64; 328] {
     out
 }
 
+/// Build-time conversion blobs for one direction (see
+/// [`DictData::baked_convert`]): the UTF-8 pre-encoded flat table and its
+/// slow-entry side table (little-endian `u32`s, 8-byte aligned), and the
+/// phrase-walk pre-filter.
+#[derive(Clone, Copy)]
+pub(crate) struct BakedConvert {
+    pub(crate) entries: &'static [u8],
+    pub(crate) slow_out: &'static [u8],
+    pub(crate) phrase_filter: &'static [u8],
+}
+
 /// Global singleton for dictionary data.
 static GLOBAL_DICT: OnceLock<DictData> = OnceLock::new();
 
@@ -852,13 +863,41 @@ impl DictData {
             .is_some_and(|global| core::ptr::eq(self, global))
     }
 
-    /// Build-time phrase-walk pre-filter blobs `(s2t, t2s)` (see
-    /// `convert::phrase_filter`). They describe the baked phrase tries, so
-    /// they are only returned for the global dictionary; a caller-assembled
-    /// `DictData` may carry different tries and gets `None` (no filter).
-    pub(crate) fn phrase_filter_blobs(&self) -> Option<(&'static [u8], &'static [u8])> {
-        self.is_global()
-            .then_some((ST_PHRASE_FILTER_DATA_BYTES, TS_PHRASE_FILTER_DATA_BYTES))
+    /// `Some(self)` with a `'static` lifetime if `self` is the global
+    /// dictionary. Never initialises it.
+    pub(crate) fn as_global(&self) -> Option<&'static DictData> {
+        GLOBAL_DICT
+            .get()
+            .filter(|global| core::ptr::eq(self, *global))
+    }
+
+    /// Conversion data that `build.rs` derives from the baked tables of one
+    /// direction (`to_traditional`: S->T, else T->S), under the default
+    /// `convert-accel` feature. Only for the global dictionary: a
+    /// caller-assembled `DictData` may carry different tables.
+    #[cfg(feature = "convert-accel")]
+    pub(crate) fn baked_convert(&self, to_traditional: bool) -> Option<BakedConvert> {
+        self.as_global()?;
+        Some(if to_traditional {
+            BakedConvert {
+                entries: ST_ENCODED_TABLE_DATA_BYTES,
+                slow_out: ST_ENCODED_SLOW_DATA_BYTES,
+                phrase_filter: ST_PHRASE_FILTER_DATA_BYTES,
+            }
+        } else {
+            BakedConvert {
+                entries: TS_ENCODED_TABLE_DATA_BYTES,
+                slow_out: TS_ENCODED_SLOW_DATA_BYTES,
+                phrase_filter: TS_PHRASE_FILTER_DATA_BYTES,
+            }
+        })
+    }
+
+    /// Without `convert-accel` nothing is baked: conversion builds its
+    /// tables at runtime and walks the phrase trie unfiltered.
+    #[cfg(not(feature = "convert-accel"))]
+    pub(crate) fn baked_convert(&self, _to_traditional: bool) -> Option<BakedConvert> {
+        None
     }
 }
 
