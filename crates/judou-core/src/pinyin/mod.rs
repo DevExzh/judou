@@ -3,7 +3,14 @@
 //! Pinyin conversion module.
 //!
 //! All styles resolve phrase readings before applying sandhi and formatting.
-//! Heteronym conversion instead expands each character independently.
+//! With the built-in dictionary, Traditional and mixed spellings participate
+//! in the same longest-phrase search (e.g. 銀行 and 银行). Each position
+//! may use the literal character or its spelling from converting the whole
+//! phrase to Traditional. A converted character that also occurs in literal
+//! keys must support the phrase reading. Explicit phrase readings take
+//! precedence over generated variants. Unmatched characters
+//! keep their own defaults. Heteronyms expand each original character in
+//! dictionary order, consulting phrases only for missing readings.
 
 pub mod syllable;
 pub use syllable::PinyinSyllable;
@@ -31,6 +38,8 @@ pub use format::{format_syllable, format_syllable_with};
 
 pub(crate) mod heteronym;
 mod output;
+mod phrase;
+mod prefix;
 
 mod sandhi;
 
@@ -168,16 +177,6 @@ impl<'a> PinyinConverter<'a> {
             dict,
             scratch: RefCell::new(Scratch::default()),
             backend: backend::Backend::detect(),
-        }
-    }
-
-    /// Only the built-in trie is covered by the generated bitset. Allow
-    /// every CJK position when a caller supplies a different dictionary.
-    fn phrase_starters(&self) -> &'static [u64; crate::dict::CJK_TABLE_LEN / 64] {
-        if self.dict.is_global() {
-            self.dict.pinyin_phrase_starter_bitset()
-        } else {
-            &[u64::MAX; crate::dict::CJK_TABLE_LEN / 64]
         }
     }
 

@@ -666,8 +666,8 @@ static HETERONYM_INDICES_BYTES: &[u8] =
 //
 // 328 × u64 = 2,624-byte bitset covering U+4E00..U+A000, one bit per CJK
 // codepoint. Bit `(cp - CJK_BASE)` is set iff the pinyin phrase trie contains
-// a multi-character phrase starting at codepoint `cp`. Consumed by the Plain
-// fast path as an O(1) phrase-trie guard.
+// a multi-character phrase starting at codepoint `cp`. This describes the
+// raw keys. Pinyin conversion applies its two-character filter after folding.
 //
 // Size derivation: `CJK_TABLE_LEN / 64 = 0x5200 / 64 = 20_992 / 64 = 328`.
 // (Plan doc says "330" but the arithmetic is 328 — the build emitter and
@@ -1315,6 +1315,10 @@ mod tests {
         dict.pinyin_phrase_trie =
             DATrie::from_bytes(BLOB.get_or_init(|| serialize_trie(&trie))).unwrap();
         let conv = PinyinConverter::new(&dict);
+        // This custom trie contains only 兙妈. Even when its conversion
+        // tables happen to be the built-in ones, do not synthesize 兙媽.
+        assert_eq!(conv.convert("兙媽", ToneMark), ["?", "mā"]);
+        assert_eq!(conv.convert_heteronym("兙媽")[0], ["?"]);
         for style in [
             Plain,
             ToneMark,

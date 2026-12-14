@@ -309,6 +309,19 @@ impl<'a> DATrie<'a> {
         }
     }
 
+    /// Longest match in a baked, CJK-only packed trie. Consumes decoded
+    /// scalars directly and counts characters instead of UTF-8 bytes.
+    #[inline(always)]
+    pub(crate) fn longest_cjk_prefix(
+        &self,
+        cps: impl Iterator<Item = u32>,
+    ) -> Option<(usize, &'a [u8])> {
+        match &self.states {
+            States::Packed(cells) if !cells.is_empty() => Nodes(cells).longest_cjk(cps),
+            _ => None,
+        }
+    }
+
     // -- Value access helpers -------------------------------------------------
 
     /// Extract value bytes for a given value index.

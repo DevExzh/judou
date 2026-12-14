@@ -49,7 +49,7 @@ fn all_styles_allocate_only_the_result_vec_after_warmup() {
 
     let conv = PinyinConverter::new(DictData::global());
     // Exercise phrase overrides, polyphones, sandhi, and borrowed passthrough.
-    let input = "A银行行长，重庆不对看一看。".repeat(128);
+    let input = "A银行行长，重庆不对看一看。銀行音樂，重慶頭发，乾燥彷彿。".repeat(128);
     let len = input.chars().count();
     for style in [
         ToneMark,
