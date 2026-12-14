@@ -3,7 +3,12 @@
 pub mod chain;
 mod kernel;
 
-use kernel::{KERNEL_MIN_CHARS, KernelFn};
+use kernel::{BLOCK_CHARS, KernelFn};
+
+/// Consecutive fast characters before the scalar loop hands over to the
+/// SIMD kernel. Short runs (mixed text, or dense phrase characters in S->T)
+/// stay scalar, where the kernel's setup and gather latency do not pay off.
+const SIMD_STREAK: usize = 6;
 
 use std::sync::OnceLock;
 
@@ -207,8 +212,8 @@ struct Tables<'a> {
     encoded: Encoded,
     phrase_trie: &'a DATrie<'static>,
     string_table: &'a [u8],
-    /// Bulk kernel for runs of 3-byte characters (SIMD when available).
-    kernel: KernelFn,
+    /// SIMD kernel for long runs of fast 3-byte characters, if supported.
+    simd: Option<KernelFn>,
 }
 
 impl<'a> Tables<'a> {
@@ -224,7 +229,7 @@ impl<'a> Tables<'a> {
             encoded: Encoded::for_static(flat_table),
             phrase_trie,
             string_table,
-            kernel: kernel::select(),
+            simd: kernel::select(),
         }
     }
 
@@ -239,7 +244,7 @@ impl<'a> Tables<'a> {
             encoded: Encoded::Owned(EncodedTable::build(flat_table)),
             phrase_trie,
             string_table,
-            kernel: kernel::select(),
+            simd: kernel::select(),
         }
     }
 
@@ -306,80 +311,91 @@ impl<'a> Tables<'a> {
             // other 3-byte character is copied unchanged.
             let mut olen = out.len();
             'run: loop {
-                // Bulk part: the kernel converts every leading character with
-                // a fast table entry and stops at anything else.
+                // Room for `limit` more 3-byte characters, in input and output
+                // (each writes at most 4 bytes): no per-character checks.
                 let mut spare = out.capacity() - olen;
-                if spare < 4 * KERNEL_MIN_CHARS {
+                if spare < 4 * BLOCK_CHARS {
                     // SAFETY: `olen` bytes are initialised whole characters.
                     unsafe { out.set_len(olen) };
-                    out.reserve((len - pos) + 4 * KERNEL_MIN_CHARS);
+                    out.reserve((len - pos) + 4 * BLOCK_CHARS);
                     spare = out.capacity() - olen;
                 }
-                let max_chars = ((len - pos) / 3).min(spare / 4);
-                // SAFETY: `max_chars <= (len - pos) / 3` and the destination
-                // has room for `4 * max_chars` bytes past `olen`, as the
-                // kernel contract requires.
-                let (consumed, written) = unsafe {
-                    (self.kernel)(&bytes[pos..], out.as_mut_ptr().add(olen), max_chars, enc)
-                };
-                pos += consumed;
-                olen += written;
-
-                // Scalar part: the character the kernel stopped at, then every
-                // following slow character; back to the kernel at the next
-                // fast one (the kernel call does not pay off for one char).
-                let mut first = true;
-                loop {
-                    if pos >= len {
-                        break 'run;
-                    }
-                    let b0 = bytes[pos];
+                let mut limit = ((len - pos) / 3).min(spare / 4);
+                let mut streak = 0usize;
+                let mut hot = false;
+                // Invariant: pos + 3 * limit <= len, olen + 4 * limit <= capacity.
+                while limit > 0 {
+                    // SAFETY: `limit >= 1`, so `pos + 3 <= len`.
+                    let [b0, b1, b2] = unsafe { *bytes.as_ptr().add(pos).cast::<[u8; 3]>() };
                     if b0 & 0xF0 != 0xE0 {
                         break 'run;
                     }
-                    let b1 = bytes[pos + 1];
-                    let b2 = bytes[pos + 2];
                     let cp =
                         ((b0 as u32 & 0x0F) << 12) | ((b1 as u32 & 0x3F) << 6) | (b2 as u32 & 0x3F);
                     let idx = cp.wrapping_sub(CJK_BASE) as usize;
                     let identity = u32::from_le_bytes([b0, b1, b2, 0]);
-                    let mut packed = if idx < TABLE_LEN { enc[idx] } else { identity };
-                    if packed != 0 && !first {
-                        break;
+                    let packed = if idx < TABLE_LEN { enc[idx] } else { identity };
+                    if packed != 0 {
+                        // SAFETY: `olen + 4 <= capacity` by the invariant.
+                        unsafe {
+                            out.as_mut_ptr()
+                                .add(olen)
+                                .cast::<[u8; 4]>()
+                                .write_unaligned(packed.to_le_bytes());
+                        }
+                        olen += 3 + (packed >> 31) as usize;
+                        pos += 3;
+                        limit -= 1;
+                        streak += 1;
+                        // Cheap probe before the kernel: the last and a middle
+                        // character of the next block must be 3-byte too.
+                        if streak >= SIMD_STREAK
+                            && limit >= BLOCK_CHARS
+                            && bytes[pos + 3 * (BLOCK_CHARS - 1)] & 0xF0 == 0xE0
+                            && bytes[pos + 3 * (BLOCK_CHARS / 2)] & 0xF0 == 0xE0
+                            && let Some(simd) = self.simd
+                        {
+                            // SAFETY: the invariant gives exactly the kernel's
+                            // input and output room contract.
+                            let (consumed, written) = unsafe {
+                                simd(&bytes[pos..], out.as_mut_ptr().add(olen), limit, enc)
+                            };
+                            pos += consumed;
+                            olen += written;
+                            limit -= consumed / 3;
+                            streak = 0;
+                            hot = consumed > 0;
+                        }
+                        continue;
                     }
-                    first = false;
-                    if out.capacity() - olen < 4 {
+
+                    // Slow entry: a phrase-dependent ideograph, or a mapping to
+                    // a 1- or 2-byte character (only table entries can be 0).
+                    // If the kernel just stopped here inside a long run, let
+                    // the next fast character go straight back to it.
+                    streak = if hot { SIMD_STREAK - 1 } else { 0 };
+                    hot = false;
+                    let phrase = is_phrase_dependent(self.flat_table[idx]);
+                    if phrase
+                        && PHRASES
+                        && let Some((matched_len, replacement)) = self.match_phrase(&bytes[pos..])
+                    {
                         // SAFETY: `olen` bytes are initialised whole characters.
                         unsafe { out.set_len(olen) };
-                        out.reserve((len - pos) + 4 * KERNEL_MIN_CHARS);
+                        append_short(out, replacement.as_bytes());
+                        olen = out.len();
+                        pos += matched_len;
+                        continue 'run; // re-establish the invariant
                     }
-                    if packed == 0 {
-                        // Slow entry: a phrase-dependent ideograph, or a mapping
-                        // to a 1- or 2-byte character (only table entries are 0).
-                        let phrase = is_phrase_dependent(self.flat_table[idx]);
-                        if phrase && PHRASES {
-                            if let Some((matched_len, replacement)) =
-                                self.match_phrase(&bytes[pos..])
-                            {
-                                // SAFETY: `olen` bytes are initialised whole characters.
-                                unsafe { out.set_len(olen) };
-                                append_short(out, replacement.as_bytes());
-                                olen = out.len();
-                                pos += matched_len;
-                                continue;
-                            }
-                        }
-                        if phrase && !PHRASES {
-                            all_resolved = false;
-                            packed = identity;
-                        } else {
-                            // The character-level fallback, 0 meaning the input.
-                            let fallback = self.encoded.fallback()[idx];
-                            packed = if fallback != 0 { fallback } else { identity };
-                        }
-                    }
-                    // SAFETY: capacity - olen >= 4 was ensured above (the
-                    // phrase path, which may change `out`, `continue`s).
+                    let packed = if phrase && !PHRASES {
+                        all_resolved = false;
+                        identity
+                    } else {
+                        // The character-level fallback, 0 meaning the input.
+                        let fallback = self.encoded.fallback()[idx];
+                        if fallback != 0 { fallback } else { identity }
+                    };
+                    // SAFETY: `olen + 4 <= capacity` by the invariant.
                     unsafe {
                         out.as_mut_ptr()
                             .add(olen)
@@ -388,6 +404,10 @@ impl<'a> Tables<'a> {
                     }
                     olen += packed_len(packed);
                     pos += 3;
+                    limit -= 1;
+                }
+                if len - pos < 3 {
+                    break; // at most an ASCII tail is left
                 }
             }
             // SAFETY: `olen` bytes are initialised whole characters.
@@ -1034,7 +1054,18 @@ mod reference_parity {
         let mut s = String::new();
         let pieces = rng.below(max_pieces) + 1;
         for _ in 0..pieces {
-            match rng.below(8) {
+            match rng.below(9) {
+                8 => {
+                    // A long run of ideographs, mostly fast entries, so the
+                    // SIMD kernel gets whole blocks (and stops inside them).
+                    for _ in 0..rng.below(80) + 16 {
+                        let i = rng.below(TABLE_LEN);
+                        if is_phrase_dependent(table[i]) && rng.below(8) != 0 {
+                            continue;
+                        }
+                        s.push(char::from_u32(CJK_BASE + i as u32).unwrap());
+                    }
+                },
                 0 | 1 => s.push_str(keys[rng.below(keys.len())]),
                 2 => {
                     let k = keys[rng.below(keys.len())];
@@ -1064,6 +1095,9 @@ mod reference_parity {
         let dd = DictData::global();
         let tables = Tables::for_direction(dd, direction);
         let owned = Tables::new(tables.flat_table, tables.phrase_trie, tables.string_table);
+        let mut scalar_only =
+            Tables::new(tables.flat_table, tables.phrase_trie, tables.string_table);
+        scalar_only.simd = None;
         let keys = phrase_keys(phrases_txt);
         let mut rng = Rng(seed);
         for iter in 0..4000 {
@@ -1071,7 +1105,7 @@ mod reference_parity {
             let text = random_text(&mut rng, &keys, tables.flat_table, max);
             for phrases in [true, false] {
                 let (want, want_ok) = reference(&tables, &text, phrases);
-                for t in [&tables, &owned] {
+                for t in [&tables, &owned, &scalar_only] {
                     // Also exercise appending to a non-empty buffer.
                     let mut got = String::from("前缀");
                     let ok = if phrases {
