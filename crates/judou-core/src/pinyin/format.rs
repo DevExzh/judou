@@ -2,7 +2,7 @@
 //! table.
 //!
 //! The hot paths of the converter resolve a syllable to a
-//! `&'static str` via [`super::tables::pick_table`]: one dispatch-level
+//! `&'static str` via `tables::pick_table`: one dispatch-level
 //! table lookup per style + flag combination, zero allocations per
 //! syllable. That covers every non-[`PinyinStyle::ToneMark`] combo in
 //! the baked matrix (Tasks 4/5).
@@ -10,13 +10,13 @@
 //! For every combination outside the baked matrix — notably
 //! [`PinyinStyle::ToneMark`] + `v_to_u`, plus the owned-string
 //! conversion surfaces that still format per-syllable — callers fall
-//! back to [`syllable_with`]. This function is the single
+//! back to `syllable_with`. This function is the single
 //! runtime-formatting site: it takes a tone-marked syllable string
 //! (the canonical form stored in [`crate::dict::DictData::syllables`])
 //! and rewrites it per the [`PinyinOptions`] flags.
 //!
-//! Callers MUST only invoke [`syllable_with`] when
-//! [`super::tables::pick_table`] cannot satisfy the requested options
+//! Callers MUST only invoke `syllable_with` when
+//! `tables::pick_table` cannot satisfy the requested options
 //! (or when they have a tone-mark `&str` in hand and no syllable
 //! index with which to index a baked table). A runtime allocation is
 //! expected on every call; the zero-allocation route is through
@@ -123,10 +123,10 @@ pub fn format_syllable(syllable: &str, style: PinyinStyle) -> String {
 
 /// Format a syllable honouring a [`PinyinOptions`].
 ///
-/// Thin wrapper that forwards to [`syllable_with`]; the runtime
+/// Thin wrapper that forwards to `syllable_with`; the runtime
 /// formatting logic lives in this module. Callers on the hot path should
-/// route through [`super::tables::pick_table`] instead — this wrapper
-/// (and [`syllable_with`]) is the fallback for tone-mark `&str` inputs
+/// route through `tables::pick_table` instead — this wrapper
+/// (and `syllable_with`) is the fallback for tone-mark `&str` inputs
 /// and for flag combinations outside the baked matrix.
 pub fn format_syllable_with(syllable: &str, opts: &PinyinOptions) -> String {
     syllable_with(syllable, opts)
@@ -136,7 +136,7 @@ pub fn format_syllable_with(syllable: &str, opts: &PinyinOptions) -> String {
 ///
 /// Invoked in two scenarios:
 ///
-/// 1. When [`super::tables::pick_table`] cannot return a pre-baked
+/// 1. When `tables::pick_table` cannot return a pre-baked
 ///    `&'static str` for the requested options — today that is the
 ///    [`PinyinStyle::ToneMark`] path (its canonical storage is
 ///    `DictData::syllables()`, a `&[String]`, so the tone-mark + `v_to_u`
