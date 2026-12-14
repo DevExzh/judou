@@ -61,6 +61,8 @@ pub struct Judou {
     /// syllable-ref slice, plain-fn dispatch) across invocations of
     /// the pinyin APIs and the fused pipeline.
     pinyin_pool: PinyinConverterPool,
+    /// Cap on the threads one call may use (`0` = all available cores).
+    max_threads: usize,
 }
 
 // Judou is auto Send+Sync: &'static DictData is Sync, and SegmenterPool
@@ -81,7 +83,18 @@ impl Judou {
             dict,
             pool: SegmenterPool::new(dict),
             pinyin_pool: PinyinConverterPool::new(dict),
+            max_threads: 0,
         }
+    }
+
+    /// Cap the number of threads a single call ([`Self::segment`],
+    /// [`Self::pipeline`]) may use on large inputs. `1` disables
+    /// intra-call parallelism; `0` (the default) uses every available
+    /// core. Output is identical for every setting.
+    #[must_use]
+    pub fn with_max_threads(mut self, max_threads: usize) -> Self {
+        self.max_threads = max_threads;
+        self
     }
 
     /// Segment `input` into words and return string slices.
@@ -89,12 +102,16 @@ impl Judou {
     /// For inputs above a size threshold (currently 64 KiB) and for
     /// any of the core modes ([`SegmentMode::Dag`], [`SegmentMode::Forward`],
     /// [`SegmentMode::Reverse`], [`SegmentMode::Bidirectional`]), this
-    /// will split the input at sentence punctuation / newlines and
-    /// segment chunks in parallel using a scoped thread pool,
-    /// producing byte-exact equivalent output to the serial path.
+    /// splits the input at positions no dictionary word crosses and
+    /// segments the chunks in parallel on a shared worker pool (see
+    /// [`Self::with_max_threads`]), producing byte-exact equivalent
+    /// output to the serial path.
     pub fn segment<'a>(&self, input: &'a str, mode: SegmentMode) -> Vec<&'a str> {
-        if let Some(ranges) = segment::parallel::segment_parallel(&self.pool, input, mode) {
-            return ranges.iter().map(|r| &input[r.start..r.end]).collect();
+        let params = segment::parallel::ParallelParams::for_threads(self.max_threads);
+        if let Some(words) =
+            segment::parallel::segment_parallel_strs(&self.pool, input, mode, params)
+        {
+            return words;
         }
         let mut seg = self.pool.acquire();
         seg.segment_str(input, mode)
