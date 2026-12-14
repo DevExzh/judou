@@ -17,6 +17,37 @@ pub(crate) struct Scratch {
     pub indices: Vec<u16>,
 }
 
+/// Materialize default readings for the polyphonic slots once. Phrase
+/// matches still take precedence. Only long inputs pay the initial cost of
+/// walking the character trie for ~7,000 slots. Short inputs can reuse the
+/// table once it exists, or fall back to individual lookups.
+fn defaults<'a>(conv: &'a PinyinConverter<'_>, count: usize) -> &'a [u16] {
+    static DEFAULTS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let dict = DictData::global();
+    // DictData has public fields. Never cache a caller's custom entries.
+    if !std::ptr::eq(conv.char_trie, dict.pinyin_char_trie())
+        || !std::ptr::eq(conv.flat_table, dict.pinyin_char_table())
+    {
+        return conv.flat_table;
+    }
+    if count < 16 * 1024 {
+        return DEFAULTS.get().map_or(conv.flat_table, Vec::as_slice);
+    }
+    DEFAULTS.get_or_init(|| {
+        let mut table = conv.flat_table.to_vec();
+        for (off, idx) in table.iter_mut().enumerate() {
+            if *idx == POLYPHONIC {
+                let ch = char::from_u32(CJK_BASE + off as u32).unwrap();
+                *idx = conv
+                    .char_trie
+                    .default_reading(ch)
+                    .unwrap_or(SANDHI_SENTINEL);
+            }
+        }
+        table
+    })
+}
+
 pub(super) fn convert<T: Output>(
     conv: &PinyinConverter<'_>,
     input: &str,
@@ -43,7 +74,7 @@ pub(super) fn convert_with_backend<T: Output>(
     codepoints.clear();
     codepoints.reserve(input.len() / 3);
     codepoints.extend(input.chars().map(u32::from));
-    backend.gather(codepoints, conv.flat_table, indices);
+    backend.gather(codepoints, defaults(conv, codepoints.len()), indices);
     resolve::<false>(conv, bytes, codepoints, indices);
     emit(conv, codepoints, indices, opts)
 }
@@ -80,7 +111,8 @@ pub(crate) fn convert_prescan(
             },
         }
     }
-    conv.backend.gather(codepoints, conv.flat_table, indices);
+    conv.backend
+        .gather(codepoints, defaults(conv, codepoints.len()), indices);
     resolve::<true>(conv, input.as_bytes(), codepoints, indices);
     emit(conv, codepoints, indices, &PinyinOptions::with_style(style))
 }
@@ -112,10 +144,11 @@ fn resolve<const PRESCAN: bool>(
         }
 
         let off = (cp - CJK_BASE) as usize;
-        let polyphonic = indices[i] == POLYPHONIC;
         // All phrase keys are sequences of three-byte CJK characters.
         // A match overwrites the gathered defaults, one index per char.
-        if (!PRESCAN || polyphonic)
+        // The pipeline must test the original polyphonic flag even
+        // when the gathered default is already a concrete index.
+        if (!PRESCAN || conv.flat_table[off] == POLYPHONIC)
             && starters[off / 64] & (1 << (off % 64)) != 0
             && let Some((len, value)) = conv.phrase_trie.longest_prefix_match(&bytes[pos..])
             && len > 3
@@ -131,7 +164,7 @@ fn resolve<const PRESCAN: bool>(
             pos += len;
             continue;
         }
-        if polyphonic {
+        if indices[i] == POLYPHONIC {
             indices[i] = conv
                 .char_trie
                 .default_reading(char::from_u32(cp).unwrap())
@@ -294,6 +327,21 @@ mod tests {
             conv.convert(input, PinyinStyle::ToneMark),
             ["yín", "háng", "qiū", "bú", " ", "duì"]
         );
+    }
+
+    #[test]
+    fn cached_and_uncached_defaults_resolve_identically() {
+        let conv = PinyinConverter::new(DictData::global());
+        let text: String = (super::CJK_BASE..CJK_LIMIT)
+            .filter_map(char::from_u32)
+            .collect();
+        let cps: Vec<_> = text.chars().map(u32::from).collect();
+        let mut uncached = conv.flat_table.to_vec();
+        let mut cached = defaults(&conv, cps.len()).to_vec();
+        assert_ne!(uncached, cached);
+        resolve::<false>(&conv, text.as_bytes(), &cps, &mut uncached);
+        resolve::<false>(&conv, text.as_bytes(), &cps, &mut cached);
+        assert_eq!(uncached, cached);
     }
 
     #[test]
