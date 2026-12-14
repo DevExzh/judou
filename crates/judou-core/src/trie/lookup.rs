@@ -542,13 +542,13 @@ impl<'a> DATrie<'a> {
         }
     }
 
-    /// Storage containing the four-byte slices returned by trie walks.
-    /// Packed tries return values directly from cells, including the
-    /// value cells immediately preceding internal terminals' child rows.
-    pub(crate) fn value_storage(&self) -> &'a [u8] {
+    /// Storage and byte stride for trie matches. Values occupy the last
+    /// four bytes of each slot (the second word of a packed cell, or the
+    /// entire slot in the legacy value table).
+    pub(crate) fn value_storage(&self) -> (&'a [u8], usize) {
         match self.states {
-            States::Packed(cells) => cells.as_flattened(),
-            States::Legacy(_) => self.vals,
+            States::Packed(cells) => (cells.as_flattened(), CELL_SIZE),
+            States::Legacy(_) => (self.vals, 4),
         }
     }
 

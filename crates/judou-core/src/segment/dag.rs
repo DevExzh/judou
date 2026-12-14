@@ -342,8 +342,10 @@ impl Route {
 /// sees the complete value.
 pub(crate) struct EdgeWeights {
     ln_total: f64,
-    /// Start of the trie's value storage. Cache slot = byte offset / 4.
+    /// Address of the first value word, skipping the packed cell's metadata.
     vals_base: usize,
+    /// Log2 of the byte stride between value words (3 for v2, 2 for v1).
+    stride_shift: u32,
     /// `f64::to_bits` of the weight, or `0` when not yet computed.
     cache: Box<[AtomicU64]>,
 }
@@ -352,12 +354,13 @@ impl EdgeWeights {
     /// Create an empty cache for `trie` (whose values are `u32` frequencies)
     /// and the dictionary's total frequency.
     pub fn new(trie: &DATrie<'_>, total_freq: f64) -> Self {
-        let vals = trie.value_storage();
-        let n = vals.len() / 4;
+        let (storage, stride) = trie.value_storage();
+        debug_assert!(stride.is_power_of_two());
         Self {
             ln_total: total_freq.ln(),
-            vals_base: vals.as_ptr() as usize,
-            cache: zeroed_atomic_slice(n),
+            vals_base: storage.as_ptr().wrapping_add(stride - 4) as usize,
+            stride_shift: stride.trailing_zeros(),
+            cache: zeroed_atomic_slice(storage.len() / stride),
         }
     }
 
@@ -391,12 +394,12 @@ impl EdgeWeights {
     /// this cache was created for.
     #[inline]
     pub fn get(&self, value_bytes: &[u8]) -> f64 {
-        // The cache key is the position of the 4 value bytes inside the
-        // trie's value storage. The weight is a pure function of those bytes.
-        // Slices from anywhere else (or misaligned) bypass the cache.
+        // Only a complete value at the expected offset can use a slot.
+        // In particular, a packed cell's metadata must never alias a value.
         let offset = (value_bytes.as_ptr() as usize).wrapping_sub(self.vals_base);
-        match self.cache.get(offset / 4) {
-            Some(slot) if offset.is_multiple_of(4) && value_bytes.len() >= 4 => {
+        let mask = (1 << self.stride_shift) - 1;
+        match self.cache.get(offset >> self.stride_shift) {
+            Some(slot) if offset & mask == 0 && value_bytes.len() >= 4 => {
                 let bits = slot.load(Ordering::Relaxed);
                 if bits != 0 {
                     return f64::from_bits(bits);
@@ -951,16 +954,45 @@ mod tests {
     // -- EdgeWeights -----------------------------------------------------------
 
     #[test]
+    fn global_dictionary_has_one_weight_slot_per_cell() {
+        let dict = crate::dict::DictData::global();
+        let trie = dict.seg_trie();
+        let weights = EdgeWeights::new(trie, dict.total_freq() as f64);
+        assert_eq!(weights.cache.len(), trie.num_states());
+    }
+
+    #[test]
+    fn legacy_weight_cache_keeps_adjacent_values_distinct() {
+        use crate::trie::build::{build_datrie, serialize_trie};
+
+        let entries = b"abc".map(|key| (vec![key], vec![key]));
+        let mut data = build_datrie(&entries);
+        data.values.pop(); // A truncated final value forces v1 serialization.
+        let blob = serialize_trie(&data);
+        let trie = DATrie::from_bytes(&blob).unwrap();
+        let weights = EdgeWeights::new(&trie, 200.0);
+        assert_eq!(weights.cache.len(), 2);
+        for (index, key) in [b"a", b"b"].into_iter().enumerate() {
+            let value = trie.exact_match(key).unwrap();
+            let expected = weights.compute(value).to_bits();
+            assert_eq!(weights.get(value).to_bits(), expected);
+            assert_eq!(weights.cache[index].load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
     fn global_dictionary_matches_populate_weight_cache() {
         let dict = crate::dict::DictData::global();
         let trie = dict.seg_trie();
         let weights = EdgeWeights::new(trie, dict.total_freq() as f64);
         let value = trie.exact_match("我们".as_bytes()).unwrap();
         let weight = weights.get(value);
+        let (cells, _) = trie.value_storage();
         let offset = (value.as_ptr() as usize)
-            .checked_sub(weights.vals_base)
+            .checked_sub(cells.as_ptr() as usize)
             .unwrap();
-        let bits = weights.cache[offset / 4].load(Ordering::Relaxed);
+        assert_eq!(offset % 8, 4);
+        let bits = weights.cache[offset / 8].load(Ordering::Relaxed);
         assert_ne!(bits, 0);
         assert_eq!(bits, weight.to_bits());
     }
@@ -980,13 +1012,13 @@ mod tests {
             }
         }
         // Slices that are not 4-byte values of the trie bypass the cache.
-        let vals = trie.value_storage();
+        let (vals, _) = trie.value_storage();
         let foreign = 7u32.to_le_bytes();
         assert_eq!(w.get(&foreign).to_bits(), w.compute(&foreign).to_bits());
-        assert_eq!(
-            w.get(&vals[1..5]).to_bits(),
-            w.compute(&vals[1..5]).to_bits()
-        );
+        // The next cell's metadata is four bytes past the first value.
+        let metadata = &vals[8..12];
+        assert_eq!(w.get(metadata).to_bits(), w.compute(metadata).to_bits());
+        assert_eq!(w.cache[0].load(Ordering::Relaxed), 0);
         assert_eq!(w.get(&[]).to_bits(), w.unknown().to_bits());
         assert_eq!(
             w.get(&vals[1..5]).to_bits(),
