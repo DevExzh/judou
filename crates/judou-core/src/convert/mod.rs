@@ -55,6 +55,10 @@ pub enum ConvertDirection {
 /// and one fixed-width 4-byte store, without a branch on identity/mapped.
 struct EncodedTable {
     entries: Box<[u32; TABLE_LEN]>,
+    /// For phrase-dependent entries: the packed character-level fallback
+    /// used when no phrase matches, or 0 for "the input character itself".
+    /// 0 for every other entry.
+    fallback: Box<[u32; TABLE_LEN]>,
 }
 
 impl EncodedTable {
@@ -78,12 +82,28 @@ impl EncodedTable {
                 pack_char(output)
             })
             .collect();
-        let entries: Box<[u32; TABLE_LEN]> = entries
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("table has TABLE_LEN entries"));
-        Self { entries }
+        let fallback: Vec<u32> = raw
+            .iter()
+            .map(|&mapped| {
+                let fb_cp = phrase_fallback_cp(mapped);
+                if !is_phrase_dependent(mapped) || fb_cp == 0 {
+                    return 0;
+                }
+                // An invalid fallback codepoint means "the input character".
+                char::from_u32(fb_cp).map_or(0, pack_char)
+            })
+            .collect();
+        Self {
+            entries: boxed_table(entries),
+            fallback: boxed_table(fallback),
+        }
     }
+}
+
+fn boxed_table(v: Vec<u32>) -> Box<[u32; TABLE_LEN]> {
+    v.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("table has TABLE_LEN entries"))
 }
 
 /// Pack the UTF-8 encoding of `ch` little-endian into a `u32`.
@@ -130,11 +150,21 @@ impl Encoded {
     }
 
     #[inline]
-    fn entries(&self) -> &[u32; TABLE_LEN] {
+    fn table(&self) -> &EncodedTable {
         match self {
-            Encoded::Cached(t) => &t.entries,
-            Encoded::Owned(t) => &t.entries,
+            Encoded::Cached(t) => t,
+            Encoded::Owned(t) => t,
         }
+    }
+
+    #[inline]
+    fn entries(&self) -> &[u32; TABLE_LEN] {
+        &self.table().entries
+    }
+
+    #[inline]
+    fn fallback(&self) -> &[u32; TABLE_LEN] {
+        &self.table().fallback
     }
 }
 
@@ -144,6 +174,8 @@ impl Encoded {
 
 /// All tables for one conversion direction.
 struct Tables<'a> {
+    /// The raw table; the hot loop reads only `encoded` (kept for tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     flat_table: &'a [u32; TABLE_LEN],
     encoded: Encoded,
     phrase_trie: &'a DATrie<'static>,
@@ -279,17 +311,40 @@ impl<'a> Tables<'a> {
                 }
 
                 // Phrase-dependent ideograph (only table entries can be 0).
-                // SAFETY: `olen` bytes are initialised whole characters.
-                unsafe { out.set_len(olen) };
-                let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
                 if PHRASES {
-                    pos += self.resolve_phrase(bytes, pos, self.flat_table[idx], ch, out);
+                    if let Some((matched_len, replacement)) = self.match_phrase(&bytes[pos..]) {
+                        // SAFETY: `olen` bytes are initialised whole characters.
+                        unsafe { out.set_len(olen) };
+                        append_short(out, replacement.as_bytes());
+                        olen = out.len();
+                        pos += matched_len;
+                        continue;
+                    }
                 } else {
                     all_resolved = false;
-                    out.extend_from_slice(&bytes[pos..pos + 3]);
-                    pos += 3;
                 }
-                olen = out.len();
+                // No phrase: the character-level fallback (or the input
+                // character itself in fast-path-only mode).
+                let fallback = if PHRASES {
+                    self.encoded.fallback()[idx]
+                } else {
+                    0
+                };
+                let packed = if fallback != 0 {
+                    fallback
+                } else {
+                    u32::from_le_bytes([b0, b1, b2, 0])
+                };
+                // SAFETY: as above, capacity - olen >= 4 still holds: the
+                // phrase path, which may change `out`, always `continue`s.
+                unsafe {
+                    out.as_mut_ptr()
+                        .add(olen)
+                        .cast::<[u8; 4]>()
+                        .write_unaligned(packed.to_le_bytes());
+                }
+                olen += packed_len(packed);
+                pos += 3;
             }
             // SAFETY: `olen` bytes are initialised whole characters.
             unsafe { out.set_len(olen) };
@@ -297,39 +352,47 @@ impl<'a> Tables<'a> {
         all_resolved
     }
 
-    /// Phrase slow path for the phrase-dependent character `ch` at
-    /// `byte_pos` (raw flat-table value `mapped`).
-    ///
-    /// On a phrase match appends the replacement and returns the matched byte
-    /// length; otherwise appends the character-level fallback and returns the
-    /// length of `ch`.
-    #[inline(never)]
-    fn resolve_phrase(
-        &self,
-        bytes: &[u8],
-        byte_pos: usize,
-        mapped: u32,
-        ch: char,
-        out: &mut Vec<u8>,
-    ) -> usize {
-        if let Some((matched_len, value_bytes)) =
-            self.phrase_trie.longest_prefix_match(&bytes[byte_pos..])
-        {
-            let replacement = read_string_table(self.string_table, value_bytes);
-            if matched_len > 0 && !replacement.is_empty() {
-                out.extend_from_slice(replacement.as_bytes());
-                return matched_len;
-            }
-        }
-        let fb_cp = phrase_fallback_cp(mapped);
-        let fallback = if fb_cp != 0 {
-            char::from_u32(fb_cp).unwrap_or(ch)
+    /// Longest phrase match at the start of `tail`: the matched byte length
+    /// and its replacement, or `None` when no phrase applies.
+    #[inline]
+    fn match_phrase(&self, tail: &[u8]) -> Option<(usize, &'a str)> {
+        let (matched_len, value_bytes) = self.phrase_trie.longest_prefix_match(tail)?;
+        let replacement = read_string_table(self.string_table, value_bytes);
+        (matched_len > 0 && !replacement.is_empty()).then_some((matched_len, replacement))
+    }
+}
+
+/// Append a short byte string; replacement phrases are a few characters, so
+/// this avoids a `memcpy` call for the common 4..=16 byte case.
+#[inline(always)]
+fn append_short(out: &mut Vec<u8>, src: &[u8]) {
+    let n = src.len();
+    if !(4..=16).contains(&n) {
+        out.extend_from_slice(src);
+        return;
+    }
+    out.reserve(n);
+    let len = out.len();
+    // SAFETY: `reserve(n)` guarantees `len + n <= capacity`. Each copy below
+    // reads inside `src` (4 <= n <= 16) and writes inside `len..len + n`; the
+    // two (possibly overlapping) halves together cover all `n` bytes, so
+    // `set_len(len + n)` exposes only initialised bytes, which are a copy of
+    // `src` (whole UTF-8 characters when `src` is a `&str`).
+    unsafe {
+        let s = src.as_ptr();
+        let d = out.as_mut_ptr().add(len);
+        if n >= 8 {
+            let head = s.cast::<u64>().read_unaligned();
+            let tail = s.add(n - 8).cast::<u64>().read_unaligned();
+            d.cast::<u64>().write_unaligned(head);
+            d.add(n - 8).cast::<u64>().write_unaligned(tail);
         } else {
-            ch
-        };
-        let mut buf = [0u8; 4];
-        out.extend_from_slice(fallback.encode_utf8(&mut buf).as_bytes());
-        ch.len_utf8()
+            let head = s.cast::<u32>().read_unaligned();
+            let tail = s.add(n - 4).cast::<u32>().read_unaligned();
+            d.cast::<u32>().write_unaligned(head);
+            d.add(n - 4).cast::<u32>().write_unaligned(tail);
+        }
+        out.set_len(len + n);
     }
 }
 
