@@ -222,10 +222,16 @@ impl<'a> DATrie<'a> {
     /// blob and its interpretation is dictionary-specific
     /// (e.g., 4 bytes for a `u32` frequency, 2 bytes for a `u16`
     /// syllable index).
+    #[inline(always)]
     pub fn exact_match(&self, key: &[u8]) -> Option<&'a [u8]> {
         if let Some(nodes) = self.nodes() {
             return nodes.exact(key);
         }
+        self.exact_legacy(key)
+    }
+
+    #[inline(never)]
+    fn exact_legacy(&self, key: &[u8]) -> Option<&'a [u8]> {
         if self.base.is_empty() {
             return None;
         }
@@ -273,6 +279,7 @@ impl<'a> DATrie<'a> {
     ///
     /// This is the workhorse for DAG construction (segmentation)
     /// and pinyin phrase matching.
+    #[inline]
     pub fn common_prefix_iter<'b>(&'b self, input: &'b [u8]) -> CommonPrefixIter<'a, 'b>
     where
         'a: 'b,
@@ -292,11 +299,16 @@ impl<'a> DATrie<'a> {
     /// longest match, or `None` if no prefix matches.
     ///
     /// Used by max-match segmentation and T/S conversion.
-    #[inline]
+    #[inline(always)]
     pub fn longest_prefix_match(&self, input: &[u8]) -> Option<(usize, &'a [u8])> {
         if let Some(nodes) = self.nodes() {
             return nodes.longest(input);
         }
+        self.longest_legacy(input)
+    }
+
+    #[inline(never)]
+    fn longest_legacy(&self, input: &[u8]) -> Option<(usize, &'a [u8])> {
         if self.base.is_empty() {
             return None;
         }
@@ -648,11 +660,18 @@ where
 {
     type Item = (usize, &'a [u8]);
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(nodes) = self.trie.nodes() {
             return nodes.next(self);
         }
+        self.next_legacy()
+    }
+}
+
+impl<'a> CommonPrefixIter<'a, '_> {
+    #[inline(never)]
+    fn next_legacy(&mut self) -> Option<(usize, &'a [u8])> {
         loop {
             if self.done || self.pos >= self.input.len() {
                 return None;
