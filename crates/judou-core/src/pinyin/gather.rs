@@ -7,8 +7,6 @@ use super::{
     output::{ASCII, Formatter, Output, passthrough},
     sandhi,
 };
-use crate::pipeline::InputChunk;
-use std::borrow::Cow;
 
 #[derive(Default)]
 pub(crate) struct Scratch {
@@ -72,54 +70,11 @@ pub(super) fn convert_with_backend<T: Output>(
     } = &mut *scratch;
     backend.decode(input, codepoints);
     backend.gather(codepoints, defaults(conv, codepoints.len()), indices);
-    resolve::<false>(conv, bytes, codepoints, indices);
+    resolve(conv, bytes, codepoints, indices);
     emit(conv, codepoints, indices, opts)
 }
 
-/// Keep the pipeline's original phrase policy (polyphonic starts only)
-/// and its passthrough of Other chunks. Codepoints include ASCII and
-/// punctuation so sandhi sees the same neighbours across chunk boundaries.
-pub(crate) fn convert_prescan(
-    conv: &PinyinConverter<'_>,
-    input: &str,
-    chunks: &[InputChunk],
-    scanned: &[u32],
-    style: PinyinStyle,
-    _word_boundaries: Option<&[core::ops::Range<usize>]>,
-) -> Vec<Cow<'static, str>> {
-    let mut scratch = conv.scratch.borrow_mut();
-    let Scratch {
-        codepoints,
-        indices,
-    } = &mut *scratch;
-    codepoints.clear();
-    for chunk in chunks {
-        match *chunk {
-            InputChunk::Ascii { start, end } => {
-                codepoints.extend(input.as_bytes()[start..end].iter().copied().map(u32::from));
-            },
-            InputChunk::Cjk {
-                cp_offset, count, ..
-            } => {
-                codepoints.extend_from_slice(&scanned[cp_offset..cp_offset + count]);
-            },
-            InputChunk::Other { start, end } => {
-                codepoints.extend(input[start..end].chars().map(u32::from));
-            },
-        }
-    }
-    conv.backend
-        .gather(codepoints, defaults(conv, codepoints.len()), indices);
-    resolve::<true>(conv, input.as_bytes(), codepoints, indices);
-    emit(conv, codepoints, indices, &PinyinOptions::with_style(style))
-}
-
-fn resolve<const PRESCAN: bool>(
-    conv: &PinyinConverter<'_>,
-    bytes: &[u8],
-    codepoints: &[u32],
-    indices: &mut [u16],
-) {
+fn resolve(conv: &PinyinConverter<'_>, bytes: &[u8], codepoints: &[u32], indices: &mut [u16]) {
     let starters = conv.phrase_starters();
     let dict = conv.dict;
     let mut pos = 0;
@@ -128,8 +83,7 @@ fn resolve<const PRESCAN: bool>(
         let cp = codepoints[i];
         if !(CJK_BASE..CJK_LIMIT).contains(&cp) {
             let ch = char::from_u32(cp).unwrap();
-            // The pipeline scanner groups U+4000..U+4DFF with CJK.
-            indices[i] = if ch.is_ascii() || (PRESCAN && !(0x4000..CJK_BASE).contains(&cp)) {
+            indices[i] = if ch.is_ascii() {
                 SANDHI_SENTINEL
             } else {
                 dict.pinyin_char_trie
@@ -144,10 +98,8 @@ fn resolve<const PRESCAN: bool>(
         let off = (cp - CJK_BASE) as usize;
         // All phrase keys are sequences of three-byte CJK characters.
         // A match overwrites the gathered defaults, one index per char.
-        // The pipeline must test the original polyphonic flag even
-        // when the gathered default is already a concrete index.
-        if (!PRESCAN || dict.pinyin_char_table[off] == POLYPHONIC)
-            && starters[off / 64] & (1 << (off % 64)) != 0
+        // Phrases may start with a monophonic character (银行).
+        if starters[off / 64] & (1 << (off % 64)) != 0
             && let Some((len, value)) = dict.pinyin_phrase_trie.longest_prefix_match(&bytes[pos..])
             && len > 3
             && len.is_multiple_of(3)
@@ -303,7 +255,7 @@ mod tests {
             BopomofoFirst,
         ] {
             let opts = PinyinOptions::with_style(style);
-            let expected: Vec<Cow<'static, str>> =
+            let expected: Vec<std::borrow::Cow<'static, str>> =
                 convert_with_backend(&conv, &input, &opts, Backend::SCALAR);
             assert_eq!(expected.len(), input.chars().count());
             assert_eq!(conv.convert_with(&input, &opts), expected, "{style:?}");
@@ -311,20 +263,10 @@ mod tests {
     }
 
     #[test]
-    fn prescan_keeps_polyphonic_starts_and_other_passthrough() {
+    fn standalone_reads_phrases_and_extension_chars() {
         let conv = PinyinConverter::new(DictData::global());
-        let input = "银行㐀不 对";
-        let scan = crate::pipeline::pre_scan(input);
-        let got = conv.convert_prescan(
-            input,
-            &scan.chunks,
-            &scan.codepoints,
-            PinyinStyle::ToneMark,
-            None,
-        );
-        assert_eq!(got, ["yín", "xíng", "㐀", "bú", " ", "duì"]);
         assert_eq!(
-            conv.convert(input, PinyinStyle::ToneMark),
+            conv.convert("银行㐀不 对", PinyinStyle::ToneMark),
             ["yín", "háng", "qiū", "bú", " ", "duì"]
         );
     }
@@ -339,8 +281,8 @@ mod tests {
         let mut uncached = conv.dict.pinyin_char_table.to_vec();
         let mut cached = defaults(&conv, cps.len()).to_vec();
         assert_ne!(uncached, cached);
-        resolve::<false>(&conv, text.as_bytes(), &cps, &mut uncached);
-        resolve::<false>(&conv, text.as_bytes(), &cps, &mut cached);
+        resolve(&conv, text.as_bytes(), &cps, &mut uncached);
+        resolve(&conv, text.as_bytes(), &cps, &mut cached);
         assert_eq!(uncached, cached);
     }
 
@@ -494,10 +436,9 @@ mod tests {
     /// trailing particle. Guards against codegen drift between the
     /// baked ToneMark blob and `format_syllable_with`.
     ///
-    /// Also exercises non-ToneMark styles (Plain, ToneNumber) on both
-    /// the owned `convert` path and the pre-scan
-    /// `convert_prescan` fusion path, per-syllable, to guard against
-    /// blob drift in the newly hoisted `pick_table` call sites. Fixture
+    /// Also exercises non-ToneMark styles (Plain, ToneNumber),
+    /// per-syllable, to guard against blob drift in the
+    /// `pick_table` call sites. Fixture
     /// widened with 四 (sì, tone 4) to cover all four lexical tones.
     #[test]
     fn convert_tonemark_blob_matches_format_syllable_with() {
@@ -537,16 +478,12 @@ mod tests {
         }
         drop(scratch);
 
-        // Coverage: non-ToneMark styles on both the owned path
-        // (`convert`) and the pre-scan fusion path (`convert_prescan`)
-        // must match `format_syllable_with`
+        // Coverage: non-ToneMark styles must match `format_syllable_with`
         // syllable-by-syllable. Each failure points at the exact index
         // and style that diverged.
-        let scan = crate::pipeline::pre_scan(fixture);
         for &style in &[PinyinStyle::Plain, PinyinStyle::ToneNumber] {
             let style_opts = PinyinOptions::with_style(style);
 
-            // Owned path — blob lookup.
             let owned = conv.convert(fixture, style);
             assert_eq!(owned.len(), fixture.chars().count());
             for (i, syl) in owned.iter().enumerate() {
@@ -556,20 +493,6 @@ mod tests {
                     "owned convert({style:?})[{i}] blob drift: got {syl:?}, want {expected:?}"
                 );
             }
-
-            // Pre-scan fusion path — blob lookup. Must agree
-            // syllable-by-syllable with the owned-path output for the
-            // same fixture/style.
-            let prescan =
-                conv.convert_prescan(fixture, &scan.chunks, &scan.codepoints, style, None);
-            assert_eq!(prescan.len(), owned.len());
-            for (i, (p, o)) in prescan.iter().zip(owned.iter()).enumerate() {
-                assert_eq!(
-                    p, o,
-                    "convert_prescan({style:?})[{i}] disagrees with convert({style:?})[{i}]: \
-                     prescan={p:?}, owned={o:?}"
-                );
-            }
         }
     }
 
@@ -577,7 +500,7 @@ mod tests {
     fn disambiguate_falls_back_gracefully() {
         let conv = PinyinConverter::new(DictData::global());
         let mut indices = [POLYPHONIC];
-        resolve::<false>(&conv, "兙".as_bytes(), &['兙' as u32], &mut indices);
+        resolve(&conv, "兙".as_bytes(), &['兙' as u32], &mut indices);
         assert_eq!(indices, [SANDHI_SENTINEL]);
     }
 }

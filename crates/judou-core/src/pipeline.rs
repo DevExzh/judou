@@ -15,99 +15,6 @@ use crate::pinyin::{PinyinConverter, PinyinStyle};
 use crate::segment::pool::SegmenterPool;
 use crate::segment::{SegmentMode, Segmenter};
 
-// ---------------------------------------------------------------------------
-// Pre-scan types and function (pipeline fusion)
-// ---------------------------------------------------------------------------
-
-/// A chunk of the input, classified by content type.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum InputChunk {
-    /// Contiguous ASCII bytes.
-    Ascii { start: usize, end: usize },
-    /// Contiguous CJK characters (3-byte UTF-8 with lead 0xE4..0xE9).
-    /// `cp_offset` indexes into the shared codepoints buffer.
-    Cjk {
-        start: usize,
-        end: usize,
-        cp_offset: usize,
-        count: usize,
-    },
-    /// Other UTF-8 (non-ASCII, non-CJK: Japanese, emoji, 2-byte, 4-byte, etc.)
-    Other { start: usize, end: usize },
-}
-
-/// Pre-scanned input for pipeline fusion.
-pub(crate) struct InputScan {
-    pub chunks: Vec<InputChunk>,
-    /// Pre-decoded CJK codepoints, shared across phases.
-    pub codepoints: Vec<u32>,
-}
-
-/// Pre-scan the input into classified chunks with pre-decoded CJK codepoints.
-///
-/// Single pass: uses `ascii_skip` for ASCII runs, detects CJK lead bytes
-/// (0xE4..=0xE9), and groups everything else as `Other`.
-pub(crate) fn pre_scan(input: &str) -> InputScan {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut pos: usize = 0;
-    let mut chunks = Vec::with_capacity(input.len() / 16 + 1);
-    let mut codepoints = Vec::with_capacity(input.len() / 3);
-
-    while pos < len {
-        // --- ASCII fast lane ---
-        let skip = crate::simd::ascii_skip(&bytes[pos..]);
-        if skip > 0 {
-            chunks.push(InputChunk::Ascii {
-                start: pos,
-                end: pos + skip,
-            });
-            pos += skip;
-            continue;
-        }
-
-        // --- CJK run detection ---
-        if pos + 2 < len && (0xE4..=0xE9).contains(&bytes[pos]) {
-            let cp_offset = codepoints.len();
-            let start = pos;
-            while pos + 2 < len && (0xE4..=0xE9).contains(&bytes[pos]) {
-                let b0 = bytes[pos] as u32;
-                let b1 = bytes[pos + 1] as u32;
-                let b2 = bytes[pos + 2] as u32;
-                let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
-                codepoints.push(cp);
-                pos += 3;
-            }
-            let count = codepoints.len() - cp_offset;
-            chunks.push(InputChunk::Cjk {
-                start,
-                end: pos,
-                cp_offset,
-                count,
-            });
-            continue;
-        }
-
-        // --- Other UTF-8 characters ---
-        let start = pos;
-        // Consume one or more non-ASCII, non-CJK characters.
-        while let Some(ch) = input[pos..].chars().next() {
-            pos += ch.len_utf8();
-            // Check if next character is ASCII or CJK; if so, stop merging.
-            if pos >= len {
-                break;
-            }
-            let next = bytes[pos];
-            if next < 0x80 || (0xE4..=0xE9).contains(&next) {
-                break;
-            }
-        }
-        chunks.push(InputChunk::Other { start, end: pos });
-    }
-
-    InputScan { chunks, codepoints }
-}
-
 /// Configuration for the pipeline builder.
 #[derive(Clone, Debug)]
 struct PipelineConfig {
@@ -239,18 +146,14 @@ impl<'a> PipelineBuilder<'a> {
             + usize::from(convert_dir.is_some())
             + usize::from(config.pinyin.is_some());
 
-        // Phase 0: pre-scan input (shared by the convert and pinyin phases).
-        let scan = (convert_dir.is_some() || config.pinyin.is_some()).then(|| pre_scan(input));
-        let scan = scan.as_ref();
-
         let (segments, converted, pinyin) =
             if threads >= 2 && n_phases >= 2 && input.len() >= CONCURRENT_PHASES_MIN_BYTES {
-                self.run_concurrent(scan, convert_dir, threads, n_phases)
+                self.run_concurrent(convert_dir, threads, n_phases)
             } else {
                 (
                     config.segment.map(|mode| self.run_segment(mode, threads)),
-                    convert_dir.map(|dir| self.run_convert(dir, scan)),
-                    config.pinyin.map(|style| self.run_pinyin(style, scan)),
+                    convert_dir.map(|dir| self.run_convert(dir)),
+                    config.pinyin.map(|style| self.run_pinyin(style)),
                 )
             };
 
@@ -267,7 +170,6 @@ impl<'a> PipelineBuilder<'a> {
     /// calling thread segments (on the worker pool) or converts.
     fn run_concurrent(
         &self,
-        scan: Option<&InputScan>,
         convert_dir: Option<ConvertDirection>,
         threads: usize,
         n_phases: usize,
@@ -278,15 +180,15 @@ impl<'a> PipelineBuilder<'a> {
         std::thread::scope(|s| {
             let pinyin = config
                 .pinyin
-                .map(|style| spawn_or_run(s, move || self.run_pinyin(style, scan)));
+                .map(|style| spawn_or_run(s, move || self.run_pinyin(style)));
             let (segments, converted) = match config.segment {
                 Some(mode) => {
                     let converted =
-                        convert_dir.map(|dir| spawn_or_run(s, move || self.run_convert(dir, scan)));
+                        convert_dir.map(|dir| spawn_or_run(s, move || self.run_convert(dir)));
                     let segments = self.run_segment(mode, seg_threads);
                     (Some(segments), converted.map(Deferred::join))
                 },
-                None => (None, convert_dir.map(|dir| self.run_convert(dir, scan))),
+                None => (None, convert_dir.map(|dir| self.run_convert(dir))),
             };
             (segments, converted, pinyin.map(Deferred::join))
         })
@@ -308,32 +210,20 @@ impl<'a> PipelineBuilder<'a> {
         seg.take_ranges()
     }
 
-    fn run_convert(&self, dir: ConvertDirection, scan: Option<&InputScan>) -> String {
-        let scan = scan.expect("pre-scan runs whenever conversion is requested");
-        let conv = Converter::new(self.dict, dir);
+    fn run_convert(&self, dir: ConvertDirection) -> String {
         let mut out = String::with_capacity(self.input.len());
-        conv.convert_prescan(self.input, &scan.chunks, &scan.codepoints, &mut out);
+        Converter::new(self.dict, dir).convert_into(self.input, &mut out);
         out
     }
 
     /// Pinyin is computed on the original input, independently of the
-    /// segmentation (the converter ignores word boundaries), so it can
-    /// run concurrently with it. Boundaries are never passed, so serial
-    /// and concurrent runs see exactly the same arguments.
-    fn run_pinyin(&self, style: PinyinStyle, scan: Option<&InputScan>) -> Vec<Cow<'static, str>> {
-        let scan = scan.expect("pre-scan runs whenever pinyin is requested");
-        let input = self.input;
-        if let Some(pool) = self.cached_pinyin_pool {
-            let guard = pool.acquire();
-            guard.convert_prescan(input, &scan.chunks, &scan.codepoints, style, None)
-        } else {
-            PinyinConverter::new(self.dict).convert_prescan(
-                input,
-                &scan.chunks,
-                &scan.codepoints,
-                style,
-                None,
-            )
+    /// segmentation and conversion, so it can run concurrently with
+    /// them. It runs the standalone converter, so the pipeline's pinyin
+    /// always equals [`PinyinConverter::convert`] on the same text.
+    fn run_pinyin(&self, style: PinyinStyle) -> Vec<Cow<'static, str>> {
+        match self.cached_pinyin_pool {
+            Some(pool) => pool.acquire().convert(self.input, style),
+            None => PinyinConverter::new(self.dict).convert(self.input, style),
         }
     }
 }
@@ -412,7 +302,9 @@ impl<'a> PipelineResult<'a> {
         self.converted.as_deref()
     }
 
-    /// Returns pinyin syllables if pinyin was requested. CJK syllables
+    /// Returns pinyin syllables if pinyin was requested. They are computed
+    /// from the original input (not the converted text) and equal
+    /// [`Judou::pinyin`](crate::Judou::pinyin) on that input. CJK syllables
     /// are `Cow::Borrowed` from the static dictionary blob; non-CJK
     /// output also borrows ASCII and common punctuation.
     pub fn pinyin(&self) -> Option<&[Cow<'static, str>]> {
@@ -543,73 +435,6 @@ mod tests {
         assert!(!debug.is_empty());
     }
 
-    // -- Pre-scan tests -------------------------------------------------------
-
-    #[test]
-    fn pre_scan_empty_input() {
-        let scan = pre_scan("");
-        assert!(scan.chunks.is_empty());
-        assert!(scan.codepoints.is_empty());
-    }
-
-    #[test]
-    fn pre_scan_pure_ascii() {
-        let scan = pre_scan("Hello, World!");
-        assert_eq!(scan.chunks.len(), 1);
-        assert!(matches!(
-            scan.chunks[0],
-            InputChunk::Ascii { start: 0, end: 13 }
-        ));
-        assert!(scan.codepoints.is_empty());
-    }
-
-    #[test]
-    fn pre_scan_pure_cjk() {
-        let input = "中国人";
-        let scan = pre_scan(input);
-        assert_eq!(scan.chunks.len(), 1);
-        match &scan.chunks[0] {
-            InputChunk::Cjk {
-                start,
-                end,
-                cp_offset,
-                count,
-            } => {
-                assert_eq!(*start, 0);
-                assert_eq!(*end, 9);
-                assert_eq!(*cp_offset, 0);
-                assert_eq!(*count, 3);
-            },
-            _ => panic!("expected Cjk chunk"),
-        }
-        assert_eq!(scan.codepoints.len(), 3);
-        assert_eq!(scan.codepoints[0], '中' as u32);
-        assert_eq!(scan.codepoints[1], '国' as u32);
-        assert_eq!(scan.codepoints[2], '人' as u32);
-    }
-
-    #[test]
-    fn pre_scan_mixed_ascii_cjk() {
-        let input = "Hello中国World";
-        let scan = pre_scan(input);
-        assert_eq!(scan.chunks.len(), 3);
-        assert!(matches!(scan.chunks[0], InputChunk::Ascii { .. }));
-        assert!(matches!(scan.chunks[1], InputChunk::Cjk { .. }));
-        assert!(matches!(scan.chunks[2], InputChunk::Ascii { .. }));
-    }
-
-    #[test]
-    fn pre_scan_other_unicode() {
-        // Japanese hiragana: lead bytes outside 0xE4..0xE9 range
-        let input = "こんにちは";
-        let scan = pre_scan(input);
-        // All characters should be classified as Other
-        for chunk in &scan.chunks {
-            assert!(matches!(chunk, InputChunk::Other { .. }));
-        }
-        assert!(scan.codepoints.is_empty());
-    }
-
     // -- Fusion correctness tests ---------------------------------------------
 
     #[test]
@@ -666,7 +491,7 @@ mod tests {
 
     #[test]
     fn fused_pinyin_applies_tone_sandhi() {
-        // Regression: convert_prescan must apply tone sandhi for 一/不,
+        // Regression: the pipeline must apply tone sandhi for 一/不,
         // matching the standalone convert() path.
         let dict = DictData::global();
         let input = "不对";
