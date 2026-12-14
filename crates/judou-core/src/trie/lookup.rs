@@ -1,18 +1,16 @@
-// crates/judou-core/src/trie/lookup.rs
+//! Zero-copy trie lookup.
+//!
+//! [`VERSION`] changed from 1 (split base and check arrays) to 2 (packed
+//! cells with inline values). [`DATrie::from_bytes`] accepts both formats.
+//! In version 2 a matched value borrows from the cells. [`DATrie::vals`]
+//! still exposes the original indexed table and any appended payload.
 
 use core::fmt;
 
 // -- Binary format constants --------------------------------------------------
 
-/// Magic number: ASCII "JDOU" in little-endian u32.
-pub const MAGIC: u32 = 0x4A44_4F55;
-
-/// Current binary format version.
-pub const VERSION: u16 = 1;
-
-/// Header size in bytes:
-///   magic(4) + version(2) + flags(2) + num_states(4) + num_values(4) = 16
-pub const HEADER_SIZE: usize = 16;
+use super::format::CELL_SIZE;
+pub use super::format::{HEADER_SIZE, MAGIC, VERSION};
 
 // -- Error type ---------------------------------------------------------------
 
@@ -47,26 +45,97 @@ impl std::error::Error for TrieError {}
 
 // -- DATrie -------------------------------------------------------------------
 
-/// Zero-copy double-array trie backed by borrowed byte slices.
-///
-/// Created from a binary blob produced by `serialize_trie()`
-/// and typically loaded via `include_bytes!`. All three arrays --
-/// `base`, `check`, `vals` -- are direct borrows into the input
-/// buffer with no heap allocation.
-///
-/// # State machine
-///
-/// ```text
-/// next_state = base[state] + byte as i32
-/// valid if:   check[next_state] == state as u32
-/// terminal:   base[state] < 0  (leaf), OR
-///             virtual null-byte child at base[state] + 0  (internal terminal)
-/// value idx:  (-base[state] - 1) as usize
-/// ```
+/// The split arrays in v1 and the interleaved cells in v2 are both
+/// borrowed directly from the caller's blob.
 #[derive(Debug)]
-pub struct DATrie<'a> {
+enum States<'a> {
+    Legacy(Legacy<'a>),
+    Packed(&'a [Cell]),
+}
+
+/// Version 1 uses one transition per byte. The two arrays have equal length.
+#[derive(Debug)]
+struct Legacy<'a> {
     base: &'a [i32],
     check: &'a [u32],
+}
+
+impl Legacy<'_> {
+    fn step(&self, state: usize, byte: u8) -> Option<usize> {
+        let next = (self.base[state] as usize).wrapping_add(byte as usize);
+        (self.check.get(next) == Some(&(state as u32))).then_some(next)
+    }
+
+    fn value_index(&self, state: usize) -> Option<usize> {
+        let mut leaf = self.base[state];
+        if leaf >= 0 {
+            // Internal terminal via a virtual NUL child.
+            leaf = self.base[self.step(state, 0)?];
+        }
+        (leaf < 0).then_some(!leaf as usize)
+    }
+
+    #[inline(never)]
+    fn exact(&self, key: &[u8]) -> Option<usize> {
+        if self.base.is_empty() {
+            return None;
+        }
+        let mut state = 0;
+        for &byte in key {
+            state = self.step(state, byte)?;
+        }
+        self.value_index(state)
+    }
+
+    #[inline(never)]
+    fn longest(&self, input: &[u8]) -> Option<(usize, usize)> {
+        if self.base.is_empty() {
+            return None;
+        }
+        let mut state = 0;
+        let mut last = self.value_index(state).map(|index| (0, index));
+        for (pos, &byte) in input.iter().enumerate() {
+            if byte == 0 || self.base[state] < 0 {
+                break;
+            }
+            let Some(next) = self.step(state, byte) else {
+                break;
+            };
+            state = next;
+            if let Some(index) = self.value_index(state) {
+                last = Some((pos + 1, index));
+            }
+        }
+        last
+    }
+
+    // Pass the cursor by value so the inlined packed path need not
+    // spill the entire iterator for the out-of-line legacy call.
+    #[inline(never)]
+    fn next_legacy(
+        &self,
+        mut state: usize,
+        pos: usize,
+        input: &[u8],
+    ) -> Option<(usize, usize, usize)> {
+        for (i, &byte) in input[pos..].iter().enumerate() {
+            state = self.step(state, byte)?;
+            if let Some(index) = self.value_index(state) {
+                return Some((state, pos + i + 1, index));
+            }
+        }
+        None
+    }
+}
+
+/// A zero-copy trie backed by a binary blob from
+/// [`serialize_trie`](super::build::serialize_trie). Version 2 packs
+/// each transition and its terminal flag in a single cell. Leaf values
+/// are inline and internal values precede their child tables. Version 1
+/// double-array dictionaries remain readable.
+#[derive(Debug)]
+pub struct DATrie<'a> {
+    states: States<'a>,
     vals: &'a [u8],
 }
 
@@ -79,29 +148,21 @@ impl<'a> DATrie<'a> {
     /// not available.
     pub fn empty() -> Self {
         Self {
-            base: &[],
-            check: &[],
+            states: States::Legacy(Legacy {
+                base: &[],
+                check: &[],
+            }),
             vals: &[],
         }
     }
 
     /// Deserialize a `DATrie` from a binary blob, zero-copy.
     ///
-    /// The caller must ensure `data` is 4-byte aligned (guaranteed
-    /// when the blob comes from `include_bytes!` on a `.bin` file
-    /// whose build script writes 4-byte-aligned content, or from a
-    /// `Vec<u8>` allocated by the standard allocator which is at
-    /// least 8-byte aligned).
-    ///
-    /// # Layout expected
-    ///
-    /// ```text
-    /// [magic: u32][version: u16][flags: u16]        (8 bytes)
-    /// [num_states: u32][num_values: u32]             (8 bytes)
-    /// [base: [i32; num_states]]                      (4 * num_states)
-    /// [check: [u32; num_states]]                     (4 * num_states)
-    /// [vals: [u8; ...]]                              (remaining bytes)
-    /// ```
+    /// A nonempty blob must be 4-byte aligned. Both versions use a
+    /// 16-byte little-endian header (magic, version, flags, state and
+    /// value counts), then the states, then the original value region.
+    /// Version 1 has two arrays of 32-bit words. Version 2 stores
+    /// 8-byte cells (label and flags, child offset or inline value).
     pub fn from_bytes(data: &'a [u8]) -> Result<Self, TrieError> {
         if data.len() < HEADER_SIZE {
             return Err(TrieError::TooShort);
@@ -114,7 +175,22 @@ impl<'a> DATrie<'a> {
         }
 
         let version = u16::from_le_bytes([data[4], data[5]]);
-        if version != VERSION {
+        if version == VERSION {
+            let len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+            let end = len
+                .checked_mul(CELL_SIZE)
+                .and_then(|n| HEADER_SIZE.checked_add(n))
+                .ok_or(TrieError::Truncated)?;
+            let cells = data.get(HEADER_SIZE..end).ok_or(TrieError::Truncated)?;
+            if !cells.is_empty() && !(cells.as_ptr() as usize).is_multiple_of(4) {
+                return Err(TrieError::UnalignedData);
+            }
+            return Ok(Self {
+                states: States::Packed(cells.as_chunks::<CELL_SIZE>().0),
+                vals: &data[end..],
+            });
+        }
+        if version != 1 {
             return Err(TrieError::UnsupportedVersion);
         }
 
@@ -127,6 +203,9 @@ impl<'a> DATrie<'a> {
 
         // -- Compute slice boundaries -----------------------------------------
         let base_offset = HEADER_SIZE;
+        if num_states > (data.len() - HEADER_SIZE) / 8 {
+            return Err(TrieError::Truncated);
+        }
         let base_size = num_states * 4;
         let check_offset = base_offset + base_size;
         let check_size = num_states * 4;
@@ -140,9 +219,8 @@ impl<'a> DATrie<'a> {
         // alignment checks and pointer casts entirely.
         if num_states == 0 {
             return Ok(Self {
-                base: &[],
-                check: &[],
                 vals: &data[vals_offset..],
+                ..Self::empty()
             });
         }
 
@@ -167,9 +245,10 @@ impl<'a> DATrie<'a> {
             unsafe { core::slice::from_raw_parts(base_ptr as *const i32, num_states) };
         let check: &[u32] =
             unsafe { core::slice::from_raw_parts(check_ptr as *const u32, num_states) };
-        let vals = &data[vals_offset..];
-
-        Ok(Self { base, check, vals })
+        Ok(Self {
+            states: States::Legacy(Legacy { base, check }),
+            vals: &data[vals_offset..],
+        })
     }
 
     // -- Core operations ------------------------------------------------------
@@ -177,47 +256,17 @@ impl<'a> DATrie<'a> {
     /// Exact-match lookup: is `key` present in the trie?
     ///
     /// Returns the associated value bytes if the key is found, or
-    /// `None` otherwise. The returned slice points into the trie's
-    /// value region; its interpretation is dictionary-specific
+    /// `None` otherwise. The returned slice borrows from the binary
+    /// blob and its interpretation is dictionary-specific
     /// (e.g., 4 bytes for a `u32` frequency, 2 bytes for a `u16`
     /// syllable index).
+    #[inline(always)]
     pub fn exact_match(&self, key: &[u8]) -> Option<&'a [u8]> {
-        if self.base.is_empty() {
-            return None;
+        match &self.states {
+            States::Packed([]) => None,
+            States::Packed(cells) => Nodes(cells).exact(key),
+            States::Legacy(legacy) => legacy.exact(key).map(|i| self.value_bytes(i)),
         }
-
-        let mut state: usize = 0;
-
-        for &byte in key {
-            let next = self.base[state] as isize + byte as isize;
-            if next < 0 || next as usize >= self.base.len() {
-                return None;
-            }
-            let next = next as usize;
-            if self.check[next] != state as u32 {
-                return None;
-            }
-            state = next;
-        }
-
-        // Case 1: leaf terminal.
-        if self.base[state] < 0 {
-            let value_index = (-self.base[state] - 1) as usize;
-            return Some(self.value_bytes(value_index));
-        }
-
-        // Case 2: internal terminal via null-byte child.
-        let null_child = self.base[state] as isize;
-        if null_child >= 0
-            && (null_child as usize) < self.base.len()
-            && self.check[null_child as usize] == state as u32
-            && self.base[null_child as usize] < 0
-        {
-            let vi = (-self.base[null_child as usize] - 1) as usize;
-            return Some(self.value_bytes(vi));
-        }
-
-        None
     }
 
     /// Return an iterator that yields every prefix of `input` that
@@ -229,6 +278,7 @@ impl<'a> DATrie<'a> {
     ///
     /// This is the workhorse for DAG construction (segmentation)
     /// and pinyin phrase matching.
+    #[inline]
     pub fn common_prefix_iter<'b>(&'b self, input: &'b [u8]) -> CommonPrefixIter<'a, 'b>
     where
         'a: 'b,
@@ -238,7 +288,7 @@ impl<'a> DATrie<'a> {
             input,
             state: 0,
             pos: 0,
-            done: self.base.is_empty(),
+            done: self.num_states() == 0,
         }
     }
 
@@ -248,80 +298,15 @@ impl<'a> DATrie<'a> {
     /// longest match, or `None` if no prefix matches.
     ///
     /// Used by max-match segmentation and T/S conversion.
+    #[inline(always)]
     pub fn longest_prefix_match(&self, input: &[u8]) -> Option<(usize, &'a [u8])> {
-        if self.base.is_empty() {
-            return None;
+        match &self.states {
+            States::Packed([]) => None,
+            States::Packed(cells) => Nodes(cells).longest(input),
+            States::Legacy(legacy) => legacy
+                .longest(input)
+                .map(|(end, i)| (end, self.value_bytes(i))),
         }
-
-        let mut state: usize = 0;
-        let mut last_match: Option<(usize, &'a [u8])> = None;
-
-        // Check if the root itself is terminal (empty-string key).
-        if self.base[state] < 0 {
-            let vi = (-self.base[state] - 1) as usize;
-            last_match = Some((0, self.value_bytes(vi)));
-        } else {
-            // Check null-byte child at root.
-            let null_child = self.base[state] as isize;
-            if null_child >= 0
-                && (null_child as usize) < self.base.len()
-                && self.check[null_child as usize] == state as u32
-                && self.base[null_child as usize] < 0
-            {
-                let vi = (-self.base[null_child as usize] - 1) as usize;
-                last_match = Some((0, self.value_bytes(vi)));
-            }
-        }
-
-        for (i, &byte) in input.iter().enumerate() {
-            // DATrie reserves byte 0x00 as the null-child terminal encoding
-            // for "internal terminal" states (Case 2 below: a stored key
-            // whose suffix is a proper prefix of another stored key). An
-            // input byte of 0x00 must never be consumed as a real
-            // transition, otherwise a user-supplied NUL could walk into a
-            // terminal slot and cause `last_match` to be overwritten with
-            // a semantically invalid longer match (a match length not
-            // corresponding to any actually-stored key).
-            //
-            // Callers that want to support arbitrary binary keys must
-            // escape 0x00 before insertion; the phrase/char tries used by
-            // pinyin only contain CJK UTF-8 keys which never include 0x00,
-            // so breaking at NUL is always correct for them. Preserve the
-            // last valid terminal (if any) by breaking before the NUL is
-            // consumed.
-            if byte == 0 {
-                break;
-            }
-            let next = self.base[state] as isize + byte as isize;
-            if next < 0 || next as usize >= self.base.len() {
-                break;
-            }
-            let next = next as usize;
-            if self.check[next] != state as u32 {
-                break;
-            }
-            state = next;
-
-            // Case 1: leaf terminal.
-            if self.base[state] < 0 {
-                let vi = (-self.base[state] - 1) as usize;
-                last_match = Some((i + 1, self.value_bytes(vi)));
-                break; // leaf -- no further transitions possible.
-            }
-
-            // Case 2: internal terminal via null-byte child.
-            let null_child = self.base[state] as isize;
-            if null_child >= 0
-                && (null_child as usize) < self.base.len()
-                && self.check[null_child as usize] == state as u32
-                && self.base[null_child as usize] < 0
-            {
-                let vi = (-self.base[null_child as usize] - 1) as usize;
-                last_match = Some((i + 1, self.value_bytes(vi)));
-            }
-        }
-
-        last_match
     }
 
     // -- Value access helpers -------------------------------------------------
@@ -348,13 +333,7 @@ impl<'a> DATrie<'a> {
         // Variable-length decoding is deferred to dict-specific
         // wrapper methods (get_string, get_phrase_pinyin, etc.)
         // which reinterpret the raw bytes.
-        let start = index * 4;
-        let end = start + 4;
-        if end <= self.vals.len() {
-            &self.vals[start..end]
-        } else {
-            &[]
-        }
+        self.vals.as_chunks::<4>().0.get(index).map_or(&[], |v| v)
     }
 
     /// Read a `u32` value at the given value index.
@@ -555,9 +534,22 @@ impl<'a> DATrie<'a> {
         }
     }
 
-    /// Number of states in the trie (length of base/check arrays).
+    /// Number of storage slots, including any unused transition slots.
     pub fn num_states(&self) -> usize {
-        self.base.len()
+        match &self.states {
+            States::Packed(cells) => cells.len(),
+            States::Legacy(legacy) => legacy.base.len(),
+        }
+    }
+
+    /// Storage and byte stride for trie matches. Values occupy the last
+    /// four bytes of each slot (the second word of a packed cell, or the
+    /// entire slot in the legacy value table).
+    pub(crate) fn value_storage(&self) -> (&'a [u8], usize) {
+        match self.states {
+            States::Packed(cells) => (cells.as_flattened(), CELL_SIZE),
+            States::Legacy(_) => (self.vals, 4),
+        }
     }
 
     /// Raw access to the value byte region (for dict-specific
@@ -566,6 +558,10 @@ impl<'a> DATrie<'a> {
         self.vals
     }
 }
+
+#[path = "nodes.rs"]
+mod nodes;
+use nodes::{Cell, Nodes};
 
 // -- CommonPrefixIter ---------------------------------------------------------
 
@@ -586,49 +582,24 @@ where
 {
     type Item = (usize, &'a [u8]);
 
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.done || self.pos >= self.input.len() {
-                return None;
-            }
-
-            let byte = self.input[self.pos];
-            let next = self.trie.base[self.state] as isize + byte as isize;
-            if next < 0 || next as usize >= self.trie.base.len() {
-                self.done = true;
-                return None;
-            }
-            let next = next as usize;
-            if self.trie.check[next] != self.state as u32 {
-                self.done = true;
-                return None;
-            }
-
-            self.state = next;
-            self.pos += 1;
-
-            // Case 1: leaf terminal (base < 0).
-            if self.trie.base[self.state] < 0 {
-                let vi = (-self.trie.base[self.state] - 1) as usize;
-                let val = self.trie.value_bytes(vi);
-                self.done = true; // leaf -- no further transitions.
-                return Some((self.pos, val));
-            }
-
-            // Case 2: internal terminal -- check for virtual null-byte child.
-            let null_child = self.trie.base[self.state] as isize; // base[state] + 0
-            if null_child >= 0
-                && (null_child as usize) < self.trie.base.len()
-                && self.trie.check[null_child as usize] == self.state as u32
-                && self.trie.base[null_child as usize] < 0
-            {
-                let vi = (-self.trie.base[null_child as usize] - 1) as usize;
-                let val = self.trie.value_bytes(vi);
-                // Do NOT set done -- there may be longer prefixes.
-                return Some((self.pos, val));
-            }
-
-            // Not a terminal at this position -- continue to next byte.
+        match &self.trie.states {
+            States::Packed(cells) => Nodes(cells).next(self),
+            States::Legacy(legacy) => {
+                if self.done {
+                    return None;
+                }
+                let Some((next, end, index)) = legacy.next_legacy(self.state, self.pos, self.input)
+                else {
+                    self.done = true;
+                    return None;
+                };
+                self.state = next;
+                self.pos = end;
+                self.done = legacy.base[next] < 0;
+                Some((end, self.trie.value_bytes(index)))
+            },
         }
     }
 }
@@ -808,7 +779,7 @@ mod tests {
 
         // Header (16 bytes)
         blob.extend_from_slice(&MAGIC.to_le_bytes());
-        blob.extend_from_slice(&VERSION.to_le_bytes());
+        blob.extend_from_slice(&1u16.to_le_bytes());
         blob.extend_from_slice(&0u16.to_le_bytes()); // flags
         blob.extend_from_slice(&num_states.to_le_bytes());
         blob.extend_from_slice(&num_values.to_le_bytes());
@@ -887,6 +858,21 @@ mod tests {
             matches[0].1[3],
         ]);
         assert_eq!(num, 42);
+    }
+
+    #[test]
+    fn byte_walk_can_end_inside_a_character() {
+        use crate::trie::build::{build_datrie, serialize_trie};
+
+        let entries = [(vec![0xe4], vec![1]), ("中".as_bytes().to_vec(), vec![2])];
+        let blob = serialize_trie(&build_datrie(&entries));
+        let trie = DATrie::from_bytes(&blob).unwrap();
+        let lengths: Vec<_> = trie
+            .common_prefix_iter("中".as_bytes())
+            .map(|m| m.0)
+            .collect();
+        assert_eq!(lengths, [1, 3]);
+        assert_eq!(trie.longest_prefix_match(&[0xe4, 0x80]).unwrap().0, 1);
     }
 
     // -- get_value ------------------------------------------------------------

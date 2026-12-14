@@ -16,254 +16,17 @@ use std::path::{Path, PathBuf};
 // build.rs and the test stub; not every site calls every helper.
 include!("build/blobs.rs");
 
-// ============================================================================
-// Self-contained trie builder (copied from src/trie/build.rs)
-//
-// We cannot `include!("src/trie/build.rs")` because it uses `use super::*`
-// paths that don't resolve in a build-script context. The binary format
-// constants MUST match those in `src/trie/lookup.rs`.
-// ============================================================================
-
-const MAGIC: u32 = 0x4A44_4F55;
-const VERSION: u16 = 1;
-const HEADER_SIZE: usize = 16;
-const FREE: u32 = u32::MAX;
-
-struct TrieData {
-    base: Vec<i32>,
-    check: Vec<u32>,
-    values: Vec<u8>,
-    num_values: u32,
-}
-
-/// Build-time state with a circular doubly-linked free list for
-/// efficient base-offset allocation.
-///
-/// Free slots are threaded through `fl_next` / `fl_prev`. Index 0
-/// is a sentinel (never a real free slot). `fl_next[0]` is the head
-/// (first free slot), `fl_prev[0]` is the tail (last free slot).
-struct TrieBuilder {
-    base: Vec<i32>,
-    check: Vec<u32>,
-    values: Vec<u8>,
-    num_values: u32,
-    fl_next: Vec<usize>,
-    fl_prev: Vec<usize>,
-}
-
-impl TrieBuilder {
-    fn new() -> Self {
-        Self {
-            base: vec![0i32; 1],
-            check: vec![0u32; 1], // root check = 0 (occupied)
-            values: Vec::new(),
-            num_values: 0,
-            fl_next: vec![0; 1],
-            fl_prev: vec![0; 1],
-        }
-    }
-
-    fn grow(&mut self, min_len: usize) {
-        let old_len = self.base.len();
-        if old_len >= min_len {
-            return;
-        }
-        let new_len = min_len.max(old_len * 2).max(512);
-        self.base.resize(new_len, 0);
-        self.check.resize(new_len, FREE);
-        self.fl_next.resize(new_len, 0);
-        self.fl_prev.resize(new_len, 0);
-
-        let tail = self.fl_prev[0];
-        let mut prev = tail;
-        for i in old_len..new_len {
-            self.fl_prev[i] = prev;
-            self.fl_next[prev] = i;
-            prev = i;
-        }
-        self.fl_next[new_len - 1] = 0;
-        self.fl_prev[0] = new_len - 1;
-    }
-
-    fn claim(&mut self, i: usize) {
-        debug_assert!(self.check[i] == FREE, "slot {} already occupied", i);
-        let nx = self.fl_next[i];
-        let pv = self.fl_prev[i];
-        self.fl_next[pv] = nx;
-        self.fl_prev[nx] = pv;
-    }
-
-    fn find_base(&mut self, children: &[u8]) -> i32 {
-        debug_assert!(!children.is_empty());
-        let c0 = children[0] as usize;
-        let max_child = *children.iter().max().unwrap() as usize;
-
-        let mut pos = self.fl_next[0];
-        while pos != 0 {
-            if pos >= c0 {
-                let b = pos - c0;
-                if b == 0 {
-                    pos = self.fl_next[pos];
-                    continue;
-                }
-                let needed = b + max_child + 1;
-                if needed > self.base.len() {
-                    self.grow(needed);
-                }
-                let ok = children.iter().all(|&c| {
-                    let slot = b + c as usize;
-                    self.check[slot] == FREE
-                });
-                if ok {
-                    return b as i32;
-                }
-            }
-            pos = self.fl_next[pos];
-        }
-
-        let b = self.base.len().max(1);
-        self.grow(b + max_child + 1);
-        b as i32
-    }
-
-    fn alloc_value(&mut self, value: &[u8]) -> u32 {
-        let idx = self.num_values;
-        self.num_values += 1;
-        let mut buf = [0u8; 4];
-        let copy_len = value.len().min(4);
-        buf[..copy_len].copy_from_slice(&value[..copy_len]);
-        self.values.extend_from_slice(&buf);
-        idx
-    }
-
-    fn into_trie_data(self) -> TrieData {
-        let mut td = TrieData {
-            base: self.base,
-            check: self.check,
-            values: self.values,
-            num_values: self.num_values,
-        };
-        let last = td.check.iter().rposition(|&c| c != FREE).unwrap_or(0);
-        td.base.truncate(last + 1);
-        td.check.truncate(last + 1);
-        td
-    }
-}
-
-fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
-    if entries.is_empty() {
-        return TrieData {
-            base: Vec::new(),
-            check: Vec::new(),
-            values: Vec::new(),
-            num_values: 0,
-        };
-    }
-
-    let mut builder = TrieBuilder::new();
-    insert_range(&mut builder, entries, 0, 0);
-    builder.into_trie_data()
-}
-
-fn serialize_trie(trie: &TrieData) -> Vec<u8> {
-    let num_states = trie.base.len() as u32;
-    let header_and_arrays = HEADER_SIZE + (num_states as usize) * 4 * 2;
-    let total = header_and_arrays + trie.values.len();
-    let mut buf = Vec::with_capacity(total);
-
-    buf.extend_from_slice(&MAGIC.to_le_bytes());
-    buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&num_states.to_le_bytes());
-    buf.extend_from_slice(&trie.num_values.to_le_bytes());
-
-    for &b in &trie.base {
-        buf.extend_from_slice(&b.to_le_bytes());
-    }
-    for &c in &trie.check {
-        buf.extend_from_slice(&c.to_le_bytes());
-    }
-    buf.extend_from_slice(&trie.values);
-
-    buf
-}
-
-fn insert_range(
-    builder: &mut TrieBuilder,
-    entries: &[(Vec<u8>, Vec<u8>)],
-    state: usize,
-    depth: usize,
-) {
-    let terminal_value: Option<&[u8]> = entries
-        .iter()
-        .find(|(k, _)| k.len() == depth)
-        .map(|(_, v)| v.as_slice());
-
-    let mut child_groups: Vec<(u8, Vec<usize>)> = Vec::new();
-    for (i, (k, _)) in entries.iter().enumerate() {
-        if k.len() <= depth {
-            continue;
-        }
-        let byte = k[depth];
-        if let Some(last) = child_groups.last_mut()
-            && last.0 == byte
-        {
-            last.1.push(i);
-            continue;
-        }
-        child_groups.push((byte, vec![i]));
-    }
-
-    let has_children = !child_groups.is_empty();
-
-    if let Some(tv) = terminal_value
-        && !has_children
-    {
-        let vi = builder.alloc_value(tv);
-        builder.base[state] = -(vi as i32 + 1);
-        return;
-    }
-
-    if !has_children {
-        return;
-    }
-
-    let mut children_bytes: Vec<u8> = Vec::with_capacity(child_groups.len() + 1);
-    let is_internal_terminal = terminal_value.is_some();
-    if is_internal_terminal {
-        children_bytes.push(0);
-    }
-    for &(byte, _) in &child_groups {
-        children_bytes.push(byte);
-    }
-
-    let b = builder.find_base(&children_bytes);
-    builder.base[state] = b;
-
-    let max_slot = b as usize + *children_bytes.iter().max().unwrap() as usize + 1;
-    builder.grow(max_slot);
-
-    if is_internal_terminal {
-        let null_slot = b as usize;
-        builder.claim(null_slot);
-        let vi = builder.alloc_value(terminal_value.unwrap());
-        builder.check[null_slot] = state as u32;
-        builder.base[null_slot] = -(vi as i32 + 1);
-    }
-
-    for &(byte, _) in &child_groups {
-        let child_state = b as usize + byte as usize;
-        builder.claim(child_state);
-        builder.check[child_state] = state as u32;
-    }
-
-    for (byte, indices) in &child_groups {
-        let child_state = b as usize + *byte as usize;
-        let sub_entries: Vec<(Vec<u8>, Vec<u8>)> =
-            indices.iter().map(|&i| entries[i].clone()).collect();
-        insert_range(builder, &sub_entries, child_state, depth + 1);
-    }
-}
+// Both entry points build exactly the same versioned representation.
+#[path = "src/trie/build.rs"]
+mod build;
+#[path = "src/trie/format.rs"]
+mod format;
+// Reuse the production reader for the build-time round trip.
+#[allow(dead_code)]
+#[path = "src/trie/lookup.rs"]
+mod lookup;
+use build::{build_datrie, serialize_trie};
+use format::{HEADER_SIZE, MAGIC};
 
 // ============================================================================
 // Constants matching dict/mod.rs
@@ -282,6 +45,36 @@ const PHRASE_FLAG: u32 = 0x8000_0000;
 fn data_dir() -> PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     Path::new(&manifest_dir).join("../../data")
+}
+
+/// Serialize a baked dictionary and verify every distinct key with the
+/// runtime reader. Pinyin values are offsets into a payload appended to
+/// the four-byte value table. The other dictionaries need no relocation.
+fn bake_trie(entries: &[(Vec<u8>, Vec<u8>)], payload: Option<&[u8]>) -> Vec<u8> {
+    let mut trie = build_datrie(entries);
+    let mut offset_base = 0;
+    if let Some(bytes) = payload {
+        offset_base = trie.num_values * 4;
+        for slot in trie.values.as_chunks_mut::<4>().0 {
+            *slot = (u32::from_le_bytes(*slot) + offset_base).to_le_bytes();
+        }
+        trie.values.extend_from_slice(bytes);
+    }
+
+    let blob = serialize_trie(&trie);
+    let reader = lookup::DATrie::from_bytes(&blob).expect("invalid serialized trie");
+    // Sorted duplicates use the first value, just as in build_datrie.
+    for group in entries.chunk_by(|a, b| a.0 == b.0) {
+        let (key, value) = &group[0];
+        let expected = u32::from_le_bytes(value.as_slice().try_into().unwrap()) + offset_base;
+        assert_eq!(
+            reader.exact_match(key),
+            Some(expected.to_le_bytes().as_slice()),
+            "trie round trip failed for {:?}",
+            String::from_utf8_lossy(key),
+        );
+    }
+    blob
 }
 
 // -- Segmentation trie -------------------------------------------------------
@@ -317,8 +110,7 @@ fn build_seg_trie(data_path: &Path) -> SegResult {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let max_key_bytes = entries.iter().map(|e| e.0.len()).max().unwrap_or(0);
 
-    let trie = build_datrie(&entries);
-    let trie_bytes = serialize_trie(&trie);
+    let trie_bytes = bake_trie(&entries, None);
 
     SegResult {
         trie_bytes,
@@ -423,8 +215,7 @@ fn build_convert(data_path: &Path, prefix: &str) -> ConvertResult {
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let trie = build_datrie(&entries);
-    let phrase_trie_bytes = serialize_trie(&trie);
+    let phrase_trie_bytes = bake_trie(&entries, None);
 
     ConvertResult {
         char_table: char_table_bytes,
@@ -537,31 +328,7 @@ fn build_pinyin_chars(data_path: &Path, syllable_map: &HashMap<String, u16>) -> 
 
     trie_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Build the char trie with phrase data embedded in the trie's value region.
-    // DATrie::get_phrase_pinyin reads from self.vals, so the phrase data must
-    // be appended after the normal 4-byte value slots.
-    let mut trie_data = build_datrie(&trie_entries);
-
-    // The trie values region already has num_values * 4 bytes of offset values.
-    // We need to adjust each offset by adding num_values * 4 (the size of the
-    // offset table that precedes the actual data in vals).
-    let offset_base = trie_data.num_values * 4;
-    // Fix up the stored offsets.
-    for i in 0..trie_data.num_values as usize {
-        let start = i * 4;
-        let old_offset = u32::from_le_bytes([
-            trie_data.values[start],
-            trie_data.values[start + 1],
-            trie_data.values[start + 2],
-            trie_data.values[start + 3],
-        ]);
-        let new_offset = old_offset + offset_base;
-        trie_data.values[start..start + 4].copy_from_slice(&new_offset.to_le_bytes());
-    }
-    // Append phrase_data to the values region.
-    trie_data.values.extend_from_slice(&phrase_data);
-
-    let char_trie_bytes = serialize_trie(&trie_data);
+    let char_trie_bytes = bake_trie(&trie_entries, Some(&phrase_data));
 
     // Serialize flat table as LE bytes.
     let mut char_table_bytes = Vec::with_capacity(CJK_TABLE_LEN * 2);
@@ -674,23 +441,7 @@ fn build_pinyin_phrases(
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Same approach as pinyin chars: embed phrase_data in trie's vals region.
-    let mut trie_data = build_datrie(&entries);
-    let offset_base = trie_data.num_values * 4;
-    for i in 0..trie_data.num_values as usize {
-        let start = i * 4;
-        let old_offset = u32::from_le_bytes([
-            trie_data.values[start],
-            trie_data.values[start + 1],
-            trie_data.values[start + 2],
-            trie_data.values[start + 3],
-        ]);
-        let new_offset = old_offset + offset_base;
-        trie_data.values[start..start + 4].copy_from_slice(&new_offset.to_le_bytes());
-    }
-    trie_data.values.extend_from_slice(&phrase_data);
-
-    let phrase_trie_bytes = serialize_trie(&trie_data);
+    let phrase_trie_bytes = bake_trie(&entries, Some(&phrase_data));
 
     PinyinPhrasesResult {
         phrase_trie_bytes,
@@ -2009,6 +1760,10 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/trie/build.rs");
+    println!("cargo:rerun-if-changed=src/trie/format.rs");
+    println!("cargo:rerun-if-changed=src/trie/lookup.rs");
+    println!("cargo:rerun-if-changed=src/trie/nodes.rs");
 
     // Load syllables first (needed by pinyin builders).
     let (syllables, syllable_map) = load_syllables(&data_path);

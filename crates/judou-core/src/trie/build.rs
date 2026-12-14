@@ -3,7 +3,7 @@
 //! Double-array trie builder and serializer.
 //!
 //! This module provides build-time code that compiles sorted `(key, value)`
-//! byte pairs into a compact double-array trie binary format. The resulting
+//! byte pairs into a packed trie via a double-array intermediate. The resulting
 //! binary can be loaded zero-copy by [`super::lookup::DATrie::from_bytes`].
 //!
 //! # Round-trip invariant
@@ -11,7 +11,7 @@
 //! `build_datrie -> serialize_trie -> DATrie::from_bytes -> lookup` must
 //! always produce correct results.
 
-use super::lookup::{HEADER_SIZE, MAGIC, VERSION};
+use super::format::*;
 
 /// Sentinel value for unused `check` slots.
 const FREE: u32 = u32::MAX;
@@ -165,15 +165,14 @@ impl TrieBuilder {
 
 /// Build a double-array trie from sorted `(key, value)` pairs.
 ///
+/// Entries must be in nondecreasing lexicographic order by key bytes.
+/// This keeps a prefix before its extensions and equal prefixes contiguous.
 /// Each key is a byte sequence (typically UTF-8 text) and each value is
 /// a byte sequence that will be stored in the value region. Values are
-/// padded or truncated to exactly 4 bytes to match the fixed-size layout
-/// expected by [`super::lookup::DATrie::value_bytes`].
-///
-/// # Panics
-///
-/// Panics if duplicate keys are present.
+/// padded or truncated to exactly 4 bytes. For duplicate keys the first
+/// value wins. Byte zero is reserved for internal terminal values.
 pub fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
+    debug_assert!(entries.iter().is_sorted_by_key(|(key, _)| key));
     if entries.is_empty() {
         return TrieData {
             base: Vec::new(),
@@ -188,45 +187,207 @@ pub fn build_datrie(entries: &[(Vec<u8>, Vec<u8>)]) -> TrieData {
     builder.into_trie_data()
 }
 
-/// Serialize a [`TrieData`] into the binary format expected by
+/// Serialize a [`TrieData`] into the packed format read by
 /// [`super::lookup::DATrie::from_bytes`].
 ///
-/// # Binary layout
+/// Pack at serialization time so users of the byte builder can still
+/// patch value offsets and append dictionary-specific data. In particular,
+/// the pinyin tables adjust every offset after assigning value indices.
 ///
-/// ```text
-/// [magic: u32][version: u16][flags: u16]    (8 bytes)
-/// [num_states: u32][num_values: u32]         (8 bytes)
-/// [base: [i32; num_states]]                  (4 * num_states)
-/// [check: [u32; num_states]]                 (4 * num_states)
-/// [values: [u8; ...]]                        (remaining)
-/// ```
+/// If a caller has truncated the value table, write version 1 so a match
+/// with a missing value still returns an empty slice. Every version 2
+/// terminal must contain a complete four-byte value.
 pub fn serialize_trie(trie: &TrieData) -> Vec<u8> {
-    let num_states = trie.base.len() as u32;
-    let header_and_arrays = HEADER_SIZE + (num_states as usize) * 4 * 2;
-    let total = header_and_arrays + trie.values.len();
-    let mut buf = Vec::with_capacity(total);
-
-    // Header.
+    let mut pack = Pack::new(trie);
+    if !trie.base.is_empty() {
+        pack.cells.push([0; 2]);
+        if pack.emit(0, 0).is_none() {
+            return legacy_blob(trie);
+        }
+    }
+    let mut buf =
+        Vec::with_capacity(HEADER_SIZE + pack.cells.len() * CELL_SIZE + trie.values.len());
     buf.extend_from_slice(&MAGIC.to_le_bytes());
     buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes()); // flags (reserved)
-    buf.extend_from_slice(&num_states.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&u32::try_from(pack.cells.len()).unwrap().to_le_bytes());
     buf.extend_from_slice(&trie.num_values.to_le_bytes());
-
-    // Base array.
-    for &b in &trie.base {
-        buf.extend_from_slice(&b.to_le_bytes());
+    for cell in pack.cells {
+        for word in cell {
+            buf.extend_from_slice(&word.to_le_bytes());
+        }
     }
-
-    // Check array.
-    for &c in &trie.check {
-        buf.extend_from_slice(&c.to_le_bytes());
-    }
-
-    // Values.
     buf.extend_from_slice(&trie.values);
-
     buf
+}
+
+/// Write the original format directly from the public byte builder.
+fn legacy_blob(trie: &TrieData) -> Vec<u8> {
+    let mut blob = MAGIC.to_le_bytes().to_vec();
+    blob.extend_from_slice(&1u16.to_le_bytes());
+    blob.extend_from_slice(&0u16.to_le_bytes());
+    blob.extend_from_slice(&(trie.base.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&trie.num_values.to_le_bytes());
+    for &base in &trie.base {
+        blob.extend_from_slice(&base.to_le_bytes());
+    }
+    for &check in &trie.check {
+        blob.extend_from_slice(&check.to_le_bytes());
+    }
+    blob.extend_from_slice(&trie.values);
+    blob
+}
+
+struct Pack<'a> {
+    trie: &'a TrieData,
+    offsets: Vec<usize>,
+    edges: Vec<u8>,
+    cells: Vec<[u32; 2]>,
+}
+
+impl<'a> Pack<'a> {
+    fn new(trie: &'a TrieData) -> Self {
+        // Gather each state's occupied child bytes contiguously. Avoid
+        // allocating a Vec for every intermediate byte of every key.
+        let mut offsets = vec![0; trie.base.len() + 1];
+        let occupied = || {
+            trie.check
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|&(_, &parent)| parent != FREE)
+        };
+        for (_, &parent) in occupied() {
+            offsets[parent as usize] += 1;
+        }
+        let mut count = 0;
+        for offset in &mut offsets {
+            count += *offset;
+            *offset = count;
+        }
+        let mut edges = vec![0; count];
+        // Fill backwards to turn end offsets into starts and retain
+        // ascending byte order, including the virtual NUL child first.
+        for (child, &parent) in occupied().rev() {
+            let parent = parent as usize;
+            offsets[parent] -= 1;
+            edges[offsets[parent]] = (child - trie.base[parent] as usize) as u8;
+        }
+        Self {
+            trie,
+            offsets,
+            edges,
+            cells: Vec::new(),
+        }
+    }
+
+    fn row(&self, state: usize) -> &[u8] {
+        &self.edges[self.offsets[state]..self.offsets[state + 1]]
+    }
+
+    fn children(&self, state: usize) -> impl Iterator<Item = (u8, usize)> + '_ {
+        self.row(state)
+            .iter()
+            .map(move |&byte| (byte, self.trie.base[state] as usize + byte as usize))
+    }
+
+    // Fold three-byte paths only when *every* such path in this row
+    // is complete. A binary key may end midway (leaf or NUL child),
+    // or have an arbitrary byte instead of a continuation.
+    fn labels(&self, state: usize) -> Option<Vec<(u32, usize)>> {
+        let mut row = Vec::new();
+        for (a, child) in self.children(state) {
+            if !(0xe4..=0xe9).contains(&a) {
+                row.push((a as u32, child));
+                continue;
+            }
+            if self.row(child).is_empty() {
+                return None;
+            }
+            for (b, middle) in self.children(child) {
+                if b & 0xc0 != 0x80 || self.row(middle).is_empty() {
+                    return None;
+                }
+                for (c, end) in self.children(middle) {
+                    if c & 0xc0 != 0x80 {
+                        return None;
+                    }
+                    row.push((cjk_label(a, b, c), end));
+                }
+            }
+        }
+        Some(row)
+    }
+
+    fn value(&self, leaf: i32) -> Option<u32> {
+        let bytes = self.trie.values.as_chunks::<4>().0.get(!leaf as usize)?;
+        Some(u32::from_le_bytes(*bytes))
+    }
+
+    // A missing four-byte value cannot be encoded inline.
+    fn emit(&mut self, state: usize, slot: usize) -> Option<()> {
+        let base = self.trie.base[state];
+        if base < 0 {
+            self.cells[slot][0] |= LEAF | TERMINAL;
+            self.cells[slot][1] = self.value(base)?;
+            return Some(());
+        }
+
+        let mut row = self.labels(state).unwrap_or_else(|| {
+            self.cells[slot][0] |= BYTE;
+            self.children(state)
+                .map(|(label, id)| (label as u32, id))
+                .collect()
+        });
+        // A v1 virtual NUL child holds an internal terminal's value.
+        // Move it immediately before the child table so label zero need
+        // not participate in collisions, but remains reachable by exact
+        // and common-prefix lookups. Longest-prefix stops before NUL.
+        if self.row(state).first() == Some(&0) && self.trie.base[base as usize] < 0 {
+            row.remove(0);
+            self.cells[slot][0] |= TERMINAL;
+            self.cells
+                .push([LEAF | TERMINAL, self.value(self.trie.base[base as usize])?]);
+        }
+        // At 1024 children use a direct table for the entire alphabet.
+        // Otherwise leave space for collisions, with one cell for a
+        // single child. No two rows share a slot.
+        let width = if row.len() >= 1024 {
+            LABEL_COUNT
+        } else {
+            (row.len() + row.len() / 2).next_power_of_two()
+        };
+        debug_assert!(width >= row.len() && width <= LABEL_COUNT);
+        debug_assert!(width == LABEL_COUNT || width.is_power_of_two());
+        let shift = 16 - width.next_power_of_two().trailing_zeros();
+        debug_assert!(shift <= 16);
+        let meta = shift << SHIFT;
+        let start = self.cells.len();
+        self.cells[slot][0] |= meta;
+        self.cells[slot][1] = u32::try_from(start).unwrap();
+        self.cells.resize(start + width, [FREE_LABEL, 0]);
+        // Claim all siblings before recursion. Reuse the label column to
+        // remember each child's final slot after resolving collisions.
+        for (label, _) in &mut row {
+            debug_assert!(*label < FREE_LABEL && (*label as usize) < LABEL_COUNT);
+            let offset = bucket(*label, meta);
+            debug_assert!(offset < width);
+            let mut idx = start + offset;
+            while self.cells[idx][0] != FREE_LABEL {
+                self.cells[idx][0] |= MORE;
+                idx += 1;
+                if idx == self.cells.len() {
+                    self.cells.push([FREE_LABEL, 0]);
+                }
+            }
+            self.cells[idx][0] = *label;
+            *label = u32::try_from(idx).unwrap();
+        }
+        for (idx, child) in row {
+            self.emit(child, idx as usize)?;
+        }
+        Some(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -243,90 +404,37 @@ fn insert_range(
     state: usize,
     depth: usize,
 ) {
-    // Separate terminal entries (key exhausted at this depth) from non-terminals.
-    let terminal_value: Option<&[u8]> = entries
+    // Sorted entries with a shared prefix form a contiguous subslice.
+    // Keep the first duplicate, as in the original byte builder.
+    let split = entries.partition_point(|(key, _)| key.len() == depth);
+    let (terminals, longer) = entries.split_at(split);
+    let terminal = terminals.first().map(|(_, v)| builder.alloc_value(v));
+    if longer.is_empty() {
+        builder.base[state] = !(terminal.unwrap() as i32);
+        return;
+    }
+
+    let groups = || longer.chunk_by(|a, b| a.0[depth] == b.0[depth]);
+    let children: Vec<u8> = terminal
         .iter()
-        .find(|(k, _)| k.len() == depth)
-        .map(|(_, v)| v.as_slice());
+        .map(|_| 0)
+        .chain(groups().map(|group| group[0].0[depth]))
+        .collect();
+    let base = builder.find_base(&children);
+    builder.base[state] = base;
+    let base = base as usize;
 
-    // Collect child groups: entries grouped by their byte at `depth`.
-    // Only entries with key.len() > depth contribute children.
-    let mut child_groups: Vec<(u8, Vec<usize>)> = Vec::new();
-    for (i, (k, _)) in entries.iter().enumerate() {
-        if k.len() <= depth {
-            continue;
-        }
-        let byte = k[depth];
-        if let Some(last) = child_groups.last_mut()
-            && last.0 == byte
-        {
-            last.1.push(i);
-            continue;
-        }
-        child_groups.push((byte, vec![i]));
+    // Claim every sibling before recursion can reuse its slot.
+    for byte in children {
+        let slot = base + byte as usize;
+        builder.claim(slot);
+        builder.check[slot] = state as u32;
     }
-
-    let has_children = !child_groups.is_empty();
-
-    if let Some(tv) = terminal_value
-        && !has_children
-    {
-        // Leaf terminal: no children, just store the value.
-        let vi = builder.alloc_value(tv);
-        builder.base[state] = -(vi as i32 + 1);
-        return;
+    if let Some(index) = terminal {
+        builder.base[base] = !(index as i32);
     }
-
-    if !has_children {
-        // No terminal, no children — should not happen with valid input.
-        return;
-    }
-
-    // Build the list of child bytes. If this state is also terminal,
-    // include the virtual null-byte child (byte 0) for the terminal value.
-    let mut children_bytes: Vec<u8> = Vec::with_capacity(child_groups.len() + 1);
-    let is_internal_terminal = terminal_value.is_some();
-    if is_internal_terminal {
-        children_bytes.push(0);
-    }
-    for &(byte, _) in &child_groups {
-        children_bytes.push(byte);
-    }
-
-    // Find a base offset where all children slots are free.
-    let b = builder.find_base(&children_bytes);
-    builder.base[state] = b;
-
-    // Ensure arrays are big enough for all children.
-    let max_slot = b as usize + *children_bytes.iter().max().unwrap() as usize + 1;
-    builder.grow(max_slot);
-
-    // Claim all children slots from the free list and mark them as
-    // occupied BEFORE recursing, so recursive find_base calls don't
-    // steal sibling slots.
-    if is_internal_terminal {
-        let null_slot = b as usize; // b + 0
-        builder.claim(null_slot);
-        let vi = builder.alloc_value(terminal_value.unwrap());
-        builder.check[null_slot] = state as u32;
-        builder.base[null_slot] = -(vi as i32 + 1);
-    }
-
-    for &(byte, _) in &child_groups {
-        let child_state = b as usize + byte as usize;
-        builder.claim(child_state);
-        builder.check[child_state] = state as u32;
-    }
-
-    // Now recurse into each child group.
-    for (byte, indices) in &child_groups {
-        let child_state = b as usize + *byte as usize;
-
-        // Collect the sub-entries for this child.
-        let sub_entries: Vec<(Vec<u8>, Vec<u8>)> =
-            indices.iter().map(|&i| entries[i].clone()).collect();
-
-        insert_range(builder, &sub_entries, child_state, depth + 1);
+    for group in groups() {
+        insert_range(builder, group, base + group[0].0[depth] as usize, depth + 1);
     }
 }
 
@@ -348,6 +456,97 @@ mod tests {
     fn round_trip(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
         let trie = build_datrie(entries);
         serialize_trie(&trie)
+    }
+
+    #[test]
+    fn packed_matches_legacy_on_binary_and_text_prefixes() {
+        let mut keys = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"b\0z".to_vec(),
+            vec![b'c', 0xe4],
+            vec![b'c', 0xe4, 0xb8],
+            "c中".as_bytes().to_vec(),
+            "é𠀀".as_bytes().to_vec(),
+            "中国".as_bytes().to_vec(),
+            "中国人".as_bytes().to_vec(),
+            "中国人😀".as_bytes().to_vec(),
+        ];
+        // All these labels collide at the last bucket under 'x'. Some
+        // of the displaced siblings also have their own child tables.
+        for i in 0..8 {
+            let ch = char::from_u32(0x4e0f + 16 * i).unwrap();
+            keys.push(format!("x{ch}").into_bytes());
+            keys.push(format!("x{ch}字").into_bytes());
+        }
+        keys.sort();
+        let entries: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.clone(), val_u32(u32::MAX - i as u32)))
+            .collect();
+        let mut data = build_datrie(&entries);
+        data.values.extend_from_slice(b"extra");
+        let old = legacy_blob(&data);
+        let new = serialize_trie(&data);
+        assert_eq!(new, serialize_trie(&data));
+        let legacy = DATrie::from_bytes(&old).unwrap();
+        let packed = DATrie::from_bytes(&new).unwrap();
+        assert_eq!(legacy.vals(), packed.vals());
+        for key in keys {
+            for end in 0..=key.len() {
+                for suffix in [b"".as_slice(), b"\0", b"\x80", b"\xe4\x38\xad", b"!"] {
+                    let query = [&key[..end], suffix].concat();
+                    assert_eq!(
+                        packed.exact_match(&query),
+                        legacy.exact_match(&query),
+                        "{query:?}"
+                    );
+                    assert_eq!(
+                        packed.longest_prefix_match(&query),
+                        legacy.longest_prefix_match(&query),
+                        "{query:?}"
+                    );
+                    assert!(
+                        packed
+                            .common_prefix_iter(&query)
+                            .eq(legacy.common_prefix_iter(&query)),
+                        "{query:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_root_covers_both_ends_of_folded_range() {
+        let mut entries: Vec<_> = (0x4000..0x4400)
+            .chain([0x9fff])
+            .map(|cp| {
+                (
+                    char::from_u32(cp).unwrap().to_string().into_bytes(),
+                    val_u32(cp),
+                )
+            })
+            .collect();
+        entries.push(("𠀀".as_bytes().to_vec(), val_u32(0x20000)));
+        entries.insert(0, (b"ab".to_vec(), val_u32(1)));
+        let blob = round_trip(&entries);
+        let trie = DATrie::from_bytes(&blob).unwrap();
+        for (key, value) in entries {
+            assert_eq!(trie.exact_match(&key), Some(value.as_slice()));
+            assert!(
+                trie.common_prefix_iter(&key)
+                    .eq([(key.len(), value.as_slice())])
+            );
+        }
+        for miss in [b"xab".as_slice(), b"\xe4", b"\xe4ab", "字".as_bytes()] {
+            let mut iter = trie.common_prefix_iter(miss);
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
+        }
+        assert!(trie.exact_match("字".as_bytes()).is_none());
     }
 
     // -- Build tests ----------------------------------------------------------
@@ -413,13 +612,37 @@ mod tests {
     }
 
     #[test]
+    fn truncated_values_preserve_empty_matches() {
+        let entries = [(b"a".to_vec(), val_u32(1)), (b"ab".to_vec(), val_u32(2))];
+        for len in 0..8 {
+            let mut data = build_datrie(&entries);
+            data.values.truncate(len);
+            let blob = serialize_trie(&data);
+            let trie = DATrie::from_bytes(&blob).unwrap();
+            let first = data.values.get(..4).unwrap_or_default();
+            assert_eq!(trie.vals(), data.values);
+            assert_eq!(trie.exact_match(b"a"), Some(first));
+            assert_eq!(trie.exact_match(b"ab"), Some(&[][..]));
+            assert_eq!(trie.longest_prefix_match(b"abc"), Some((2, &[][..])));
+            assert!(
+                trie.common_prefix_iter(b"abc")
+                    .eq([(1, first), (2, &[][..])])
+            );
+        }
+    }
+
+    #[test]
     fn serialize_header_counts() {
         let entries = vec![(b"a".to_vec(), val_u32(1)), (b"b".to_vec(), val_u32(2))];
         let trie = build_datrie(&entries);
         let blob = serialize_trie(&trie);
 
-        let num_states = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
-        assert_eq!(num_states, trie.base.len() as u32);
+        let num_states = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
+        assert_eq!(num_states, DATrie::from_bytes(&blob).unwrap().num_states());
+        assert_eq!(
+            blob.len(),
+            HEADER_SIZE + CELL_SIZE * num_states + trie.values.len()
+        );
 
         let num_values = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
         assert_eq!(num_values, trie.num_values);
