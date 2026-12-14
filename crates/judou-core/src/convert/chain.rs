@@ -8,13 +8,11 @@
 
 use crate::trie::DATrie;
 
-use super::{CJK_BASE, CJK_LIMIT, IDENTITY, is_phrase_dependent, phrase_fallback_cp};
+use super::Tables;
 
 /// A single conversion step: flat table + phrase trie + string table.
 pub struct ConvertStep<'a> {
-    flat_table: &'a [u32; 0x5200],
-    phrase_trie: &'a DATrie<'static>,
-    string_table: &'a [u8],
+    tables: Tables<'a>,
 }
 
 impl<'a> ConvertStep<'a> {
@@ -24,89 +22,16 @@ impl<'a> ConvertStep<'a> {
         phrase_trie: &'a DATrie<'static>,
         string_table: &'a [u8],
     ) -> Self {
-        Self {
-            flat_table,
-            phrase_trie,
-            string_table,
-        }
+        Self::from_tables(Tables::new(flat_table, phrase_trie, string_table))
+    }
+
+    pub(super) fn from_tables(tables: Tables<'a>) -> Self {
+        Self { tables }
     }
 
     /// Run this step: read from `input`, write into `output`.
     fn apply(&self, input: &str, output: &mut String) {
-        let bytes = input.as_bytes();
-        let len = bytes.len();
-        let mut pos: usize = 0;
-
-        output.reserve(input.len());
-
-        while pos < len {
-            // --- ASCII fast lane ---
-            let skip = crate::simd::ascii_skip(&bytes[pos..]);
-            if skip > 0 {
-                output.push_str(&input[pos..pos + skip]);
-                pos += skip;
-                continue;
-            }
-
-            // --- Decode one UTF-8 character ---
-            let ch = match input[pos..].chars().next() {
-                Some(c) => c,
-                None => break,
-            };
-            let ch_len = ch.len_utf8();
-            let cp = ch as u32;
-
-            // --- CJK flat-table lookup ---
-            if (CJK_BASE..CJK_LIMIT).contains(&cp) {
-                let idx = (cp - CJK_BASE) as usize;
-                let mapped = self.flat_table[idx];
-
-                if mapped == IDENTITY {
-                    output.push(ch);
-                } else if is_phrase_dependent(mapped) {
-                    let fb_cp = phrase_fallback_cp(mapped);
-                    let fallback = if fb_cp != 0 {
-                        unsafe { char::from_u32_unchecked(fb_cp) }
-                    } else {
-                        ch
-                    };
-                    let consumed = self.resolve_phrase(input, pos, fallback, output);
-                    pos += consumed;
-                    continue;
-                } else {
-                    match char::from_u32(mapped) {
-                        Some(replacement) => output.push(replacement),
-                        None => output.push(ch),
-                    }
-                }
-            } else {
-                output.push(ch);
-            }
-
-            pos += ch_len;
-        }
-    }
-
-    /// Attempt phrase-level trie match starting at `byte_pos`.
-    fn resolve_phrase(
-        &self,
-        input: &str,
-        byte_pos: usize,
-        fallback_char: char,
-        output: &mut String,
-    ) -> usize {
-        let tail = &input.as_bytes()[byte_pos..];
-
-        if let Some((matched_len, value_bytes)) = self.phrase_trie.longest_prefix_match(tail) {
-            let replacement = read_string_table(self.string_table, value_bytes);
-            if matched_len > 0 && !replacement.is_empty() {
-                output.push_str(replacement);
-                return matched_len;
-            }
-        }
-
-        output.push(fallback_char);
-        fallback_char.len_utf8()
+        self.tables.convert_into::<true>(input, output);
     }
 }
 
@@ -181,35 +106,10 @@ impl<'a> Default for ConvertChain<'a> {
     }
 }
 
-/// Decode a replacement string from the string table given raw trie
-/// value bytes (a u32 LE offset into the string table).
-fn read_string_table<'b>(string_table: &'b [u8], value_bytes: &[u8]) -> &'b str {
-    if value_bytes.len() < 4 {
-        return "";
-    }
-    let offset = u32::from_le_bytes([
-        value_bytes[0],
-        value_bytes[1],
-        value_bytes[2],
-        value_bytes[3],
-    ]) as usize;
-
-    if offset + 2 > string_table.len() {
-        return "";
-    }
-    let str_len = u16::from_le_bytes([string_table[offset], string_table[offset + 1]]) as usize;
-    let str_start = offset + 2;
-    let str_end = str_start + str_len;
-    if str_end > string_table.len() {
-        return "";
-    }
-    core::str::from_utf8(&string_table[str_start..str_end]).unwrap_or("")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trie::DATrie;
+    use crate::convert::{CJK_BASE, IDENTITY};
 
     const TABLE_LEN: usize = 0x5200;
     const PHRASE_DEP: u32 = crate::convert::PHRASE_FLAG;
