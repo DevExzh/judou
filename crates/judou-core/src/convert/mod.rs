@@ -1,6 +1,9 @@
 // crates/judou-core/src/convert/mod.rs
 
 pub mod chain;
+mod kernel;
+
+use kernel::{KERNEL_MIN_CHARS, KernelFn};
 
 use std::sync::OnceLock;
 
@@ -45,19 +48,22 @@ pub enum ConvertDirection {
 /// The flat character table with every output pre-encoded as UTF-8.
 ///
 /// Entry `i` describes the input character `U+4E00 + i`:
-/// * non-zero: the UTF-8 bytes of the output character (the input character
-///   itself for identity entries), packed little-endian and zero-padded to
-///   4 bytes. The byte length follows from the lead byte, see [`packed_len`].
-/// * zero: the character is phrase-dependent and needs the trie slow path.
-///   (A real output can never pack to zero: its lead byte is non-zero.)
+/// * non-zero: the UTF-8 bytes of the 3- or 4-byte output character (the
+///   input character itself for identity entries), packed little-endian and
+///   zero-padded. Byte 3 is a continuation byte (top bit set) exactly for
+///   4-byte outputs, so the length is `3 + (packed >> 31)`.
+/// * zero: the slow path. The character is phrase-dependent, or (never in
+///   the shipped data) maps to a 1- or 2-byte character. A real 3/4-byte
+///   output never packs to zero: its lead byte is non-zero.
 ///
-/// This lets the hot loop emit any non-phrase character with one table load
-/// and one fixed-width 4-byte store, without a branch on identity/mapped.
+/// This lets the hot loop emit any fast character with one table load and
+/// one fixed-width 4-byte store, without a branch on identity/mapped.
 struct EncodedTable {
     entries: Box<[u32; TABLE_LEN]>,
-    /// For phrase-dependent entries: the packed character-level fallback
-    /// used when no phrase matches, or 0 for "the input character itself".
-    /// 0 for every other entry.
+    /// Packed output for slow entries when no phrase applies: the
+    /// character-level fallback of a phrase-dependent character (0 meaning
+    /// "the input character itself"), or the 1/2-byte mapping target.
+    /// 0 for every fast entry.
     fallback: Box<[u32; TABLE_LEN]>,
 }
 
@@ -72,31 +78,52 @@ impl EncodedTable {
                 }
                 // Every codepoint in U+4E00..U+9FFF is a valid scalar value.
                 let input = char::from_u32(CJK_BASE + i as u32).unwrap_or('\u{FFFD}');
-                // An invalid mapping target falls back to the input character,
-                // exactly like the original `char::from_u32(mapped)` check.
-                let output = if mapped == IDENTITY {
-                    input
+                let output = output_char(input, mapped);
+                // The bulk kernels only handle 3- and 4-byte outputs.
+                if output.len_utf8() < 3 {
+                    0
                 } else {
-                    char::from_u32(mapped).unwrap_or(input)
-                };
-                pack_char(output)
+                    pack_char(output)
+                }
             })
             .collect();
         let fallback: Vec<u32> = raw
             .iter()
-            .map(|&mapped| {
-                let fb_cp = phrase_fallback_cp(mapped);
-                if !is_phrase_dependent(mapped) || fb_cp == 0 {
-                    return 0;
+            .enumerate()
+            .map(|(i, &mapped)| {
+                if is_phrase_dependent(mapped) {
+                    let fb_cp = phrase_fallback_cp(mapped);
+                    // 0 or an invalid fallback means "the input character".
+                    return if fb_cp == 0 {
+                        0
+                    } else {
+                        char::from_u32(fb_cp).map_or(0, pack_char)
+                    };
                 }
-                // An invalid fallback codepoint means "the input character".
-                char::from_u32(fb_cp).map_or(0, pack_char)
+                let input = char::from_u32(CJK_BASE + i as u32).unwrap_or('\u{FFFD}');
+                let output = output_char(input, mapped);
+                if output.len_utf8() < 3 {
+                    pack_char(output)
+                } else {
+                    0
+                }
             })
             .collect();
         Self {
             entries: boxed_table(entries),
             fallback: boxed_table(fallback),
         }
+    }
+}
+
+/// Character-level output for a non-phrase raw table value.
+fn output_char(input: char, mapped: u32) -> char {
+    // An invalid mapping target falls back to the input character, exactly
+    // like the original `char::from_u32(mapped)` check.
+    if mapped == IDENTITY {
+        input
+    } else {
+        char::from_u32(mapped).unwrap_or(input)
     }
 }
 
@@ -180,6 +207,8 @@ struct Tables<'a> {
     encoded: Encoded,
     phrase_trie: &'a DATrie<'static>,
     string_table: &'a [u8],
+    /// Bulk kernel for runs of 3-byte characters (SIMD when available).
+    kernel: KernelFn,
 }
 
 impl<'a> Tables<'a> {
@@ -195,6 +224,7 @@ impl<'a> Tables<'a> {
             encoded: Encoded::for_static(flat_table),
             phrase_trie,
             string_table,
+            kernel: kernel::select(),
         }
     }
 
@@ -209,6 +239,7 @@ impl<'a> Tables<'a> {
             encoded: Encoded::Owned(EncodedTable::build(flat_table)),
             phrase_trie,
             string_table,
+            kernel: kernel::select(),
         }
     }
 
@@ -274,31 +305,81 @@ impl<'a> Tables<'a> {
             // fullwidth forms, ...). Ideographs go through the table, every
             // other 3-byte character is copied unchanged.
             let mut olen = out.len();
-            while pos < len {
-                let b0 = bytes[pos];
-                if b0 & 0xF0 != 0xE0 {
-                    break;
-                }
-                if out.capacity() - olen < 4 {
+            'run: loop {
+                // Bulk part: the kernel converts every leading character with
+                // a fast table entry and stops at anything else.
+                let mut spare = out.capacity() - olen;
+                if spare < 4 * KERNEL_MIN_CHARS {
                     // SAFETY: `olen` bytes are initialised whole characters.
                     unsafe { out.set_len(olen) };
-                    out.reserve(len - pos + 4);
+                    out.reserve((len - pos) + 4 * KERNEL_MIN_CHARS);
+                    spare = out.capacity() - olen;
                 }
-                // A 3-byte lead byte in valid UTF-8 is followed by two
-                // continuation bytes.
-                let b1 = bytes[pos + 1];
-                let b2 = bytes[pos + 2];
-                let cp =
-                    ((b0 as u32 & 0x0F) << 12) | ((b1 as u32 & 0x3F) << 6) | (b2 as u32 & 0x3F);
-                let idx = cp.wrapping_sub(CJK_BASE) as usize;
-                let packed = if idx < TABLE_LEN {
-                    enc[idx]
-                } else {
-                    u32::from_le_bytes([b0, b1, b2, 0])
+                let max_chars = ((len - pos) / 3).min(spare / 4);
+                // SAFETY: `max_chars <= (len - pos) / 3` and the destination
+                // has room for `4 * max_chars` bytes past `olen`, as the
+                // kernel contract requires.
+                let (consumed, written) = unsafe {
+                    (self.kernel)(&bytes[pos..], out.as_mut_ptr().add(olen), max_chars, enc)
                 };
-                if packed != 0 {
-                    // SAFETY: capacity - olen >= 4 was ensured above, so the
-                    // 4-byte unaligned store stays inside the allocation.
+                pos += consumed;
+                olen += written;
+
+                // Scalar part: the character the kernel stopped at, then every
+                // following slow character; back to the kernel at the next
+                // fast one (the kernel call does not pay off for one char).
+                let mut first = true;
+                loop {
+                    if pos >= len {
+                        break 'run;
+                    }
+                    let b0 = bytes[pos];
+                    if b0 & 0xF0 != 0xE0 {
+                        break 'run;
+                    }
+                    let b1 = bytes[pos + 1];
+                    let b2 = bytes[pos + 2];
+                    let cp =
+                        ((b0 as u32 & 0x0F) << 12) | ((b1 as u32 & 0x3F) << 6) | (b2 as u32 & 0x3F);
+                    let idx = cp.wrapping_sub(CJK_BASE) as usize;
+                    let identity = u32::from_le_bytes([b0, b1, b2, 0]);
+                    let mut packed = if idx < TABLE_LEN { enc[idx] } else { identity };
+                    if packed != 0 && !first {
+                        break;
+                    }
+                    first = false;
+                    if out.capacity() - olen < 4 {
+                        // SAFETY: `olen` bytes are initialised whole characters.
+                        unsafe { out.set_len(olen) };
+                        out.reserve((len - pos) + 4 * KERNEL_MIN_CHARS);
+                    }
+                    if packed == 0 {
+                        // Slow entry: a phrase-dependent ideograph, or a mapping
+                        // to a 1- or 2-byte character (only table entries are 0).
+                        let phrase = is_phrase_dependent(self.flat_table[idx]);
+                        if phrase && PHRASES {
+                            if let Some((matched_len, replacement)) =
+                                self.match_phrase(&bytes[pos..])
+                            {
+                                // SAFETY: `olen` bytes are initialised whole characters.
+                                unsafe { out.set_len(olen) };
+                                append_short(out, replacement.as_bytes());
+                                olen = out.len();
+                                pos += matched_len;
+                                continue;
+                            }
+                        }
+                        if phrase && !PHRASES {
+                            all_resolved = false;
+                            packed = identity;
+                        } else {
+                            // The character-level fallback, 0 meaning the input.
+                            let fallback = self.encoded.fallback()[idx];
+                            packed = if fallback != 0 { fallback } else { identity };
+                        }
+                    }
+                    // SAFETY: capacity - olen >= 4 was ensured above (the
+                    // phrase path, which may change `out`, `continue`s).
                     unsafe {
                         out.as_mut_ptr()
                             .add(olen)
@@ -307,44 +388,7 @@ impl<'a> Tables<'a> {
                     }
                     olen += packed_len(packed);
                     pos += 3;
-                    continue;
                 }
-
-                // Phrase-dependent ideograph (only table entries can be 0).
-                if PHRASES {
-                    if let Some((matched_len, replacement)) = self.match_phrase(&bytes[pos..]) {
-                        // SAFETY: `olen` bytes are initialised whole characters.
-                        unsafe { out.set_len(olen) };
-                        append_short(out, replacement.as_bytes());
-                        olen = out.len();
-                        pos += matched_len;
-                        continue;
-                    }
-                } else {
-                    all_resolved = false;
-                }
-                // No phrase: the character-level fallback (or the input
-                // character itself in fast-path-only mode).
-                let fallback = if PHRASES {
-                    self.encoded.fallback()[idx]
-                } else {
-                    0
-                };
-                let packed = if fallback != 0 {
-                    fallback
-                } else {
-                    u32::from_le_bytes([b0, b1, b2, 0])
-                };
-                // SAFETY: as above, capacity - olen >= 4 still holds: the
-                // phrase path, which may change `out`, always `continue`s.
-                unsafe {
-                    out.as_mut_ptr()
-                        .add(olen)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned(packed.to_le_bytes());
-                }
-                olen += packed_len(packed);
-                pos += 3;
             }
             // SAFETY: `olen` bytes are initialised whole characters.
             unsafe { out.set_len(olen) };
