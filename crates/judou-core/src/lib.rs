@@ -313,6 +313,7 @@ impl Judou {
         PipelineBuilder::new(self.dict, input)
             .with_pool(&self.pool)
             .with_pinyin_pool(&self.pinyin_pool)
+            .with_max_threads(self.max_threads)
     }
 
     /// Build a fresh [`ConvertChain`] of conversion steps over the loaded

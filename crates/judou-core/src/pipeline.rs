@@ -131,6 +131,8 @@ pub struct PipelineBuilder<'a> {
     /// reconstructing scratch buffers / dispatcher state on every
     /// `.run()`. When `None`, falls back to `PinyinConverter::new(dict)`.
     cached_pinyin_pool: Option<&'a PinyinConverterPool>,
+    /// Thread cap from `Judou` (`0` = all available cores).
+    max_threads: usize,
 }
 
 impl<'a> PipelineBuilder<'a> {
@@ -146,7 +148,14 @@ impl<'a> PipelineBuilder<'a> {
             },
             cached_pool: None,
             cached_pinyin_pool: None,
+            max_threads: 0,
         }
+    }
+
+    /// Cap the threads this pipeline may use (`0` = all available cores).
+    pub(crate) fn with_max_threads(mut self, max_threads: usize) -> Self {
+        self.max_threads = max_threads;
+        self
     }
 
     /// Attach a cached `SegmenterPool` so that the pipeline reuses a
@@ -190,9 +199,12 @@ impl<'a> PipelineBuilder<'a> {
     }
 
     /// Execute all configured operations and return the result.
+    ///
+    /// On large inputs the phases run concurrently (they are
+    /// independent: conversion and pinyin both read the original input),
+    /// and segmentation is itself split across the worker pool.
     pub fn run(self) -> PipelineResult<'a> {
         let input = self.input;
-        let dict = self.dict;
         let config = &self.config;
 
         if input.is_empty() {
@@ -215,59 +227,32 @@ impl<'a> PipelineBuilder<'a> {
             };
         }
 
-        // Phase 0: Pre-scan input (shared across convert and pinyin phases).
-        let needs_prescan =
-            config.to_simplified || config.to_traditional || config.pinyin.is_some();
-        let scan = if needs_prescan {
-            Some(pre_scan(input))
-        } else {
-            None
-        };
-
-        // Phase 1: Segmentation — reuse pooled Segmenter when available.
-        let segments: Option<Vec<Range<usize>>> = config.segment.map(|mode| {
-            if let Some(pool) = self.cached_pool {
-                let mut seg = pool.acquire();
-                seg.segment(input, mode).to_vec()
-            } else {
-                let mut seg = Segmenter::new(dict);
-                seg.segment(input, mode).to_vec()
-            }
-        });
-
-        // Phase 2: Conversion (using pre-scanned chunks).
-        let converted: Option<String> = if config.to_simplified {
-            let conv = Converter::new(dict, ConvertDirection::ToSimplified);
-            let s = scan.as_ref().unwrap();
-            let mut out = String::with_capacity(input.len());
-            conv.convert_prescan(input, &s.chunks, &s.codepoints, &mut out);
-            Some(out)
+        let convert_dir = if config.to_simplified {
+            Some(ConvertDirection::ToSimplified)
         } else if config.to_traditional {
-            let conv = Converter::new(dict, ConvertDirection::ToTraditional);
-            let s = scan.as_ref().unwrap();
-            let mut out = String::with_capacity(input.len());
-            conv.convert_prescan(input, &s.chunks, &s.codepoints, &mut out);
-            Some(out)
+            Some(ConvertDirection::ToTraditional)
         } else {
             None
         };
+        let threads = crate::segment::parallel::resolve_threads(self.max_threads);
+        let n_phases = usize::from(config.segment.is_some())
+            + usize::from(convert_dir.is_some())
+            + usize::from(config.pinyin.is_some());
 
-        // Phase 3: Pinyin (using pre-scanned chunks + optional word boundaries).
-        let pinyin: Option<Vec<Cow<'static, str>>> = config.pinyin.map(|style| {
-            let s = scan.as_ref().unwrap();
-            if let Some(pool) = self.cached_pinyin_pool {
-                let guard = pool.acquire();
-                guard.convert_prescan(input, &s.chunks, &s.codepoints, style, segments.as_deref())
+        // Phase 0: pre-scan input (shared by the convert and pinyin phases).
+        let scan = (convert_dir.is_some() || config.pinyin.is_some()).then(|| pre_scan(input));
+        let scan = scan.as_ref();
+
+        let (segments, converted, pinyin) =
+            if threads >= 2 && n_phases >= 2 && input.len() >= CONCURRENT_PHASES_MIN_BYTES {
+                self.run_concurrent(scan, convert_dir, threads, n_phases)
             } else {
-                PinyinConverter::new(dict).convert_prescan(
-                    input,
-                    &s.chunks,
-                    &s.codepoints,
-                    style,
-                    segments.as_deref(),
+                (
+                    config.segment.map(|mode| self.run_segment(mode, threads)),
+                    convert_dir.map(|dir| self.run_convert(dir, scan)),
+                    config.pinyin.map(|style| self.run_pinyin(style, scan)),
                 )
-            }
-        });
+            };
 
         PipelineResult {
             input,
@@ -276,6 +261,123 @@ impl<'a> PipelineBuilder<'a> {
             pinyin,
             pinyin_style: config.pinyin,
         }
+    }
+
+    /// Run the requested phases concurrently on scoped threads; the
+    /// calling thread segments (on the worker pool) or converts.
+    fn run_concurrent(
+        &self,
+        scan: Option<&InputScan>,
+        convert_dir: Option<ConvertDirection>,
+        threads: usize,
+        n_phases: usize,
+    ) -> PhaseOutputs {
+        let config = &self.config;
+        // Leave one core to each of the other phases.
+        let seg_threads = threads.saturating_sub(n_phases - 1).max(1);
+        std::thread::scope(|s| {
+            let pinyin = config
+                .pinyin
+                .map(|style| spawn_or_run(s, move || self.run_pinyin(style, scan)));
+            let (segments, converted) = match config.segment {
+                Some(mode) => {
+                    let converted =
+                        convert_dir.map(|dir| spawn_or_run(s, move || self.run_convert(dir, scan)));
+                    let segments = self.run_segment(mode, seg_threads);
+                    (Some(segments), converted.map(Deferred::join))
+                },
+                None => (None, convert_dir.map(|dir| self.run_convert(dir, scan))),
+            };
+            (segments, converted, pinyin.map(Deferred::join))
+        })
+    }
+
+    fn run_segment(&self, mode: SegmentMode, threads: usize) -> Vec<Range<usize>> {
+        let Some(pool) = self.cached_pool else {
+            let mut seg = Segmenter::new(self.dict);
+            return seg.segment(self.input, mode).to_vec();
+        };
+        let params = crate::segment::parallel::ParallelParams::for_threads(threads);
+        if let Some(ranges) =
+            crate::segment::parallel::segment_parallel(pool, self.input, mode, params)
+        {
+            return ranges;
+        }
+        let mut seg = pool.acquire();
+        seg.segment(self.input, mode);
+        seg.take_ranges()
+    }
+
+    fn run_convert(&self, dir: ConvertDirection, scan: Option<&InputScan>) -> String {
+        let scan = scan.expect("pre-scan runs whenever conversion is requested");
+        let conv = Converter::new(self.dict, dir);
+        let mut out = String::with_capacity(self.input.len());
+        conv.convert_prescan(self.input, &scan.chunks, &scan.codepoints, &mut out);
+        out
+    }
+
+    /// Pinyin is computed on the original input, independently of the
+    /// segmentation (the converter ignores word boundaries), so it can
+    /// run concurrently with it. Boundaries are never passed, so serial
+    /// and concurrent runs see exactly the same arguments.
+    fn run_pinyin(&self, style: PinyinStyle, scan: Option<&InputScan>) -> Vec<Cow<'static, str>> {
+        let scan = scan.expect("pre-scan runs whenever pinyin is requested");
+        let input = self.input;
+        if let Some(pool) = self.cached_pinyin_pool {
+            let guard = pool.acquire();
+            guard.convert_prescan(input, &scan.chunks, &scan.codepoints, style, None)
+        } else {
+            PinyinConverter::new(self.dict).convert_prescan(
+                input,
+                &scan.chunks,
+                &scan.codepoints,
+                style,
+                None,
+            )
+        }
+    }
+}
+
+/// Inputs at least this long run the pipeline phases concurrently.
+/// Below it, two thread spawns (~40 µs) are not worth it.
+const CONCURRENT_PHASES_MIN_BYTES: usize = 32 * 1024;
+
+type PhaseOutputs = (
+    Option<Vec<Range<usize>>>,
+    Option<String>,
+    Option<Vec<Cow<'static, str>>>,
+);
+
+/// A phase running on a scoped thread, or already computed inline
+/// because the thread could not be spawned.
+enum Deferred<'scope, T> {
+    Spawned(std::thread::ScopedJoinHandle<'scope, T>),
+    Ready(T),
+}
+
+impl<T> Deferred<'_, T> {
+    fn join(self) -> T {
+        match self {
+            Deferred::Spawned(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            Deferred::Ready(v) => v,
+        }
+    }
+}
+
+/// Spawn `f` on a scoped thread, or run it inline if spawning fails
+/// (e.g. on targets without threads). `f` is `Copy` so it survives a
+/// failed spawn.
+fn spawn_or_run<'scope, 'env, T, F>(
+    s: &'scope std::thread::Scope<'scope, 'env>,
+    f: F,
+) -> Deferred<'scope, T>
+where
+    T: Send + 'scope,
+    F: FnOnce() -> T + Send + Copy + 'scope,
+{
+    match std::thread::Builder::new().spawn_scoped(s, f) {
+        Ok(h) => Deferred::Spawned(h),
+        Err(_) => Deferred::Ready(f()),
     }
 }
 
@@ -582,5 +684,68 @@ mod tests {
         );
         // 不 before 4th-tone 对 should become bú.
         assert_eq!(result.pinyin().unwrap()[0], "bú");
+    }
+
+    #[test]
+    fn concurrent_pipeline_matches_serial_for_every_thread_cap() {
+        use crate::Judou;
+        // > CONCURRENT_PHASES_MIN_BYTES and > the parallel segmentation
+        // threshold, with traditional text, ASCII, sandhi triggers and
+        // unpunctuated stretches.
+        let seed = "我們喜歡聽音樂，不對！一個人看一看。Hello, World 123\n\
+                    記憶體容量中國人民共和國北京大學位於北京市海淀區不要一起來";
+        let mut input = String::new();
+        let mut k = 0usize;
+        while input.len() < 200 * 1024 {
+            input.push_str(seed);
+            input.push_str(&"测试数据".repeat(k % 7));
+            k += 1;
+        }
+        let modes = [SegmentMode::Dag, SegmentMode::Reverse];
+        for mode in modes {
+            let serial_ju = Judou::new().with_max_threads(1);
+            let serial = serial_ju
+                .pipeline(&input)
+                .segment(mode)
+                .to_simplified()
+                .pinyin(PinyinStyle::ToneNumber)
+                .run();
+            let dict = DictData::global();
+            let standalone_seg = Segmenter::new(dict).segment(&input, mode).to_vec();
+            assert_eq!(serial.segments().unwrap(), &standalone_seg[..]);
+            for threads in [0, 2, 3, 8] {
+                let ju = Judou::new().with_max_threads(threads);
+                let full = ju
+                    .pipeline(&input)
+                    .segment(mode)
+                    .to_simplified()
+                    .pinyin(PinyinStyle::ToneNumber)
+                    .run();
+                assert_eq!(full.segments(), serial.segments(), "threads={threads}");
+                assert_eq!(full.converted(), serial.converted(), "threads={threads}");
+                assert_eq!(full.pinyin(), serial.pinyin(), "threads={threads}");
+                // Two-phase combinations.
+                let sp = ju
+                    .pipeline(&input)
+                    .segment(mode)
+                    .pinyin(PinyinStyle::ToneNumber)
+                    .run();
+                assert_eq!(sp.segments(), serial.segments());
+                assert_eq!(sp.pinyin(), serial.pinyin());
+                let cp = ju
+                    .pipeline(&input)
+                    .to_traditional()
+                    .pinyin(PinyinStyle::ToneMark)
+                    .run();
+                assert_eq!(cp.converted().unwrap(), ju.to_traditional(&input));
+                assert_eq!(
+                    cp.pinyin().unwrap(),
+                    &ju.pinyin(&input, PinyinStyle::ToneMark)[..]
+                );
+                let sc = ju.pipeline(&input).segment(mode).to_simplified().run();
+                assert_eq!(sc.segments(), serial.segments());
+                assert_eq!(sc.converted(), serial.converted());
+            }
+        }
     }
 }
